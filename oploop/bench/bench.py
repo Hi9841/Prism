@@ -9,9 +9,9 @@
     uv run oploop/bench/bench.py restore
 
 `run` measures J2 (open) and J3 (type) in interleaved blocks (for example
-gpui-base, gpui, gpui-base, gpui with `--build gpui-base=<exe>`) and keeps the
-settled J3 frames. `j4` measures resources. Raw data goes to
-oploop/results/raw/<stamp>/. `compare.py` turns raw data into tables.
+gpui-base, gpui, gpui-base, gpui with `--build gpui-base=<exe>`).
+`j4` measures resources. Reports replace the previous run in `target/bench`.
+Use `--out` to keep a run and its J3 frames. `compare.py` reads either layout.
 See JOURNEYS.md.
 """
 
@@ -27,9 +27,10 @@ import psutil
 from PIL import Image
 
 import winapi
-from apps import Session, TestApp, check_prism_json, kill_tree, log, prism_processes, owner_launcher, register_build, start_installed
-
-RESULTS = Path(__file__).resolve().parents[1] / "results" / "raw"
+from apps import (
+    Session, TestApp, check_prism_json, kill_tree, log, owner_launcher, prism_processes,
+    register_build, report_dir, start_installed,
+)
 
 QUERIES = [
     "c", "ch", "chrome", "notepad", "uac", "settings", "calc", "2+2*3", "crhome",
@@ -184,12 +185,12 @@ def j3_type(app: TestApp, cap: winapi.Capturer, query: str, rep: int, out: Path,
     return result
 
 
-def block(kind: str, out: Path, tag: str, j2_runs: int, j3_reps: int, rep_offset: int, rows: list) -> None:
-    with Session(kind, out, tag) as app:
+def block(kind: str, out: Path, tag: str, j2_runs: int, j3_reps: int, rep_offset: int, rows: list,
+          *, save_frames: bool, trace: bool) -> None:
+    with Session(kind, perf_log=out / f"perf-{tag}.jsonl" if trace else None) as app:
         ready = wait_ready(app)
         log(f"{tag}: ready after {ready:.0f} s")
         cap = winapi.Capturer(app.palette)
-        app.find_type_target()
         for run in range(j2_runs):
             load = psutil.cpu_percent(None)
             row = j2_open(app, cap, rep_offset + run)
@@ -208,7 +209,7 @@ def block(kind: str, out: Path, tag: str, j2_runs: int, j3_reps: int, rep_offset
                     app.activate()
                     wait_quiet(cap, quiet_ms=700)
                 load = psutil.cpu_percent(None)
-                row = j3_type(app, cap, query, rep_offset + rep, out, save_frame=rep < 2)
+                row = j3_type(app, cap, query, rep_offset + rep, out, save_frame=save_frames and rep < 2)
                 row["block"] = tag
                 row["machine_cpu_pct"] = load
                 rows.append(row)
@@ -218,8 +219,10 @@ def block(kind: str, out: Path, tag: str, j2_runs: int, j3_reps: int, rep_offset
 
 
 def cmd_run(args) -> None:
-    out = RESULTS / time.strftime("%Y%m%d-%H%M%S")
-    (out / "frames").mkdir(parents=True)
+    out = report_dir("j2-j3", args.out)
+    save_frames = args.out is not None
+    if save_frames:
+        (out / "frames").mkdir()
     rows: list[dict] = []
     per_block_j2 = max(1, args.j2_runs // args.blocks)
     per_block_j3 = max(1, args.j3_reps // args.blocks)
@@ -228,7 +231,8 @@ def cmd_run(args) -> None:
     try:
         for b in range(args.blocks):
             for kind in args.apps:
-                block(kind, out, f"{kind}-b{b}", per_block_j2, per_block_j3, b * 1000, rows)
+                block(kind, out, f"{kind}-b{b}", per_block_j2, per_block_j3, b * 1000, rows,
+                      save_frames=save_frames, trace=args.trace)
                 (out / "rows.json").write_text(json.dumps(rows, indent=1), encoding="utf8")
     finally:
         meta["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -255,8 +259,8 @@ def tree_sample(app: TestApp) -> dict:
     return total
 
 
-def j4_once(kind: str, out: Path, run: int, idle_s: float, cycles: int) -> dict:
-    with Session(kind, out, f"{kind}-j4-{run}") as app:
+def j4_once(kind: str, run: int, idle_s: float, cycles: int) -> dict:
+    with Session(kind) as app:
         start = time.time()
         time.sleep(idle_s)
         after_start = tree_sample(app)
@@ -264,7 +268,6 @@ def j4_once(kind: str, out: Path, run: int, idle_s: float, cycles: int) -> dict:
         time.sleep(idle_s)
         after_idle2 = tree_sample(app)
         cap = winapi.Capturer(app.palette)
-        app.find_type_target()
         for _ in range(cycles):
             app.activate()
             wait_quiet(cap, quiet_ms=300)
@@ -284,13 +287,12 @@ def j4_once(kind: str, out: Path, run: int, idle_s: float, cycles: int) -> dict:
 
 
 def cmd_j4(args) -> None:
-    out = RESULTS / (time.strftime("%Y%m%d-%H%M%S") + "-j4")
-    out.mkdir(parents=True)
+    out = report_dir("j4", args.out)
     rows = []
     try:
         for run in range(args.runs):
             for kind in args.apps:
-                rows.append(j4_once(kind, out, run, args.idle, args.cycles))
+                rows.append(j4_once(kind, run, args.idle, args.cycles))
                 (out / "rows.json").write_text(json.dumps(rows, indent=1), encoding="utf8")
     finally:
         (out / "rows.json").write_text(json.dumps(rows, indent=1), encoding="utf8")
@@ -317,6 +319,7 @@ def main() -> None:
     run.add_argument("--j3-reps", type=int, default=20, help="reps per query per app (split over blocks)")
     run.add_argument("--blocks", type=int, default=2)
     run.add_argument("--apps", nargs="+", default=["gpui"])
+    run.add_argument("--trace", action="store_true", help="collect app-side timings (requires --out)")
     run.set_defaults(func=cmd_run)
     j4 = sub.add_parser("j4", help="resources: idle after start, then after open/type/close cycles")
     j4.add_argument("--runs", type=int, default=3)
@@ -325,11 +328,14 @@ def main() -> None:
     j4.add_argument("--apps", nargs="+", default=["gpui"])
     j4.set_defaults(func=cmd_j4)
     for command in (run, j4):
+        command.add_argument("--out", type=Path, help="archive this run in a new directory")
         command.add_argument("--build", action="append", default=[], metavar="NAME=EXE",
                              help="an extra build to measure, for example gpui-base=<prism.exe>; "
                                   "use the name in --apps")
     sub.add_parser("restore", help="restore the owner's setup").set_defaults(func=cmd_restore)
     args = parser.parse_args()
+    if args.cmd == "run" and args.trace and args.out is None:
+        run.error("--trace requires --out")
     for spec in getattr(args, "build", []):
         name, _, exe = spec.partition("=")
         register_build(name, Path(exe).resolve())

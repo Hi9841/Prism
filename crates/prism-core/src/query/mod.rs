@@ -11,7 +11,7 @@ mod open_windows;
 pub mod score;
 
 use crate::apps::AppEntry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use jev::IntentStore;
 pub use launches::LaunchStore;
@@ -26,17 +26,27 @@ const ACTION_LIMIT: usize = 16;
 /// contains the query (800 and up).
 const SETTING_KEYWORD_CAP: i32 = 799;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase1Kind {
     Window,
     App,
+    #[default]
     Action,
 }
 
+impl Phase1Kind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::App => "app",
+            Self::Action => "action",
+        }
+    }
+}
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Phase1Hit {
     pub id: String,
     pub kind: Phase1Kind,
@@ -61,8 +71,8 @@ pub struct Phase1Hit {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Phase1Response {
     pub query: String,
     pub windows: Vec<Phase1Hit>,

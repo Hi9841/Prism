@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use ::util::{ResultExt, paths::SanitizedPath};
+use crate::util::{ResultExt, paths::SanitizedPath};
 use anyhow::{Context as _, Result, anyhow};
 use async_task::Runnable;
 use futures::channel::oneshot::{self, Receiver};
@@ -356,7 +356,7 @@ impl Platform for WindowsPlatform {
             clippy::disallowed_methods,
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
-        let restart_process = util::command::new_std_command("powershell.exe")
+        let restart_process = crate::util::command::new_std_command("powershell.exe")
             .arg("-command")
             .arg(script)
             .spawn();

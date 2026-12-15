@@ -1,73 +1,121 @@
-//! Safe math evaluation - a tiny recursive-descent parser.
-//! No eval, no global state. Handles + - * / ^ % ( ) and common
-//! functions/constants. Returns `None` when the expression isn't math.
-
-use std::sync::LazyLock;
-
-use regex::Regex;
-
-use crate::js;
+//! Safe math evaluation: a small recursive-descent parser for arithmetic,
+//! powers, parentheses, and standard math functions/constants.
 
 pub struct EvalResult {
     pub value: f64,
     pub expr: String,
 }
 
+type MathFn = fn(f64) -> f64;
+
+const KNOWN_FUNCS: &[(&str, MathFn)] = &[
+    ("sqrt", f64::sqrt),
+    ("abs", f64::abs),
+    ("floor", f64::floor),
+    ("ceil", f64::ceil),
+    ("round", f64::round),
+    ("ln", f64::ln),
+    ("log", f64::log10),
+    ("sin", f64::sin),
+    ("cos", f64::cos),
+    ("tan", f64::tan),
+    ("asin", f64::asin),
+    ("acos", f64::acos),
+    ("atan", f64::atan),
+    ("exp", f64::exp),
+];
+
+const KNOWN_CONSTS: &[(&str, f64)] = &[
+    ("pi", std::f64::consts::PI),
+    ("e", std::f64::consts::E),
+    ("tau", std::f64::consts::TAU),
+];
+
 fn func(name: &str) -> Option<fn(f64) -> f64> {
-    Some(match name {
-        "sqrt" => f64::sqrt,
-        "abs" => f64::abs,
-        "floor" => f64::floor,
-        "ceil" => f64::ceil,
-        "round" => js::round,
-        "ln" => f64::ln,
-        "log" => f64::log10,
-        "sin" => f64::sin,
-        "cos" => f64::cos,
-        "tan" => f64::tan,
-        "asin" => f64::asin,
-        "acos" => f64::acos,
-        "atan" => f64::atan,
-        "exp" => f64::exp,
-        _ => return None,
-    })
+    KNOWN_FUNCS.iter().find(|(k, _)| *k == name).map(|(_, f)| *f)
 }
 
 fn constant(name: &str) -> Option<f64> {
-    match name {
-        "pi" => Some(std::f64::consts::PI),
-        "e" => Some(std::f64::consts::E),
-        "tau" => Some(std::f64::consts::PI * 2.0),
-        _ => None,
-    }
+    KNOWN_CONSTS.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
-static SQRT_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"√([0-9.]+)").unwrap());
-static HAS_CONSTANT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[^a-z])(?:pi|e|tau)(?:[^a-z]|$)").unwrap());
-static KNOWN_MATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)(?:sqrt|abs|floor|ceil|round|ln|log|sin|cos|tan|asin|acos|atan|exp|pi|e|tau)(?-u:\b)")
-        .unwrap()
-});
-static LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(?:\.[0-9]+)?$").unwrap());
-
-/// `/^[\d\s.+\-*/^%()a-z]+$/`
 fn only_math_chars(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().all(|c| {
-            c.is_ascii_digit() || c.is_ascii_lowercase() || js::is_whitespace(c) || ".+-*/^%()".contains(c)
-        })
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c.is_whitespace() || ".+-*/^%()".contains(c))
 }
 
 fn rewrite_symbols(s: &str) -> String {
-    let s = s.replace('×', "*").replace('÷', "/");
-    let s = SQRT_NUMBER.replace_all(&s, "sqrt($1)");
-    s.replace('√', "sqrt(").replace('π', "pi")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '×' => out.push('*'),
+            '÷' => out.push('/'),
+            'π' => out.push_str("pi"),
+            '√' => {
+                out.push_str("sqrt(");
+                let mut num = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_digit() || next == '.' {
+                        num.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if !num.is_empty() {
+                    out.push_str(&num);
+                    out.push(')');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn has_ident(s: &str, check: impl Fn(&str) -> bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_lowercase() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            let word = &s[start..i];
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            if left_ok && right_ok && check(word) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_plain_literal(s: &str) -> bool {
+    let mut dots = 0usize;
+    let mut saw_digit = false;
+    for byte in s.bytes() {
+        if byte.is_ascii_digit() {
+            saw_digit = true;
+        } else if byte == b'.' && saw_digit && dots == 0 {
+            dots += 1;
+            saw_digit = false;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
 }
 
 fn normalize(input: &str) -> Option<String> {
-    let s = js::trim(input).to_lowercase();
-    let length = js::len(&s);
+    let s = input.trim().to_lowercase();
+    let length = s.chars().count();
     if length == 0 || length > 120 {
         return None;
     }
@@ -75,7 +123,7 @@ fn normalize(input: &str) -> Option<String> {
     if !only_math_chars(&s) {
         return None;
     }
-    if !s.bytes().any(|b| b.is_ascii_digit()) && !HAS_CONSTANT.is_match(&s) {
+    if !s.bytes().any(|b| b.is_ascii_digit()) && !has_ident(&s, |w| constant(w).is_some()) {
         return None;
     }
     Some(s)
@@ -111,7 +159,7 @@ impl Parser {
     fn parse(&mut self) -> Parsed {
         let v = self.expr()?;
         if self.pos != self.tokens.len() {
-            return Err(()); // trailing input
+            return Err(());
         }
         Ok(v)
     }
@@ -158,11 +206,10 @@ impl Parser {
             return Ok(if op == '-' { -v } else { v });
         }
         let v = self.primary()?;
-        // Power binds tighter than everything: -2^2 == -(2^2)
         if let Some(Token::Op('^')) = self.peek() {
             self.next();
             let exponent = self.factor()?;
-            return Ok(js::pow(v, exponent));
+            return Ok(v.powf(exponent));
         }
         Ok(v)
     }
@@ -174,7 +221,7 @@ impl Parser {
                 let v = self.expr()?;
                 match self.next() {
                     Some(Token::RParen) => Ok(v),
-                    _ => Err(()), // expected )
+                    _ => Err(()),
                 }
             }
             Token::Ident(name) => {
@@ -183,11 +230,11 @@ impl Parser {
                 }
                 let f = func(&name).ok_or(())?;
                 if self.next() != Some(Token::LParen) {
-                    return Err(()); // expected ( after function
+                    return Err(());
                 }
                 let arg = self.expr()?;
                 if self.next() != Some(Token::RParen) {
-                    return Err(()); // expected ) after function arg
+                    return Err(());
                 }
                 Ok(f(arg))
             }
@@ -202,7 +249,7 @@ fn tokenize(s: &str) -> Result<Vec<Token>, ()> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == ' ' {
+        if c.is_whitespace() {
             i += 1;
             continue;
         }
@@ -212,10 +259,9 @@ fn tokenize(s: &str) -> Result<Vec<Token>, ()> {
                 j += 1;
             }
             let text: String = chars[i..j].iter().collect();
-            // `Number(text)`: "1." and ".5" parse, "." and "1.2.3" are NaN.
             let num: f64 = text.parse().map_err(|_| ())?;
             if !num.is_finite() {
-                return Err(()); // bad number
+                return Err(());
             }
             out.push(Token::Num(num));
             i = j;
@@ -238,36 +284,56 @@ fn tokenize(s: &str) -> Result<Vec<Token>, ()> {
         match c {
             '(' => out.push(Token::LParen),
             ')' => out.push(Token::RParen),
-            _ => return Err(()), // unexpected char
+            _ => return Err(()),
         }
         i += 1;
     }
     Ok(out)
 }
 
-/// Formats a result number: 6 significant digits, no trailing zeros.
+/// Formats a calculator result: up to 6 significant digits, no trailing zeros.
 pub fn format_number(n: f64) -> String {
     if !n.is_finite() {
         return "Undefined".into();
     }
-    if js::is_integer(n) {
-        return js::number_to_string(n);
+    let n = if n == 0.0 { 0.0 } else { n };
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        return format!("{:.0}", n);
     }
-    js::number_to_string(js::round_to_precision(n, 6))
+    let abs = n.abs();
+    if !(1e-5..1e12).contains(&abs) {
+        let sci = format!("{:.5e}", n);
+        if let Some((mantissa, exp)) = sci.split_once('e') {
+            let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{trimmed}e{exp}");
+        }
+        return sci;
+    }
+    let mag = abs.log10().floor() as i32;
+    let decimals = (5 - mag).max(0) as usize;
+    let factor = 10f64.powi(decimals as i32);
+    let rounded = (n * factor).round() / factor;
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let text = format!("{:.*}", decimals, rounded);
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        text
+    }
 }
 
-/// Returns the evaluation result if `input` parses as a math expression.
+/// Evaluates `input` as a math expression if valid.
 pub fn try_evaluate(input: &str) -> Option<EvalResult> {
     let s = normalize(input)?;
     let tokens = tokenize(&s).ok()?;
     let value = Parser { tokens, pos: 0 }.parse().ok()?;
-    Some(EvalResult { value, expr: s.chars().filter(|c| !js::is_whitespace(*c)).collect() })
+    Some(EvalResult { value, expr: s.chars().filter(|c| !c.is_whitespace()).collect() })
 }
 
-/// Returns true when a query is "math-like" enough to surface the calculator.
+/// True when a query is math-like enough to surface the calculator.
 pub fn is_math_like(input: &str) -> bool {
-    let s = js::trim(input).to_lowercase();
-    let length = js::len(&s);
+    let s = input.trim().to_lowercase();
+    let length = s.chars().count();
     if length == 0 || length > 120 {
         return false;
     }
@@ -276,12 +342,9 @@ pub fn is_math_like(input: &str) -> bool {
         return false;
     }
 
-    // Application names such as "vlc3" and "7zip" contain digits but have no
-    // math syntax. Keep calculator discovery for literals and known parser
-    // tokens while avoiding a parser attempt for ordinary names.
-    let known_math_token = KNOWN_MATH_TOKEN.is_match(&s);
+    let known_math_token = has_ident(&s, |w| func(w).is_some() || constant(w).is_some());
     let has_operator = s.chars().any(|c| "+-*/^%()".contains(c));
-    let is_literal = LITERAL.is_match(&s);
+    let is_literal = is_plain_literal(&s);
     let has_digit = s.bytes().any(|b| b.is_ascii_digit());
     if !has_digit && !known_math_token {
         return false;
@@ -293,4 +356,29 @@ pub fn is_math_like(input: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_arithmetic_and_functions() {
+        assert_eq!(format_number(try_evaluate("12*8").unwrap().value), "96");
+        assert_eq!(format_number(try_evaluate("2 + 2").unwrap().value), "4");
+        assert_eq!(format_number(try_evaluate("√16 + 1").unwrap().value), "5");
+        assert_eq!(format_number(try_evaluate("10 / 3").unwrap().value), "3.33333");
+        assert_eq!(format_number(try_evaluate("pi").unwrap().value), "3.14159");
+        assert_eq!(format_number(try_evaluate("-2^2").unwrap().value), "-4");
+    }
+
+    #[test]
+    fn rejects_non_math_app_names() {
+        assert!(!is_math_like("vlc3"));
+        assert!(!is_math_like("7zip"));
+        assert!(!is_math_like("notepad"));
+        assert!(is_math_like("12*8"));
+        assert!(is_math_like("sqrt(9)"));
+        assert!(is_math_like("pi"));
+    }
 }

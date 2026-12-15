@@ -136,29 +136,27 @@ fn main() {
             for (i, upper) in hits.iter().enumerate() {
                 for lower in &hits[i + 1..] {
                     let Some(lower_entry) = by_id.get(&lower.id) else { continue };
-                    if upper.score > lower.score || upper.score == lower.score {
-                        if check(upper, &lower_entry.title, prepared.score(&lower_entry.title), lower.score, "inversion", &mut findings) {
-                            count += 1;
-                        }
+                    if upper.score >= lower.score
+                        && check(upper, &lower_entry.title, prepared.score(&lower_entry.title), lower.score, "inversion", &mut findings)
+                    {
+                        count += 1;
                     }
                 }
             }
             // Entries pushed out of the list while a keyword-only hit stays.
-            if section == "apps" {
-                if hits.len() == 6 {
-                    for app in &apps {
-                        let id = format!("app::{}", app.app_id);
-                        if shown.contains(id.as_str()) || hits.iter().any(|h| h.title == app.name) {
-                            continue;
-                        }
-                        let title_score = prepared.score(&app.name);
-                        if title_score.is_some() {
-                            // A shown hit with a lower title score holds the slot.
-                            for upper in hits {
-                                if check(upper, &app.name, title_score, prepared.score_with_keywords(&app.name, &app.keywords).unwrap_or(0), "pushed-out", &mut findings) {
-                                    count += 1;
-                                    break;
-                                }
+            if section == "apps" && hits.len() == 6 {
+                for app in &apps {
+                    let id = format!("app::{}", app.app_id);
+                    if shown.contains(id.as_str()) || hits.iter().any(|h| h.title == app.name) {
+                        continue;
+                    }
+                    let title_score = prepared.score(&app.name);
+                    if title_score.is_some() {
+                        // A shown hit with a lower title score holds the slot.
+                        for upper in hits {
+                            if check(upper, &app.name, title_score, prepared.score_with_keywords(&app.name, &app.keywords).unwrap_or(0), "pushed-out", &mut findings) {
+                                count += 1;
+                                break;
                             }
                         }
                     }

@@ -6,21 +6,18 @@
 //! `PaletteSources` snapshot and renders whatever sections come back.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use prism_vocab::ActionSection;
-use serde_json::json;
 
 use crate::features::palette::phase1::{
-    action_palette_item, app_hit_palette_item, power_plan_palette_item, window_palette_item,
+    action_palette_item, app_hit_palette_item, phase1_matches_query, power_plan_palette_item, window_palette_item,
 };
-use crate::js;
-use crate::lib::emoji::sort_apps;
 use crate::lib::math::{format_number, is_math_like, try_evaluate};
-use crate::lib::query::{Phase1Response, PowerPlanHit, phase1_matches_query};
 use crate::lib::search::{Searchable, fuzzy, fuzzy_apps};
 use crate::lib::types::{
-    AppEntry, AppGroup, FileEntry, HistoryEntry, LucideIcon, PaletteIcon, PaletteItem, QuickAccessEntry, RowAction,
-    TileTint, is_elevatable_path, is_picture_path, is_taskbar_pinable_path,
+    AppEntry, AppGroup, FileEntry, HistoryEntry, LucideIcon, PaletteIcon, PaletteItem, Phase1Response, PowerPlanHit,
+    QuickAccessEntry, RowAction, TileTint, is_elevatable_path, is_picture_path, is_taskbar_pinable_path,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,8 +49,10 @@ pub struct AppGroupSection {
 /// Everything the section policy may read, in one place.
 pub struct PaletteSources<'a> {
     pub query: &'a str,
-    /// Deduplicated app entries (the provider dedupes before calling).
+    /// Deduplicated app entries, already sorted by `locale_compare`.
     pub apps: &'a [AppEntry],
+    /// Pre-built `app_id -> &AppEntry` index shared across the rebuild.
+    pub apps_by_id: &'a HashMap<&'a str, &'a AppEntry>,
     /// Resolved pinned entries, in user order.
     pub pinned_apps: Vec<&'a AppEntry>,
     /// Resolved quick-access items, in user order.
@@ -65,7 +64,8 @@ pub struct PaletteSources<'a> {
     pub pinned_app_ids: &'a [String],
     pub history: &'a [HistoryEntry],
     pub existing_history_paths: &'a HashSet<String>,
-    pub file_thumbnails: &'a HashMap<String, Option<String>>,
+    /// Cached thumbnail lookup returning a shared `Arc<str>` data URL.
+    pub file_thumbnail: &'a dyn Fn(&str) -> Option<Arc<str>>,
     pub file_results: &'a [FileEntry],
     pub file_result_query: &'a str,
     pub file_path_browse: bool,
@@ -108,6 +108,7 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
     let PaletteSources {
         query,
         apps,
+        apps_by_id,
         pinned_apps,
         quick_items,
         quick_access_collapsed,
@@ -116,7 +117,7 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
         pinned_app_ids,
         history,
         existing_history_paths,
-        file_thumbnails,
+        file_thumbnail,
         file_results,
         file_result_query,
         file_path_browse,
@@ -128,26 +129,21 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
         power_plans,
     } = sources;
     let (file_path_browse, files_busy, files_error) = (*file_path_browse, *files_busy, *files_error);
-    let normalized = js::trim(query);
+    let normalized = query.trim();
     let search_query = normalized.to_lowercase();
     let mut out: Vec<Section> = Vec::new();
 
     if normalized.is_empty() {
-        // Only needed for the idle (empty query) view; sorting every app is
-        // wasted work while the user is typing.
-        let sorted_apps = sort_apps(apps);
+        let sorted_apps: Vec<&AppEntry> = apps.iter().collect();
         let pinned_items: Vec<PaletteItem> = pinned_apps.iter().map(|entry| app_palette_item(entry)).collect();
         let pinned_item_ids: HashSet<String> = pinned_items.iter().map(|item| item.id.clone()).collect();
         if !pinned_items.is_empty() {
             out.push(Section::new("pinned", "Pinned", pinned_items));
         }
-        // One lookup map for the whole idle rebuild: history rehydration and the
-        // pinned filter below both need membership checks per row.
-        let apps_by_id = apps_by_id(apps);
         let pinned_app_id_set: HashSet<&str> = pinned_app_ids.iter().map(String::as_str).collect();
         let mut recent_items: Vec<PaletteItem> = Vec::new();
         for entry in history.iter() {
-            let item = rehydrate(entry, &apps_by_id, existing_history_paths, file_thumbnails);
+            let item = rehydrate(entry, apps_by_id, existing_history_paths, *file_thumbnail);
             if let Some(item) = item {
                 if pinned_item_ids.contains(&item.id) {
                     continue;
@@ -189,13 +185,12 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
 
         let use_phase1 = phase1_matches_query(*phase1, normalized);
         let phase1 = phase1.filter(|_| use_phase1);
-        let apps_by_id = apps_by_id(apps);
         let phase1_app_items: Vec<PaletteItem> = phase1
             .map(|p| {
                 p.apps
                     .iter()
                     .filter_map(|hit| {
-                        app_hit_palette_item(hit, &apps_by_id, app_palette_item)
+                        app_hit_palette_item(hit, apps_by_id, app_palette_item)
                     })
                     .collect()
             })
@@ -231,7 +226,7 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
 
         let power_plan_items: Vec<PaletteItem> =
             if !file_path_browse { power_plans.iter().map(power_plan_palette_item).collect() } else { Vec::new() };
-        let power_plan_picker = power_plans.iter().any(|plan| plan.picker_intent == Some(true));
+        let power_plan_picker = power_plans.iter().any(|plan| plan.picker_intent);
         if !power_plan_items.is_empty() && power_plan_picker {
             out.push(Section::new("power-plans", "Power plans", power_plan_items.clone()));
         }
@@ -244,7 +239,10 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
         let deduped_files: Vec<&FileEntry> =
             file_results.iter().filter(|entry| !app_paths.contains(&entry.path.to_lowercase())).collect();
         let file_items: Vec<PaletteItem> = if *file_result_query == search_query && !deduped_files.is_empty() {
-            deduped_files.into_iter().map(file_palette_item).collect()
+            deduped_files
+                .into_iter()
+                .map(|entry| file_palette_item(entry, (*file_thumbnail)(&entry.path)))
+                .collect()
         } else {
             Vec::new()
         };
@@ -257,7 +255,7 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
                 .map(|p| {
                     p.actions
                         .iter()
-                        .filter(|hit| ActionSection::of(&hit.kind, hit.source.as_deref(), hit.uri.as_deref()) == section)
+                        .filter(|hit| ActionSection::of(hit.kind.as_str(), hit.source.as_deref(), hit.uri.as_deref()) == section)
                         .map(action_palette_item)
                         .collect()
                 })
@@ -306,11 +304,6 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
         .cloned()
         .collect();
     BuiltSections { sections, flat_items }
-}
-
-/// `new Map(apps.map((entry) => [entry.appId, entry]))`: the last duplicate id wins.
-fn apps_by_id(apps: &[AppEntry]) -> HashMap<&str, &AppEntry> {
-    apps.iter().map(|entry| (entry.app_id.as_str(), entry)).collect()
 }
 
 fn order_sections(sections: Vec<Section>, requested_order: Option<&[String]>) -> Vec<Section> {
@@ -389,16 +382,8 @@ fn toggle_taskbar_pin(path: &str) -> RowAction {
     RowAction::TogglePin { path: path.to_owned() }
 }
 
-fn start_file_drag(path: &str) -> RowAction {
-    RowAction::call("start_file_drag", json!({ "paths": [path] }))
-}
-
-fn path_call(cmd: &'static str, path: &str) -> RowAction {
-    RowAction::call(cmd, json!({ "path": path }))
-}
-
 pub fn app_palette_item(app: &AppEntry) -> PaletteItem {
-    // `app.location ?? (...)`: an empty location is kept (it is not nullish).
+    // An empty location is kept (not nullish).
     let local_target: Option<&str> = app.location.as_deref().or_else(|| {
         truthy(app.path.as_deref()).filter(|path| path.contains(':') || path.starts_with("\\\\"))
     });
@@ -408,17 +393,17 @@ pub fn app_palette_item(app: &AppEntry) -> PaletteItem {
         app.name.clone(),
         PaletteIcon::App { name: app.name.clone(), icon: app.icon.clone() },
         app.name.clone(),
-        RowAction::call("launch_app", json!({ "id": app.app_id })),
+        RowAction::LaunchApp { id: app.app_id.clone() },
     );
     item.subtitle = None;
     item.app_id = Some(app.app_id.clone());
-    item.drag_file = target.map(start_file_drag);
-    item.run_as_admin = is_elevatable_path(app.path.as_deref())
-        .then(|| RowAction::call("launch_app_as_admin", json!({ "id": app.app_id })));
-    item.open_location = target.map(|t| path_call("open_path_location", t));
+    item.draggable = target.is_some();
+    item.run_as_admin =
+        is_elevatable_path(app.path.as_deref()).then(|| RowAction::LaunchAppAsAdmin { id: app.app_id.clone() });
+    item.open_location = target.map(|t| RowAction::OpenPathLocation { path: t.to_owned() });
     item.shell_path = local_target.map(str::to_owned);
     item.toggle_taskbar_pin = target.filter(|t| is_taskbar_pinable_path(Some(t))).map(toggle_taskbar_pin);
-    item.show_properties = target.map(|t| path_call("show_path_properties", t));
+    item.show_properties = target.map(|t| RowAction::ShowPathProperties { path: t.to_owned() });
     item.copy_path = app_copy_path(app);
     item
 }
@@ -439,7 +424,7 @@ pub fn apps_folder_path(aumid: Option<&str>) -> Option<String> {
 fn calc_item(value: f64) -> PaletteItem {
     let formatted = format_number(value);
     let mut item = PaletteItem::new(
-        format!("calc::{}", js::number_to_string(value)),
+        format!("calc::{formatted}"),
         formatted.clone(),
         PaletteIcon::Tile { icon: LucideIcon("Calculator"), tint: "iris" },
         format!("Calculate {formatted}"),
@@ -481,25 +466,28 @@ pub fn quick_access_palette_item(entry: &QuickAccessEntry) -> PaletteItem {
         entry.name.clone(),
         PaletteIcon::Tile { icon: LucideIcon(icon), tint },
         entry.name.clone(),
-        path_call("open_path", path),
+        RowAction::OpenPath { path: path.to_owned() },
     );
     item.subtitle = Some(entry.path.clone());
     item.keywords =
         Some(vec!["open".into(), "folder".into(), "files".into(), entry.kind.clone(), entry.path.clone()]);
     item.quick_access_kind = Some(entry.kind.clone());
-    item.drag_file = truthy(Some(path)).map(start_file_drag);
-    item.open_location = Some(path_call("open_path_location", path));
+    item.draggable = !path.is_empty();
+    item.open_location = Some(RowAction::OpenPathLocation { path: path.to_owned() });
     item.shell_path = Some(entry.path.clone());
     item.copy_path = Some(entry.path.clone());
-    item.show_properties = Some(path_call("show_path_properties", path));
+    item.show_properties = Some(RowAction::ShowPathProperties { path: path.to_owned() });
     item
 }
 
-fn file_palette_item(entry: &FileEntry) -> PaletteItem {
+fn file_palette_item(entry: &FileEntry, cached_thumb: Option<Arc<str>>) -> PaletteItem {
     let (icon, tint) = file_appearance(entry);
     let path = entry.path.as_str();
-    let icon = match truthy(entry.thumbnail.as_deref()) {
-        Some(src) => PaletteIcon::Image { src: src.to_owned(), name: entry.name.clone() },
+    let thumb = cached_thumb
+        .filter(|s| !s.is_empty())
+        .or_else(|| truthy(entry.thumbnail.as_deref()).map(Arc::from));
+    let icon = match thumb {
+        Some(src) => PaletteIcon::Image { src, name: entry.name.clone() },
         None => PaletteIcon::Tile { icon: LucideIcon(icon), tint },
     };
     let mut item = PaletteItem::new(
@@ -507,20 +495,20 @@ fn file_palette_item(entry: &FileEntry) -> PaletteItem {
         entry.name.clone(),
         icon,
         entry.name.clone(),
-        path_call("open_path", path),
+        RowAction::OpenPath { path: path.to_owned() },
     );
     item.subtitle = Some(entry.parent.clone());
     item.keywords = Some(vec![entry.path.clone(), entry.parent.clone()]);
     item.is_picture = Some(!entry.is_directory && is_picture_path(Some(path)));
-    item.drag_file = truthy(Some(path)).map(start_file_drag);
-    item.run_as_admin =
-        (!entry.is_directory && is_elevatable_path(Some(path))).then(|| path_call("run_path_as_admin", path));
-    item.open_location = Some(path_call("open_path_location", path));
+    item.draggable = !path.is_empty();
+    item.run_as_admin = (!entry.is_directory && is_elevatable_path(Some(path)))
+        .then(|| RowAction::RunPathAsAdmin { path: path.to_owned() });
+    item.open_location = Some(RowAction::OpenPathLocation { path: path.to_owned() });
     item.shell_path = Some(entry.path.clone());
     item.copy_path = Some(entry.path.clone());
     item.toggle_taskbar_pin =
         (!entry.is_directory && is_taskbar_pinable_path(Some(path))).then(|| toggle_taskbar_pin(path));
-    item.show_properties = Some(path_call("show_path_properties", path));
+    item.show_properties = Some(RowAction::ShowPathProperties { path: path.to_owned() });
     item
 }
 
@@ -542,17 +530,16 @@ fn file_appearance(entry: &FileEntry) -> (&'static str, TileTint) {
         return ("Folder", "azure");
     }
     // `name.split(".").pop()`: the text after the last dot, or the whole name.
-    let extension = entry.name.rsplit('.').next().unwrap_or("").to_lowercase();
-    let extension = extension.as_str();
-    if IMAGE_EXTENSIONS.contains(&extension) {
+    let extension = entry.name.rsplit('.').next().unwrap_or("");
+    if IMAGE_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
         ("FileImage", "amber")
-    } else if VIDEO_EXTENSIONS.contains(&extension) {
+    } else if VIDEO_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
         ("FileVideo", "rose")
-    } else if AUDIO_EXTENSIONS.contains(&extension) {
+    } else if AUDIO_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
         ("Music", "mint")
-    } else if ARCHIVE_EXTENSIONS.contains(&extension) {
+    } else if ARCHIVE_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
         ("FileArchive", "amber")
-    } else if TEXT_EXTENSIONS.contains(&extension) {
+    } else if TEXT_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
         ("FileText", "slate")
     } else {
         ("File", "slate")
@@ -575,7 +562,7 @@ fn rehydrate(
     history: &HistoryEntry,
     apps_by_id: &HashMap<&str, &AppEntry>,
     existing_history_paths: &HashSet<String>,
-    file_thumbnails: &HashMap<String, Option<String>>,
+    file_thumbnail: &dyn Fn(&str) -> Option<Arc<str>>,
 ) -> Option<PaletteItem> {
     if let Some(app_id) = history.id.strip_prefix("app::") {
         return apps_by_id.get(app_id).map(|entry| app_palette_item(entry));
@@ -588,11 +575,14 @@ fn rehydrate(
     // `Math.max(lastIndexOf("\\"), lastIndexOf("/")) > 0`; both separators are ASCII,
     // so the byte index is > 0 exactly when the UTF-16 index is.
     let boundary = path.rfind(['\\', '/']).filter(|b| *b > 0);
-    Some(file_palette_item(&FileEntry {
-        name: history.title.clone(),
-        path: path.to_owned(),
-        parent: boundary.map_or(path, |b| &path[..b]).to_owned(),
-        is_directory,
-        thumbnail: file_thumbnails.get(path).cloned().flatten(),
-    }))
+    Some(file_palette_item(
+        &FileEntry {
+            name: history.title.clone(),
+            path: path.to_owned(),
+            parent: boundary.map_or(path, |b| &path[..b]).to_owned(),
+            is_directory,
+            thumbnail: None,
+        },
+        file_thumbnail(path),
+    ))
 }

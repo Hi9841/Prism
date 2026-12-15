@@ -92,11 +92,17 @@ fn is_id(value: &Value) -> bool {
 pub fn validate_state(state: &Value) -> Result<(), String> {
     let obj = state.as_object().ok_or("state must be an object")?;
     let settings = obj.get("settings").and_then(Value::as_object).ok_or("state.settings must be an object")?;
-    if let Some(accent) = settings.get("accent").and_then(Value::as_str).filter(|accent| !ACCENTS.contains(accent)) {
-        return Err(format!("unknown accent '{accent}'"));
+    if let Some(accent) = settings.get("accent") {
+        let accent = accent.as_str().ok_or("state.settings.accent must be a string")?;
+        if !ACCENTS.contains(&accent) {
+            return Err(format!("unknown accent '{accent}'"));
+        }
     }
-    if let Some(theme) = settings.get("theme").and_then(Value::as_str).filter(|theme| !THEMES.contains(theme)) {
-        return Err(format!("unknown theme '{theme}'"));
+    if let Some(theme) = settings.get("theme") {
+        let theme = theme.as_str().ok_or("state.settings.theme must be a string")?;
+        if !THEMES.contains(&theme) {
+            return Err(format!("unknown theme '{theme}'"));
+        }
     }
     for key in ["accentColor", "backgroundColor"] {
         if settings.get(key).is_some_and(|color| !color.as_str().is_some_and(is_hex_color)) {
@@ -111,13 +117,15 @@ pub fn validate_state(state: &Value) -> Result<(), String> {
             return Err(format!("unknown taskbar alignment '{alignment}'"));
         }
     }
-    if let Some(shortcut) = settings.get("shortcut").and_then(Value::as_str) {
+    if let Some(shortcut) = settings.get("shortcut") {
+        let shortcut = shortcut.as_str().ok_or("state.settings.shortcut must be a string")?;
         validate_shortcut(shortcut)?;
     }
-    if let Some(width) =
-        settings.get("width").and_then(Value::as_u64).filter(|&width| !WIDTHS.iter().any(|&known| u64::from(known) == width))
-    {
-        return Err(format!("unsupported width '{width}'"));
+    if let Some(width) = settings.get("width") {
+        let width = width.as_u64().ok_or("state.settings.width must be an integer")?;
+        if !WIDTHS.iter().any(|&known| u64::from(known) == width) {
+            return Err(format!("unsupported width '{width}'"));
+        }
     }
     if let Some(zoom) = settings.get("viewZoom") {
         let zoom = zoom.as_u64().ok_or("state.settings.viewZoom must be an integer")?;

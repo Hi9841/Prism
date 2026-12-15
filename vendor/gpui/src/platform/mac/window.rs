@@ -50,7 +50,7 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use util::ResultExt;
+use crate::util::ResultExt;
 
 const WINDOW_STATE_IVAR: &str = "windowState";
 

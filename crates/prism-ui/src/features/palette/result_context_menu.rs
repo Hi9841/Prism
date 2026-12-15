@@ -9,11 +9,11 @@ use gpui::{
 
 use crate::components::menu::{self, Tone};
 use crate::state::app::theme;
+use crate::features::palette::sections::is_clipboard_kind;
 use crate::gfx::{Tween, r, reduced_motion, scale_from};
 use crate::lib::bridge;
-use crate::lib::launcher_motion::POPOVER_MOTION_MS;
 use crate::lib::types::PaletteItem;
-use crate::theme::motion;
+use crate::theme::motion::{self, POPOVER_EXIT_MS, POPOVER_MOTION_MS};
 
 const MENU_WIDTH: f32 = 196.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
@@ -27,9 +27,11 @@ pub struct ContextMenuPosition {
 
 /// Keeps the menu inside the viewport (`clampContextMenuPosition`).
 pub fn clamp_context_menu_position(x: f32, y: f32, menu_height: f32, viewport: (f32, f32)) -> ContextMenuPosition {
+    let max_x = (viewport.0 - MENU_WIDTH - VIEWPORT_MARGIN).max(VIEWPORT_MARGIN);
+    let max_y = (viewport.1 - menu_height - VIEWPORT_MARGIN).max(VIEWPORT_MARGIN);
     ContextMenuPosition {
-        x: x.max(VIEWPORT_MARGIN).min(viewport.0 - MENU_WIDTH - VIEWPORT_MARGIN),
-        y: y.max(VIEWPORT_MARGIN).min(viewport.1 - menu_height - VIEWPORT_MARGIN),
+        x: x.min(max_x).max(VIEWPORT_MARGIN),
+        y: y.min(max_y).max(VIEWPORT_MARGIN),
     }
 }
 
@@ -90,9 +92,12 @@ pub struct ResultContextMenu {
 
 impl EventEmitter<MenuEvent> for ResultContextMenu {}
 
-/// The `.context-menu-enter` transition: 110 ms ease-out-soft; reduced motion: 100 ms.
-fn presence_ms() -> u64 {
-    if reduced_motion() { 100 } else { POPOVER_MOTION_MS }
+fn enter_ms() -> u64 {
+    if reduced_motion() { 80 } else { POPOVER_MOTION_MS }
+}
+
+fn exit_ms() -> u64 {
+    if reduced_motion() { 60 } else { POPOVER_EXIT_MS }
 }
 
 impl ResultContextMenu {
@@ -111,7 +116,13 @@ impl ResultContextMenu {
                 Some(cx.spawn(async move |this, cx| {
                     let pinned = bridge::is_pinned_to_taskbar(path).await.ok();
                     let _ = this.update(cx, |this, cx| {
+                        let focused = this.choices().get(this.focused_index).copied();
                         this.pinned_to_taskbar = pinned;
+                        if let Some(choice) = focused
+                            && let Some(new_idx) = this.choices().iter().position(|c| *c == choice)
+                        {
+                            this.focused_index = new_idx;
+                        }
                         cx.notify();
                     });
                 }))
@@ -126,7 +137,7 @@ impl ResultContextMenu {
             closing: false,
             presence: {
                 let mut presence = Tween::at(0.0);
-                presence.toggle(1.0, presence_ms(), motion::ease_out_soft);
+                presence.toggle(1.0, enter_ms(), motion::ease_out_soft);
                 presence
             },
             pinned_to_taskbar: None,
@@ -169,9 +180,10 @@ impl ResultContextMenu {
             return;
         }
         self.closing = true;
-        self.presence.toggle(0.0, presence_ms(), motion::ease_out_soft);
+        let ms = exit_ms();
+        self.presence.toggle(0.0, ms, motion::ease_out_soft);
         self.close_task = Some(cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(POPOVER_MOTION_MS)).await;
+            Timer::after(Duration::from_millis(ms)).await;
             let _ = this.update(cx, |_, cx| cx.emit(MenuEvent::Closed { restore_focus }));
         }));
         cx.notify();
@@ -212,7 +224,7 @@ impl Render for ResultContextMenu {
         // `.context-menu-exit` (see `presence_ms`). Reduced motion: `transform: none`.
         let reduced = reduced_motion();
         let eased = self.presence.animate(window);
-        let scale = if reduced { 1.0 } else { 0.98 + 0.02 * eased };
+        let scale = if reduced { 1.0 } else { 0.96 + 0.04 * eased };
         let choices = self.choices();
         let focused = self.focused_index.min(choices.len().saturating_sub(1));
         let focus_visible = self.focus.is_focused(window);
@@ -267,7 +279,9 @@ impl Render for ResultContextMenu {
                     .w(r(MENU_WIDTH))
                     .opacity(eased)
                     .children(choices.iter().enumerate().flat_map(|(index, &choice)| {
+                        let clipboard = is_clipboard_kind(&self.item.id);
                         let (glyph, label) = match choice {
+                            MenuChoice::Open if clipboard => ("clipboard-copy", "Copy"),
                             MenuChoice::Open => ("external-link", "Open"),
                             MenuChoice::CopyAsPath => ("clipboard-copy", "Copy as path"),
                             MenuChoice::OpenLocation => ("folder-open", "Open location"),
@@ -280,7 +294,13 @@ impl Render for ResultContextMenu {
                         let highlighted = focus_visible && index == focused;
                         let separator = (index > 0 && choices[index - 1].group() != choice.group())
                             .then(|| menu::separator(&t).into_any_element());
-                        let row = menu::item(("result-menu-item", index), glyph, label, tone, highlighted, false, &t, window, cx)
+                        let row = menu::item(
+                            ("result-menu-item", index),
+                            menu::MenuItemProps { glyph, label, tone, highlighted, disabled: false },
+                            &t,
+                            window,
+                            cx,
+                        )
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 if *hovered && this.focused_index != index {
                                     this.focused_index = index;

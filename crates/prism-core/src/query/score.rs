@@ -40,14 +40,15 @@ impl Query {
         }
         let lower = target.to_lowercase();
         let query = self.lower.as_str();
+        let bonus = self.chars.len().min(99) as i32;
         if lower == query {
             return Some(1_000);
         }
         if lower.starts_with(query) {
-            return Some(900 + query.len() as i32);
+            return Some(900 + bonus);
         }
         if lower.contains(query) {
-            return Some(800 + query.len() as i32);
+            return Some(800 + bonus);
         }
         if query.len() > lower.len() {
             return None;
@@ -86,12 +87,13 @@ impl Query {
                 .zip(query)
                 .all(|(byte, wanted)| byte.to_ascii_lowercase() == *wanted)
         };
+        let bonus = query.len().min(99) as i32;
         if query.len() <= target.len() {
             if matches_at(0) {
-                return Some(if query.len() == target.len() { 1_000 } else { 900 + query.len() as i32 });
+                return Some(if query.len() == target.len() { 1_000 } else { 900 + bonus });
             }
             if (1..=target.len() - query.len()).any(matches_at) {
-                return Some(800 + query.len() as i32);
+                return Some(800 + bonus);
             }
         } else {
             return None;

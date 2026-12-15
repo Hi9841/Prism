@@ -5,7 +5,7 @@ use std::{
 
 use async_task::Runnable;
 use flume::Sender;
-use util::ResultExt;
+use crate::util::ResultExt;
 use windows::{
     System::Threading::{
         ThreadPool, ThreadPoolTimer, TimerElapsedHandler, WorkItemHandler, WorkItemPriority,

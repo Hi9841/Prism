@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/prism-app", "crates/prism-core", "crates/prism-ui", "crates/prism-judge", "crates/prism-vocab"]
+members = ["crates/prism-app", "crates/prism-core", "crates/prism-ui", "crates/prism-vocab"]
 
 [workspace.package]
 edition = "2024"
@@ -8,7 +8,7 @@ version = "1.0.35"
 publish = false
 
 [workspace.dependencies]
-gpui = "=0.2.2"
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -16,7 +16,21 @@ serde_json = "1"
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
 
-# The installed binary: no symbol tables, cross-crate inlining (thin LTO).
+# The installed binary: no symbol tables, full LTO, single codegen unit, size-optimized UI
+# while keeping hot search/catalog crates at opt-level = 3. Keeps default unwind panic per AGENTS.md.
 [profile.release]
+opt-level = "s"
 strip = true
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.package.prism-core]
+opt-level = 3
+
+[profile.release.package.neo_frizbee]
+opt-level = 3
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

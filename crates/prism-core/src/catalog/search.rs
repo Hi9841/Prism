@@ -198,12 +198,17 @@ pub fn result_order(
         .then_with(|| item_a.lower_name.cmp(&item_b.lower_name))
         .then_with(|| path_depth(&item_a.display_path).cmp(&path_depth(&item_b.display_path)))
         .then_with(|| item_a.display_path.len().cmp(&item_b.display_path.len()))
-        .then_with(|| {
-            item_a
-                .display_path
-                .to_lowercase()
-                .cmp(&item_b.display_path.to_lowercase())
-        })
+        .then_with(|| cmp_lowercase(&item_a.display_path, &item_b.display_path))
+}
+
+fn cmp_lowercase(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 fn is_cancelled(search_generation: &AtomicU64, generation: u64) -> bool {
@@ -260,6 +265,8 @@ pub fn is_strong_match(
         })
 }
 
+pub(super) const DIRECTORY_BONUS: i32 = 20;
+
 /// The name-only part of `entry_score`: everything except the location
 /// penalty. The in-memory name index scores every row with this and adds the
 /// penalty it stored at load time.
@@ -269,7 +276,7 @@ pub fn name_score(
     tokens: &[&str],
     full_query: &str,
 ) -> Option<i32> {
-    let directory_bonus = if is_directory { 20 } else { 0 };
+    let directory_bonus = if is_directory { DIRECTORY_BONUS } else { 0 };
 
     if lower_name == full_query {
         return Some(10_000 + directory_bonus);
@@ -448,17 +455,20 @@ pub fn target_score(query: &str, target: &str) -> Option<i32> {
         return Some(3_000 - (position.min(100) as i32 * 2) + if boundary { 500 } else { 0 });
     }
 
-    let query_bytes = query.as_bytes();
-    let target_bytes = target.as_bytes();
-    let query_length = query_bytes.len() as i32;
-    let mut current = *query_bytes.first()?;
+    subsequence_score(query, target)
+}
+
+fn subsequence_score(query: &str, target: &str) -> Option<i32> {
+    let mut query_chars = query.chars();
+    let mut current = query_chars.next()?;
+    let query_length = 1 + query_chars.clone().count() as i32;
     let mut matched = 0i32;
     let mut gaps = 0i32;
 
-    for &byte in target_bytes {
-        if byte == current {
+    for ch in target.chars() {
+        if ch == current {
             matched += 1;
-            if let Some(&next) = query_bytes.get(matched as usize) {
+            if let Some(next) = query_chars.next() {
                 current = next;
             } else {
                 if query_length >= 3 && gaps > (query_length * 2).max(6) {
@@ -670,4 +680,18 @@ fn path_entry(path: &Path) -> Option<FileEntry> {
         is_directory: path.is_dir(),
         thumbnail: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_score_matches_unicode_by_char_not_utf8_bytes() {
+        // 'é' is [0xC3, 0xA9]; 'à' is [0xC3, 0xA0]; '©' is [0xC2, 0xA9].
+        // A byte-level subsequence falsely matched "é" inside "à©" because 0xC3 + 0xA9
+        // appeared across two different code points.
+        assert_eq!(target_score("é", "à©"), None);
+        assert!(target_score("ün", "üxnx.txt").is_some());
+    }
 }

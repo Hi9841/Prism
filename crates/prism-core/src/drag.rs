@@ -46,9 +46,21 @@ pub fn is_dragging() -> bool {
     DRAG_IN_PROGRESS.load(Ordering::Acquire)
 }
 
-pub fn init_thread_ole() {
-    unsafe {
-        let _ = OleInitialize(None);
+struct OleGuard(bool);
+
+impl OleGuard {
+    fn enter() -> Self {
+        Self(unsafe { OleInitialize(None).is_ok() })
+    }
+}
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Ole::OleUninitialize();
+            }
+        }
     }
 }
 
@@ -63,7 +75,7 @@ pub fn get_file_data_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
         }
     }
 
-    init_thread_ole();
+    let _ole = OleGuard::enter();
 
     unsafe {
         if paths.len() == 1 {
@@ -199,7 +211,7 @@ pub fn drag_files(paths: &[PathBuf]) -> Result<DragResult, String> {
     }
     let _guard = DragGuard;
 
-    init_thread_ole();
+    let _ole = OleGuard::enter();
     let data_object = get_file_data_object(paths)?;
     attach_drag_image(&data_object, paths);
     let drop_source: IDropSource = DropSource(()).into();

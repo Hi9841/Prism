@@ -14,16 +14,14 @@ from __future__ import annotations
 
 import sys
 import time
-from pathlib import Path
 
 from PIL import Image
 
 import winapi
-from apps import Session, log
+from apps import Session, log, report_dir
 
 kind = sys.argv[1]
-out = Path(__file__).resolve().parents[1] / "results" / "raw" / "probe"
-out.mkdir(parents=True, exist_ok=True)
+out = report_dir("probe")
 
 
 def save(frame, name):
@@ -45,7 +43,7 @@ def timeline(cap, seconds, label):
     log(f"{label}: {n} captures in {seconds}s ({seconds * 1000 / n:.1f} ms each); changes: {events[:40]}")
 
 
-with Session(kind, out) as app:
+with Session(kind, perf_log=out / "perf.jsonl") as app:
     time.sleep(8)
     for w in winapi.top_windows({app.pid}):
         log(f"top {w}")
@@ -58,7 +56,6 @@ with Session(kind, out) as app:
     timeline(cap, 1.5, "open")
     save(cap.grab(), "1-open")
     log(f"foreground is palette: {winapi.foreground() == app.palette}")
-    app.find_type_target()
     app.type_text("c")
     timeline(cap, 1.5, "type c")
     save(cap.grab(), "2-typed-c")

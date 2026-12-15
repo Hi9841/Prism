@@ -1,17 +1,10 @@
-# Journeys: Prism GPUI against the original (React/Tauri)
+# Prism benchmark journeys
 
-> After release 1.0.11 the original React/Tauri app left the repo. The journeys stay the same; the bench now
-> compares GPUI builds (`bench.py --build NAME=EXE`, `compare.py`). The Tauri rows in `results/` are the last
-> measurements of the original. J5 (search rows against the original) has no reference any more.
+The bench compares release builds of `crates/prism-app` on the same Windows machine. The original
+React/Tauri app left the repo after 1.0.11; its measurements remain in `results/`.
 
-These journeys measure the real Prism launcher on this Windows machine.
-Each journey runs on two release builds of the same source tree:
-
-- **GPUI**: `crates/prism-app` (`prism.exe`, native GPUI user interface).
-- **Tauri**: the repo root (`src/` React in WebView2, `src-tauri/` host). This is the original app.
-
-The two builds use the same backend (`crates/prism-core`) and the same app data (settings and file catalog).
-The bench starts each build from a copy in `%LOCALAPPDATA%\PrismGpuiE2E\<app>\prism.exe`, with `--autostart` (hidden start).
+The bench starts each build from a copy in `%LOCALAPPDATA%\PrismGpuiE2E\<app>\prism.exe`, with
+`--autostart` (hidden start). The builds use the same app data.
 Only one Prism runs at a time. The commands are in `bench/README.md`.
 
 ## Common rules
@@ -20,11 +13,8 @@ Only one Prism runs at a time. The commands are in `bench/README.md`.
 
 - **Input.** The bench sends input only to the palette with `PostMessage`. It sends no global input.
   The keys are `WM_CHAR` for text and `WM_KEYDOWN`/`WM_KEYUP` for Escape. The bench never sends Enter.
-  - GPUI: the target is the palette window (class `Zed::Window`).
-  - Tauri: the target is the WebView2 render widget (class `Chrome_RenderWidgetHostHWND`, a child of the `Tauri Window`).
-- **Activation.** The bench uses the second-instance signal of each app, as a second launch sends it:
-  - GPUI: `SetEvent` on `Local\PrismGpuiActivate`.
-  - Tauri: `WM_COPYDATA` (tag 1542) to the `app.prism.launcher-siw` window of `tauri-plugin-single-instance` 2.4.
+  The target is the palette window (class `Zed::Window`).
+- **Activation.** The bench signals `Local\PrismGpuiActivate`, as a second launch does.
 ### Frames and time
 
 - **Frames.** The bench reads the palette with `PrintWindow(PW_RENDERFULLCONTENT)` about every 7 ms.
@@ -36,9 +26,9 @@ Only one Prism runs at a time. The commands are in `bench/README.md`.
 - **Clock.** All times are `QueryPerformanceCounter` time in the bench process.
 ### Sessions
 
-- **Backend share.** Each build writes its own time events to `PRISM_PERF_LOG`.
+- **Backend share.** With `--trace --out`, each build writes timing events to `PRISM_PERF_LOG`.
   The bench keeps the events inside each measurement (`palette_toggle`, `palette_present`, `query_phase1`, `search_files`).
-- **Order.** The bench runs blocks in the order GPUI, Tauri, GPUI, Tauri (4 blocks for each app).
+- **Order.** The bench interleaves builds in the order from `--apps`, with two blocks by default.
   The spread of the block medians shows the drift between sessions.
 - **Readiness.** After a start, the bench waits at least 20 s. Then it waits until the process tree uses less than 3% of one core for 3 s.
 
@@ -57,7 +47,7 @@ The time from the activation signal to the painted palette.
 - After each run, the bench sends Escape and waits until the window is hidden, plus 600 ms.
 - Run 1 of each session is the first open after the start ("first open after start"). The other runs are "warm".
 - The bench also records if the palette window has the foreground after the open.
-- Runs: 20 for each app (5 in each of 4 sessions). 4 of the 20 runs are first opens.
+- Default: 20 runs per build, split across two sessions. The first open of each session is cold.
 
 ## J3: type latency
 
@@ -67,7 +57,7 @@ The time from the posted keys to the painted result rows, for each query in the 
 |---|---|
 | Start | Immediately before the bench posts the `WM_CHAR` messages of the query. The bench posts all characters of the query at the same time, as a fast paste. |
 | First changed frame | The first frame that is different from the reference frame (the palette with an empty query). Usually the input box shows the query in this frame. |
-| Rows done | The last change before the first quiet gap of 300 ms (`report.py`, from the change list). The result rows are complete at this point. A late change after the gap (for example a thumbnail that paints again after some seconds) does not move this point. This is the main J3 measure. |
+| Rows done | The last change before the first quiet gap of 300 ms (`compare.py`, from the change list). Late changes, such as a thumbnail arriving after the gap, do not move this point. This is the main J3 measure. |
 | Settled frame | The last frame that is different from the frame before it, when no change follows for 1000 ms (limit 5 s). Late changes move this point. |
 
 - The palette stays open. Before each query, the query is empty and the frame does not change for 400 ms.
@@ -75,11 +65,11 @@ The time from the posted keys to the painted result rows, for each query in the 
 - Queries (13): `c`, `ch`, `chrome`, `notepad`, `uac`, `settings`, `calc`, `2+2*3`, `crhome` (typo),
   `HyperType-snippets.json`, `apply_rose_pine_moon_accent.ps1`, `problem solving practice.excalidraw`
   (three files in `%USERPROFILE%\Documents`), and `C:\Windows\` (path).
-- Reps: 20 for each query and each app (5 in each of 4 sessions).
+- Default: 20 reps for each query and build, split across two sessions.
 
 ## J4: resources
 
-The resource use of the full process tree. For Tauri, the tree includes the WebView2 processes (`msedgewebview2.exe`).
+The resource use of the full process tree.
 
 | Point | Definition |
 |---|---|
@@ -89,11 +79,12 @@ The resource use of the full process tree. For Tauri, the tree includes the WebV
 
 - Measures: private bytes (`PrivateUsage`), working set, handle count, thread count, process count, CPU time (user + kernel).
 - A leak shows as private bytes or handles that increase across the 20 cycles.
-- Runs: 3 for each app, in the order GPUI, Tauri.
+- Default: 3 runs per build, interleaved in `--apps` order.
 
-## J5: search correctness
+## J5: historical search comparison
 
-The visible result rows of each J3 query, in the two apps.
+J5 compared the visible J3 results against the original React/Tauri app. This comparison is no longer
+runnable. Use the behavior judge and parity journeys for correctness checks now.
 
 - The bench keeps the settled frame of the first 2 reps of each query in each session (8 frames for each app and query).
 - `report.py` finds the text boxes in the union of all the frames of one query. Then it reads the same box in each frame with Windows OCR (`Windows.Media.Ocr`).

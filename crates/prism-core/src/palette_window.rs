@@ -366,45 +366,9 @@ pub fn raise(hwnd: HWND) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         force_foreground(hwnd);
-        let foreground = GetForegroundWindow();
-        crate::logs::debug_trace(&format!(
-            "raise fg_self={} fg={:p}",
-            foreground == hwnd,
-            foreground.0
-        ));
     }
     Ok(())
 }
-
-/// Debug-only: record what currently owns the foreground and whether it is
-/// topmost, so a failing toggle can be attributed to the right window.
-#[cfg(debug_assertions)]
-pub fn log_foreground(tag: &str) {
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground.0.is_null() {
-            crate::logs::debug_trace(&format!("{tag} fg=null"));
-            return;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(foreground, Some(&mut pid));
-        let mut class = [0u16; 64];
-        let length = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(foreground, &mut class);
-        let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
-        let ex_style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-            foreground,
-            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-        ) as u32;
-        crate::logs::debug_trace(&format!(
-            "{tag} fg_pid={pid} self={} topmost={} class={class}",
-            pid == GetCurrentProcessId(),
-            ex_style & 0x8 != 0
-        ));
-    }
-}
-
-#[cfg(not(debug_assertions))]
-pub fn log_foreground(_tag: &str) {}
 
 #[cfg(test)]
 mod tests {

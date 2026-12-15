@@ -1,0 +1,33 @@
+{
+  "version": "1.0.16",
+  "systemTheme": "dark",
+  "state": {
+    "version": 3,
+    "settings": {
+      "accent": "iris",
+      "width": 640,
+      "viewZoom": 100,
+      "shortcut": "Win",
+      "alwaysOnTop": true,
+      "taskbarAlignment": "center",
+      "taskbarScrollVolume": true,
+      "theme": "dark",
+      "quickAccess": [],
+      "quickAccessCollapsed": false,
+      "pinnedApps": [],
+      "appGroups": [],
+      "sectionOrder": ["pinned", "recent", "quick", "apps"]
+    },
+    "history": []
+  },
+  "apps": [],
+  "quickAccess": [],
+  "existingPaths": [],
+  "thumbnails": {},
+  "files": {},
+  "fileStatus": {"ready": false, "indexing": true, "volumes": [{"drive": "C:\\", "state": "indexing", "indexedCount": 3400, "totalProgress": 0.25}], "totalIndexed": 3400},
+  "phase1": {},
+  "powerPlans": {},
+  "taskbar": {"thickness": "default", "autoHide": false, "combineButtons": "always", "startIcon": "system", "selectedCustomIcon": null, "customStartIcons": []},
+  "pinnedToTaskbar": []
+}

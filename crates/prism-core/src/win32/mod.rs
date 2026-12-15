@@ -69,13 +69,20 @@ impl From<WriteError> for String {
     }
 }
 
+pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(temp)
+}
+
 fn write_through_temp(path: &Path, bytes: &[u8], sync: bool) -> Result<(), WriteError> {
     if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder).map_err(|error| WriteError::Folder(error.to_string()))?;
     }
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
+    let temp = unique_temp_path(path);
     let result = std::fs::File::create(&temp)
         .map_err(|error| WriteError::Create(error.to_string()))
         .and_then(|mut file| {
@@ -91,7 +98,7 @@ fn write_through_temp(path: &Path, bytes: &[u8], sync: bool) -> Result<(), Write
 }
 
 /// Moves `temp` over `destination` in one step.
-fn replace_file(temp: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) fn replace_file(temp: &Path, destination: &Path) -> Result<(), String> {
     let (from, to) = (wide_path(temp), wide_path(destination));
     unsafe {
         MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)

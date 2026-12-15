@@ -36,20 +36,25 @@ pub fn surface(t: &Theme, zoom: f32) -> Div {
         .shadow(zoomed(shadow_pop(t), zoom))
 }
 
+pub struct MenuItemProps<'a> {
+    pub glyph: &'a str,
+    pub label: &'static str,
+    pub tone: Tone,
+    pub highlighted: bool,
+    pub disabled: bool,
+}
+
 /// One item row. Hover and keyboard focus share the one `highlighted`
 /// state, so only one row lights up at a time. Colors, opacity, and the
 /// press scale move like `.press` (150ms `--ease-out-soft`).
 pub fn item(
     id: impl Into<ElementId>,
-    glyph: &str,
-    label: &'static str,
-    tone: Tone,
-    highlighted: bool,
-    disabled: bool,
+    props: MenuItemProps<'_>,
     t: &Theme,
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
+    let MenuItemProps { glyph, label, tone, highlighted, disabled } = props;
     let (icon_color, text_color, fill) = match (tone, highlighted && !disabled) {
         (Tone::Danger, true) => (t.danger, t.danger, t.danger_soft),
         (Tone::Danger, false) => (t.danger, t.fg_secondary, Rgba { a: 0.0, ..t.danger_soft }),

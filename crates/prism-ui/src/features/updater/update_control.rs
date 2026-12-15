@@ -1,24 +1,38 @@
 //! The footer update button (`src/features/updater/UpdateControl.tsx`).
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, ParentElement, Render, Styled, Task, Timer, Window, div, prelude::*, relative};
 
-use crate::components::ui::{title_tooltip, truncate, weight};
-use crate::state::app::theme;
-use crate::features::updater::update_policy::should_check_for_update;
-use crate::features::updater::update_progress::update_percent;
-use crate::features::updater::updater::{self, DownloadEvent, Update};
+use crate::components::ui::{IconButtonProps, icon_button, title_tooltip, truncate, weight};
+use crate::features::updater::client::{self as updater, DownloadEvent, Update};
 use crate::gfx::{Tween, icon, motion_ms, r};
 use crate::lib::bridge::{self, BackendEvent};
-use crate::state::app::{AppState, ToastKind, app_state};
-use crate::theme::{TRANSPARENT, hsla, motion};
+use crate::state::app::{AppState, ToastKind, app_state, theme};
+use crate::theme::{hsla, motion};
 use crate::transition::{self, Timing};
 
 const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+const MIN_BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MIN_FORCED_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+fn should_check_for_update(last_check_at: Option<Instant>, now: Instant, force: bool, manual: bool) -> bool {
+    if manual {
+        return true;
+    }
+    let Some(last) = last_check_at else { return true };
+    let interval = if force { MIN_FORCED_CHECK_INTERVAL } else { MIN_BACKGROUND_CHECK_INTERVAL };
+    now.saturating_duration_since(last) >= interval
+}
+
+fn update_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&t| t > 0)?;
+    let pct = ((downloaded as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+    Some(pct)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum ViewState {
@@ -37,15 +51,11 @@ pub struct UpdateControl {
     check_in_flight: Option<Task<()>>,
     install_in_flight: bool,
     install_generation: u64,
-    last_check_at: f64,
+    last_check_at: Option<Instant>,
     force_check_pending: bool,
     current_version: String,
     _interval: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
-}
-
-fn now_ms() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
 }
 
 impl UpdateControl {
@@ -53,13 +63,13 @@ impl UpdateControl {
         let hub = bridge::event_hub(cx);
         let sub = cx.subscribe(&hub, |this, _, event: &BackendEvent, cx| {
             if matches!(event, BackendEvent::Toggle { open: true }) {
-                this.check_for_update(true, cx);
+                this.check_for_update(true, false, cx);
             }
         });
         let interval = cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(CHECK_INTERVAL_MS)).await;
-                if this.update(cx, |this, cx| this.check_for_update(false, cx)).is_err() {
+                if this.update(cx, |this, cx| this.check_for_update(false, false, cx)).is_err() {
                     return;
                 }
             }
@@ -71,38 +81,36 @@ impl UpdateControl {
             check_in_flight: None,
             install_in_flight: false,
             install_generation: 0,
-            last_check_at: 0.0,
+            last_check_at: None,
             force_check_pending: false,
             current_version: bridge::get_app_version(cx),
             _interval: interval,
             _subscriptions: vec![sub],
         };
-        this.check_for_update(false, cx);
+        this.check_for_update(false, false, cx);
         this
     }
 
-    fn check_for_update(&mut self, force: bool, cx: &mut Context<Self>) {
+    fn check_for_update(&mut self, force: bool, manual: bool, cx: &mut Context<Self>) {
         if self.install_in_flight {
             return;
         }
         if self.check_in_flight.is_some() {
-            if force {
+            if force || manual {
                 self.force_check_pending = true;
             }
             return;
         }
-        let now = now_ms();
-        // Opens are explicit requests for current release information, but the
-        // policy floor keeps Win-key spam from firing repeated no-cache requests.
-        if !should_check_for_update(self.last_check_at, now, force) {
+        let now = Instant::now();
+        if !should_check_for_update(self.last_check_at, now, force, manual) {
             return;
         }
-        self.last_check_at = now;
+        self.last_check_at = Some(now);
         let generation = self.install_generation;
         let version = self.current_version.clone();
         self.check_in_flight = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { updater::check(NETWORK_TIMEOUT, force, &version) })
+                .background_spawn(async move { updater::check(NETWORK_TIMEOUT, force || manual, &version) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if generation == this.install_generation {
@@ -117,14 +125,20 @@ impl UpdateControl {
                         }
                         Err(error) => {
                             prism_core::logs::debug_trace(&format!("update-check-failed {error}"));
-                            this.view = ViewState::Failed { version: "latest".into() };
+                            if manual {
+                                this.update = None;
+                                this.view = ViewState::Failed { version: "latest".into() };
+                                this.app.update(cx, |app, cx| {
+                                    app.show_toast("Update check failed", Some(error), ToastKind::Error, cx)
+                                });
+                            }
                         }
                     }
                 }
                 this.check_in_flight = None;
                 if this.force_check_pending && !this.install_in_flight {
                     this.force_check_pending = false;
-                    this.check_for_update(true, cx);
+                    this.check_for_update(true, false, cx);
                 }
                 cx.notify();
             });
@@ -137,7 +151,7 @@ impl UpdateControl {
         }
         let Some(update) = self.update.clone() else {
             if matches!(self.view, ViewState::Failed { .. }) {
-                self.check_for_update(true, cx);
+                self.check_for_update(true, true, cx);
             }
             return;
         };
@@ -208,7 +222,8 @@ impl UpdateControl {
                     this.view = ViewState::Installing { version: version.clone() };
                     cx.notify();
                 });
-                updater::install(&update, &bytes)
+                let install_update = update.clone();
+                cx.background_spawn(async move { updater::install(&install_update, &bytes) }).await
             }
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -262,23 +277,25 @@ impl Render for UpdateControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (t, _zoom) = theme(cx);
         if self.view == ViewState::Hidden {
-            // `.press`: color, background-color, and scale.
-            let key = gpui::ElementId::Name("update-check".into());
-            let paint = transition::hover_paint(&key, (t.fg_quiet, t.fg), (TRANSPARENT, t.surface_hover), Timing::PRESS, window, cx);
-            let button = transition::press(div().id(key.clone()), &key, true, window, cx);
-            return crate::components::focus::button(button, true, &t)
-                .tooltip(title_tooltip("Check for updates", t.mode))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(r(32.))
-                .rounded(r(7.))
-                .bg(hsla(paint.bg))
-                .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx)))
-                .child(icon("refresh-cw", 14., paint.text))
-                .child(paint.tracker)
-                .into_any_element();
+            let this = cx.entity().downgrade();
+            return icon_button(
+                "update-check",
+                IconButtonProps {
+                    label: "Check for updates",
+                    icon_name: "arrow-down-to-line",
+                    icon_size: 14.,
+                    active: false,
+                    disabled: false,
+                    focus: None,
+                },
+                &t,
+                move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.check_for_update(true, true, cx));
+                },
+                window,
+                cx,
+            )
+            .into_any_element();
         }
         let version = match &self.view {
             ViewState::Available { version }
@@ -291,16 +308,14 @@ impl Render for UpdateControl {
         let busy = matches!(self.view, ViewState::Saving { .. } | ViewState::Downloading { .. } | ViewState::Installing { .. });
         let failed = matches!(self.view, ViewState::Failed { .. });
         let percent = match &self.view {
-            ViewState::Downloading { downloaded, total, .. } => {
-                update_percent(*downloaded as f64, total.map(|t| t as f64))
-            }
+            ViewState::Downloading { downloaded, total, .. } => update_percent(*downloaded, *total),
             _ => None,
         };
         let label = match &self.view {
             ViewState::Available { .. } => format!("Update v{version}"),
             ViewState::Saving { .. } => "Saving settings".into(),
             ViewState::Downloading { .. } => match percent {
-                Some(p) => format!("Update {}%", crate::js::number_to_string(p)),
+                Some(p) => format!("Update {p}%"),
                 None => "Downloading".into(),
             },
             ViewState::Installing { .. } => "Installing".into(),

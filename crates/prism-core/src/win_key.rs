@@ -623,6 +623,9 @@ unsafe fn run_pump(ready: HookReady) {
     .ok();
     let mut msg = MSG::default();
     'pump: loop {
+        if !ACTIVE.load(Ordering::Acquire) {
+            break 'pump;
+        }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_APP {
                 break 'pump;
@@ -770,7 +773,6 @@ fn disable_observation(reason: &str, detail: &str) {
     cancel_pending_win_toggle();
     clear_queued_actions();
     LAST_TOGGLE_MS.store(0, Ordering::Release);
-    crate::host::emit(crate::host::CoreEvent::WinModeFailed(reason.to_string()));
 }
 
 fn clear_queued_actions() {

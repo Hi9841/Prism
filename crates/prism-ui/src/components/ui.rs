@@ -52,30 +52,28 @@ struct TitleTooltip {
 
 impl gpui::Render for TitleTooltip {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-        // Windows 11 tooltip colors (comctl32, small rounded corners).
         let (bg, line, fg) = if self.dark {
-            (gpui::rgb(0x2b2b2b), gpui::rgb(0x3d3d3d), gpui::rgb(0xffffff))
+            (gpui::rgb(0x20222a), gpui::rgb(0x333745), gpui::rgb(0xf4f5f8))
         } else {
-            (gpui::rgb(0xf9f9f9), gpui::rgb(0xe5e5e5), gpui::rgb(0x1a1a1a))
+            (gpui::rgb(0xfcfcfd), gpui::rgb(0xe2e4ec), gpui::rgb(0x181a20))
         };
         if self.text.is_empty() {
             return div();
         }
-        // The control sits under the cursor image (about 20 px tall).
-        div().pt(px(19.)).child(
+        div().pt(px(18.)).child(
             div()
                 .max_w(px(500.))
-                .px(px(8.))
+                .px(px(9.))
                 .py(px(5.))
-                .rounded(px(4.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(line)
                 .bg(bg)
-                .shadow(vec![shadow(0., 2., 6., 0., crate::theme::black(0.18))])
-                .font_family(crate::theme::FONT_SANS_FALLBACK)
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(weight(400.))
+                .shadow(vec![shadow(0., 3., 10., 0., crate::theme::black(0.22))])
+                .font_family(crate::theme::FONT_SANS)
+                .text_size(px(11.5))
+                .line_height(px(15.))
+                .font_weight(weight(500.))
                 .text_color(fg)
                 .child(self.text.clone()),
         )
@@ -105,7 +103,7 @@ pub fn settings_row(title: &str, detail: Option<&str>, control: impl IntoElement
                             .mt(r(2.))
                             .text_size(r(11.5))
                             .text_color(hsla(t.fg_tertiary))
-                            .child(crate::components::pretty_text::pretty(detail.to_owned())),
+                            .child(detail.to_owned()),
                     )
                 }),
         )
@@ -149,9 +147,10 @@ pub fn inset_top_highlight(color: Rgba, radius: f32) -> gpui::Div {
 /* ---------------- Row icon ---------------- */
 
 pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, window: &mut Window, cx: &App) -> AnyElement {
+    let radius = (size * 0.25).clamp(6., 10.);
     match icon_value {
-        PaletteIcon::Tile { icon: lucide, tint } => tile(t.tile(tint).background(), size, t, zoom)
-            .child(icon(&lucide_file(lucide.0), size * 19.0 / 40.0, white(0.95)))
+        PaletteIcon::Tile { icon: lucide, tint } => tile(t.tile(tint).background(), size, radius, t, zoom)
+            .child(icon(&lucide_file(lucide.0), size * 0.48, white(0.95)))
             .into_any_element(),
         PaletteIcon::Emoji { char } => div()
             .flex()
@@ -159,7 +158,7 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
             .items_center()
             .justify_center()
             .size(r(size))
-            .child(div().text_size(r(22.)).line_height(relative(1.0)).child(char.clone()))
+            .child(div().text_size(r((size * 0.6).max(16.))).line_height(relative(1.0)).child(char.clone()))
             .into_any_element(),
         PaletteIcon::Image { src, .. } => {
             let mut frame = div()
@@ -168,11 +167,11 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .rounded(r(10.))
+                .rounded(r(radius))
                 .bg(hsla(t.surface))
                 .size(r(size));
             if let Some(image) = data_url_image(src, window, cx) {
-                frame = frame.child(img(image).size_full().object_fit(ObjectFit::Cover).rounded(r(10.)));
+                frame = frame.child(img(image).size_full().object_fit(ObjectFit::Cover).rounded(r(radius)));
             }
             frame.into_any_element()
         }
@@ -182,18 +181,18 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(r(10.))
+                .rounded(r(radius))
                 .bg(hsla(t.surface))
                 .size(r(size))
-                .child(img(image).size(r(size - 8.)).object_fit(ObjectFit::Contain))
+                .child(img(image).size(r((size - 8.).max(16.))).object_fit(ObjectFit::Contain))
                 .into_any_element(),
-            None => monogram(name, size, t, zoom),
+            None => monogram(name, size, radius, t, zoom),
         },
     }
 }
 
 /// `.tile`: a gradient chip with a top highlight and the tile shadow.
-fn tile(background: gpui::Background, size: f32, t: &Theme, zoom: f32) -> gpui::Div {
+fn tile(background: gpui::Background, size: f32, radius: f32, t: &Theme, zoom: f32) -> gpui::Div {
     div()
         .relative()
         .flex()
@@ -201,20 +200,20 @@ fn tile(background: gpui::Background, size: f32, t: &Theme, zoom: f32) -> gpui::
         .items_center()
         .justify_center()
         .size(r(size))
-        .rounded(r(10.))
+        .rounded(r(radius))
         .bg(background)
         .shadow(zoomed(shadow_tile(t), zoom))
-        .child(inset_top_highlight(white(0.14), 10.))
+        .child(inset_top_highlight(white(0.14), radius))
 }
 
-fn monogram(name: &str, size: f32, t: &Theme, zoom: f32) -> AnyElement {
+fn monogram(name: &str, size: f32, radius: f32, t: &Theme, zoom: f32) -> AnyElement {
     let hue = hue_for_name(name);
-    tile(t.mono_tile(hue).background(), size, t, zoom)
+    tile(t.mono_tile(hue).background(), size, radius, t, zoom)
         .child(
             div()
                 .font_weight(weight(600.))
                 .text_color(hsla(Rgba { a: 0.9, ..white(1.0) }))
-                .text_size(r((size * 0.34).max(11.)))
+                .text_size(r((size * 0.36).max(11.)))
                 .line_height(relative(1.45))
                 .child(name_to_monogram(name)),
         )
@@ -247,27 +246,31 @@ pub fn lucide_file(display_name: &str) -> String {
 
 pub fn section_label(label: &str, t: &Theme) -> gpui::Div {
     div()
-        .pb(r(6.))
-        .pt(r(16.))
-        .text_size(r(11.))
+        .text_size(r(10.5))
         .font_weight(weight(600.))
+        .line_height(relative(1.45))
         .text_color(hsla(t.fg_quiet))
         .child(label.to_uppercase())
 }
 
 /* ---------------- Toggle ---------------- */
 
+pub struct ToggleProps {
+    pub checked: bool,
+    pub disabled: bool,
+    pub zoom: f32,
+}
+
 /// A switch. `on_change` receives the next value.
 pub fn toggle(
     id: impl Into<ElementId>,
-    checked: bool,
-    disabled: bool,
+    props: ToggleProps,
     t: &Theme,
-    zoom: f32,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let ToggleProps { checked, disabled, zoom } = props;
     let id: ElementId = id.into();
     // The knob: `transition-transform duration-150 ease-out-soft`. The track: `transition-colors duration-200`.
     let progress = transition::number(&id, "knob", if checked { 1.0 } else { 0.0 }, Timing { ms: 150, ease: motion::ease_out_soft }, window, cx);
@@ -343,17 +346,22 @@ pub struct SegmentOption {
     pub label: SharedString,
 }
 
+pub struct SegmentedProps<'a> {
+    pub value: &'a str,
+    pub options: Vec<SegmentOption>,
+    pub disabled: bool,
+    pub zoom: f32,
+}
+
 pub fn segmented(
     id: impl Into<ElementId>,
-    value: &str,
-    options: Vec<SegmentOption>,
-    disabled: bool,
+    props: SegmentedProps<'_>,
     t: &Theme,
-    zoom: f32,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(SharedString, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let SegmentedProps { value, options, disabled, zoom } = props;
     let id: ElementId = id.into();
     let active_index = options.iter().position(|o| o.value.as_ref() == value).unwrap_or(0);
     // `inline-grid` with equal `1fr` columns: every segment is as wide as the widest.
@@ -400,7 +408,7 @@ pub fn segmented(
         .rounded(r(10.))
         .bg(hsla(t.surface))
         .p(r(3.))
-        .when(disabled, |d| d.opacity(0.55))
+        .when(disabled, |d| d.opacity(0.45))
         .child(inset_top_highlight(white(0.04), 10.))
         .child(
             div()
@@ -410,9 +418,9 @@ pub fn segmented(
                 .left(r(3. + segment * position))
                 .w(r(segment))
                 .rounded(r(7.))
-                .bg(hsla(t.seg_active))
-                .shadow(zoomed(vec![shadow(0., 1., 3., 0., t.shade(0.25))], zoom))
-                .child(inset_top_highlight(white(0.08), 7.)),
+                .bg(hsla(if disabled { crate::theme::fade(t.seg_active, 35.0) } else { t.seg_active }))
+                .when(!disabled, |d| d.shadow(zoomed(vec![shadow(0., 1., 3., 0., t.shade(0.25))], zoom)))
+                .child(inset_top_highlight(white(if disabled { 0.03 } else { 0.08 }), 7.)),
         )
         .children(options.into_iter().enumerate().map(|(index, option)| {
             let active = index == active_index;
@@ -420,7 +428,15 @@ pub fn segmented(
             let value = option.value.clone();
             let segment_id = ElementId::Name(format!("{id}-{index}").into());
             let (hovered, hover) = transition::hover(&segment_id, window, cx);
-            let text = if active { t.fg } else if hovered { t.fg_secondary } else { t.fg_tertiary };
+            let text = if disabled {
+                t.fg_tertiary
+            } else if active {
+                t.fg
+            } else if hovered {
+                t.fg_secondary
+            } else {
+                t.fg_tertiary
+            };
             // `transition-colors duration-150`.
             let text = transition::color(&segment_id, "text", text, Timing::tw(150), window, cx);
             div()
@@ -446,9 +462,11 @@ pub fn segmented(
 
 /* ---------------- Icon button ---------------- */
 
-pub struct IconButtonProps {
+pub struct IconButtonProps<'a> {
     /// `aria-label` and `title`.
     pub label: &'static str,
+    pub icon_name: &'a str,
+    pub icon_size: f32,
     pub active: bool,
     pub disabled: bool,
     /// A handle the caller focuses (`[data-settings-trigger]`).
@@ -458,15 +476,13 @@ pub struct IconButtonProps {
 /// A 32px square icon button (`IconButton`) with a lucide icon.
 pub fn icon_button(
     id: impl Into<ElementId>,
-    props: IconButtonProps,
+    props: IconButtonProps<'_>,
     t: &Theme,
-    icon_name: &str,
-    icon_size: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Stateful<gpui::Div> {
-    let IconButtonProps { label, active, disabled, focus } = props;
+    let IconButtonProps { label, icon_name, icon_size, active, disabled, focus } = props;
     let id: ElementId = id.into();
     let (hovered, hover) = transition::hover(&id, window, cx);
     let hovered = hovered && !active && !disabled;

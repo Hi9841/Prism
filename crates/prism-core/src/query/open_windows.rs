@@ -101,10 +101,14 @@ pub fn focus(hwnd_value: i64) -> Result<(), String> {
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, detail: LPARAM) -> BOOL {
+    let windows = unsafe { &mut *(detail.0 as *mut Vec<OpenWindow>) };
+    if windows.len() >= 64 {
+        return BOOL(0);
+    }
     if let Some(window) = describe(hwnd) {
-        let windows = unsafe { &mut *(detail.0 as *mut Vec<OpenWindow>) };
-        if windows.len() < 64 {
-            windows.push(window);
+        windows.push(window);
+        if windows.len() >= 64 {
+            return BOOL(0);
         }
     }
     BOOL(1)

@@ -94,12 +94,13 @@ fn assert_places_match_paths(store: &FileStore) {
     let inner = store.read();
     for segment in inner.segments() {
         for entry in 1..segment.entries() {
-            if segment.flags[entry] & FLAG_DEAD != 0 || !segment.parent_alive(entry) {
+            let flags = segment.flags_of(entry);
+            if flags & FLAG_DEAD != 0 || !segment.parent_alive(entry) {
                 continue;
             }
             let path = segment.path_of(entry as u32);
-            let lower = segment.names.name(segment.lower_of(entry) as usize);
-            let penalty = i32::from(segment.flags[entry] & FLAG_PENALTY_MASK) * PENALTY_STEP;
+            let lower = segment.name_str(segment.lower_of(entry) as usize);
+            let penalty = i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
             assert_eq!(penalty, path_penalty(&path, lower), "penalty of {path}");
             let places = (path_depth(&path).min(0xffff) as u32) << 16 | path.len().min(0xffff) as u32;
             assert_eq!(segment.places_of(entry as u32), places, "places of {path}");
@@ -785,17 +786,34 @@ fn a_changed_byte_or_a_short_file_does_not_load() {
 
 #[test]
 fn a_bad_index_with_good_checksums_does_not_load() {
-    // The checksums protect against damage; the load checks the indexes too,
-    // so a writer bug cannot crash a search.
     let temp = TempDir::new();
     let path = temp.0.join("file-index.bin");
+    let bad = temp.0.join("bad-index.bin");
     let (store, _) = store_with(sample());
     store.save(&path).expect("save");
-    let mut segments = super::super::snapshot::read(&path).expect("read");
-    let mut segment = segments.pop().unwrap();
-    segment.parent[3] = 9_999;
-    super::super::snapshot::write(&path, &[&segment]).expect("write");
-    assert!(FileStore::load(&path).is_err());
+    let segments = super::super::snapshot::read(&path).expect("read");
+    let seg = &segments[0];
+    let mut bad_parent = seg.base_ref().parent.as_slice().to_vec();
+    bad_parent[3] = 9_999;
+    let corrupt_base = Base {
+        len_offsets: seg.base_ref().len_offsets,
+        names_text: TextBuf::from_string(seg.base_ref().names_text.as_str().to_owned()),
+        names_ends: Buf::owned(seg.base_ref().names_ends.as_slice().to_vec()),
+        names_masks: Buf::owned(seg.base_ref().names_masks.as_slice().to_vec()),
+        names_heads: Buf::owned(seg.base_ref().names_heads.as_slice().to_vec()),
+        variants_text: TextBuf::from_string(seg.base_ref().variants_text.as_str().to_owned()),
+        variants_ends: Buf::owned(seg.base_ref().variants_ends.as_slice().to_vec()),
+        variants_lower: Buf::owned(seg.base_ref().variants_lower.as_slice().to_vec()),
+        parent: Buf::owned(bad_parent),
+        display: Buf::owned(seg.base_ref().display.as_slice().to_vec()),
+        flags: Buf::owned(seg.base_ref().flags.as_slice().to_vec()),
+        seq: Buf::owned(seg.base_ref().seq.as_slice().to_vec()),
+        next: Buf::owned(seg.base_ref().next.as_slice().to_vec()),
+        record_keys: Buf::owned(seg.base_ref().record_keys.as_slice().to_vec()),
+        record_vals: Buf::owned(seg.base_ref().record_vals.as_slice().to_vec()),
+    };
+    super::super::snapshot::write_base(&bad, &seg.meta, &corrupt_base).expect("write");
+    assert!(FileStore::load(&bad).is_err());
 }
 
 #[test]
@@ -818,35 +836,50 @@ fn places_stop_at_the_limit_and_follow_a_folder_rename() {
 }
 
 #[test]
-fn a_version_2_snapshot_still_loads() {
+fn mapped_snapshot_uses_zero_private_heap_and_supports_live_delta_resave() {
     let temp = TempDir::new();
     let path = temp.0.join("file-index.bin");
-    let (store, slot) = store_with({
-        let mut nodes = sample();
-        nodes.push(file(31, 11, "Ünïcode-Näme.TXT"));
-        nodes
-    });
-    store.apply(slot, &[FsChange::Remove { record: 22, seq: 1 }]);
-    let segments = store.read();
-    let segments: Vec<&Segment> = segments.segments().collect();
-    super::super::snapshot::write_version_2(&path, &segments).expect("write version 2");
-    drop(segments);
-    // The old layout has the places section, so it is longer.
-    let current = temp.0.join("current.bin");
-    store.save(&current).expect("save");
-    assert!(std::fs::metadata(&path).unwrap().len() > std::fs::metadata(&current).unwrap().len());
+    let (store, slot) = store_with(sample());
+    assert!(store.memory_bytes() > 0);
+    assert_eq!(store.mapped_bytes(), 0);
 
-    let loaded = FileStore::load(&path).expect("load version 2");
-    for query in ["report", "budget", "ünïcode", "docs", "txt"] {
-        assert_eq!(find(&loaded, query), find(&store, query), "query {query}");
-    }
-    assert_eq!(loaded.live_count(slot), store.live_count(slot));
-    assert_places_match_paths(&loaded);
-    // The next save writes the new version, and it loads again.
-    let saved = temp.0.join("saved.bin");
-    loaded.save(&saved).expect("save");
-    assert_eq!(std::fs::read(&saved).unwrap(), std::fs::read(&current).unwrap());
-    assert_eq!(find(&FileStore::load(&saved).unwrap(), "report"), find(&store, "report"));
+    // save_and_map converts the owned store to zero-copy mmap immediately.
+    store.save_and_map(&path).expect("save_and_map");
+    assert_eq!(store.memory_bytes(), 0);
+    assert!(store.mapped_bytes() > 0);
+    assert_eq!(sorted(find(&store, "report")), vec!["C:\\Users\\hi\\Docs\\report.txt", "C:\\Users\\hi\\Report-2.TXT"]);
+
+    // Live mutations go into the small delta overlay and remain searchable (including typo pass).
+    store.apply(slot, &[upsert(file(80, 12, "DeltaNote.md")), FsChange::Remove { record: 22, seq: 1 }]);
+    assert!(store.memory_bytes() > 0);
+    assert_eq!(find(&store, "deltanote"), vec!["C:\\Users\\hi\\Docs\\DeltaNote.md"]);
+    assert!(find(&store, "budget").is_empty());
+    let typo_tokens = ["deltanot"];
+    let typo_query = NameQuery::new("deltanot", &typo_tokens);
+    let typo_found = store.candidates(&typo_query, 10, true, &|| false);
+    assert!(
+        typo_found.entries.iter().any(|e| e.display_path.ends_with("DeltaNote.md"))
+            || typo_found.typos.iter().any(|(e, _)| e.display_path.ends_with("DeltaNote.md"))
+    );
+
+    // Re-saving over the same mapped path unmaps cleanly on Windows and returns private heap to 0.
+    store.save_and_map(&path).expect("second save_and_map over mapped file");
+    assert_eq!(store.memory_bytes(), 0);
+    assert!(store.mapped_bytes() > 0);
+    assert_eq!(find(&store, "deltanote"), vec!["C:\\Users\\hi\\Docs\\DeltaNote.md"]);
+    assert!(find(&store, "budget").is_empty());
+}
+
+#[test]
+fn sparse_high_mft_records_do_not_bloat_memory() {
+    let (store, slot) = store_with(vec![
+        dir(50_000_000, 5, "SparseDir"),
+        file(50_000_001, 50_000_000, "sparse-file.txt"),
+    ]);
+    assert!(store.memory_bytes() < 4_096, "got {} bytes", store.memory_bytes());
+    assert_eq!(find(&store, "sparse-file"), vec!["C:\\SparseDir\\sparse-file.txt"]);
+    store.apply(slot, &[FsChange::Remove { record: 50_000_001, seq: 1 }]);
+    assert!(find(&store, "sparse-file").is_empty());
 }
 
 /// The display path of every live entry, sorted.
@@ -855,7 +888,7 @@ fn all_paths(store: &FileStore) -> Vec<String> {
     let mut paths = Vec::new();
     for segment in inner.segments() {
         for entry in 1..segment.entries() {
-            if segment.flags[entry] & FLAG_DEAD == 0 && segment.parent_alive(entry) {
+            if segment.flags_of(entry) & FLAG_DEAD == 0 && segment.parent_alive(entry) {
                 paths.push(segment.path_of(entry as u32));
             }
         }
@@ -954,6 +987,7 @@ fn compaction_keeps_the_exact_names_of_the_entries_it_keeps() {
 fn the_snapshot_keeps_case_variants() {
     let temp = TempDir::new();
     let path = temp.0.join("file-index.bin");
+    let bad = temp.0.join("bad-variant.bin");
     let (store, slot) = store_with(case_nodes());
     store.save(&path).expect("save");
     let loaded = FileStore::load(&path).expect("load");
@@ -966,59 +1000,29 @@ fn the_snapshot_keeps_case_variants() {
     assert!(found.contains(&"C:\\docs\\ReadMe.md".to_string()), "{found:?}");
     assert_places_match_paths(&loaded);
     // A variant number past the table does not load.
-    let mut segments = super::super::snapshot::read(&path).expect("read");
-    let mut segment = segments.pop().unwrap();
-    segment.display[3] = VARIANT_TAG | 99;
-    super::super::snapshot::write(&path, &[&segment]).expect("write");
-    assert!(FileStore::load(&path).is_err());
-}
-
-#[test]
-fn a_version_3_snapshot_loads_and_converts_its_display_table() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, slot) = store_with(case_nodes());
-    store.apply(slot, &[FsChange::Remove { record: 25, seq: 1 }]);
-    let segments = store.read();
-    let segments: Vec<&Segment> = segments.segments().collect();
-    super::super::snapshot::write_version_3(&path, &segments).expect("write version 3");
-    drop(segments);
-    // The old layout has one display name for each exact-case name, so its
-    // bytes differ from the current layout.
-    let current = temp.0.join("current.bin");
-    store.save(&current).expect("save");
-    assert_ne!(std::fs::read(&path).unwrap(), std::fs::read(&current).unwrap());
-
-    let loaded = FileStore::load(&path).expect("load version 3");
-    assert_eq!(all_paths(&loaded), all_paths(&store));
-    for query in ["readme", "docs", "ünïcode", "plain", "txt"] {
-        assert_eq!(find(&loaded, query), find(&store, query), "query {query}");
-    }
-    assert_eq!(loaded.live_count(slot), store.live_count(slot));
-    assert_places_match_paths(&loaded);
-    // The next save writes version 4, equal to a save of the first store.
-    let saved = temp.0.join("saved.bin");
-    loaded.save(&saved).expect("save");
-    assert_eq!(std::fs::read(&saved).unwrap(), std::fs::read(&current).unwrap());
-}
-
-#[test]
-fn a_bad_display_table_in_an_old_snapshot_does_not_load() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, _) = store_with(case_nodes());
-    let segments = store.read();
-    let segments: Vec<&Segment> = segments.segments().collect();
-    super::super::snapshot::write_version_3(&path, &segments).expect("write version 3");
-    drop(segments);
-    FileStore::load(&path).expect("the good file loads");
-    // An entry's display number past the old table. The sections get good
-    // checksums when written again, so only the index test catches it.
-    let mut segments = super::super::snapshot::read(&path).expect("read");
-    let mut segment = segments.pop().unwrap();
-    segment.display[2] = 9_999;
-    super::super::snapshot::write_version_3(&path, &[&segment]).expect("write");
-    assert!(FileStore::load(&path).is_err());
+    let segments = super::super::snapshot::read(&path).expect("read");
+    let seg = &segments[0];
+    let mut bad_display = seg.base_ref().display.as_slice().to_vec();
+    bad_display[3] = VARIANT_TAG | 99;
+    let corrupt_base = Base {
+        len_offsets: seg.base_ref().len_offsets,
+        names_text: TextBuf::from_string(seg.base_ref().names_text.as_str().to_owned()),
+        names_ends: Buf::owned(seg.base_ref().names_ends.as_slice().to_vec()),
+        names_masks: Buf::owned(seg.base_ref().names_masks.as_slice().to_vec()),
+        names_heads: Buf::owned(seg.base_ref().names_heads.as_slice().to_vec()),
+        variants_text: TextBuf::from_string(seg.base_ref().variants_text.as_str().to_owned()),
+        variants_ends: Buf::owned(seg.base_ref().variants_ends.as_slice().to_vec()),
+        variants_lower: Buf::owned(seg.base_ref().variants_lower.as_slice().to_vec()),
+        parent: Buf::owned(seg.base_ref().parent.as_slice().to_vec()),
+        display: Buf::owned(bad_display),
+        flags: Buf::owned(seg.base_ref().flags.as_slice().to_vec()),
+        seq: Buf::owned(seg.base_ref().seq.as_slice().to_vec()),
+        next: Buf::owned(seg.base_ref().next.as_slice().to_vec()),
+        record_keys: Buf::owned(seg.base_ref().record_keys.as_slice().to_vec()),
+        record_vals: Buf::owned(seg.base_ref().record_vals.as_slice().to_vec()),
+    };
+    super::super::snapshot::write_base(&bad, &seg.meta, &corrupt_base).expect("write");
+    assert!(FileStore::load(&bad).is_err());
 }
 
 /// The journal reader tells the UI to refresh its results only when a batch
@@ -1044,4 +1048,150 @@ fn apply_reports_whether_an_entry_changed() {
     assert!(store.apply(slot, &[upsert(file(23, 12, "new.md"))]));
     assert!(store.apply(slot, &[upsert(file(23, 12, "renamed.md"))]));
     assert!(store.apply(slot, &[FsChange::Remove { record: 23, seq: 1 }]));
+}
+
+#[test]
+fn save_and_map_invalidates_inflight_compaction() {
+    let temp = TempDir::new();
+    let path = temp.0.join("file-index.bin");
+    let (store, slot) = store_with(sample());
+    store.apply(slot, &[FsChange::Remove { record: 22, seq: 1 }]);
+    let begun = store.compact_begin(slot).expect("compaction begun");
+    let (fresh, _) = store.compact_build(slot, &begun).expect("compaction built");
+
+    // A concurrent `save_and_map` remaps the segment with a fresh id,
+    // invalidating the stale compaction so it cannot drop USN writes or read
+    // shifted record arrays.
+    store.save_and_map(&path).expect("save_and_map");
+    store.apply(slot, &[upsert(file(99, 12, "after-save.txt"))]);
+    assert!(store.compact_finish(slot, begun.id, fresh).is_none());
+    assert_eq!(find(&store, "after-save"), vec!["C:\\Users\\hi\\Docs\\after-save.txt"]);
+}
+
+#[test]
+fn load_fast_and_verify_snapshot_round_trip() {
+    let temp = TempDir::new();
+    let path = temp.0.join("file-index.bin");
+    let (store, _) = store_with(case_nodes());
+    store.save(&path).expect("save");
+
+    let fast = FileStore::load_fast(&path).expect("load_fast");
+    assert_eq!(find(&fast, "readme"), find(&store, "readme"));
+    assert_eq!(find(&fast, "ünïcode"), find(&store, "ünïcode"));
+    FileStore::verify_snapshot(&path).expect("verify_snapshot");
+    fast.mark_verified();
+    assert_eq!(find(&fast, "readme"), find(&store, "readme"));
+
+    // Flipping a payload byte fails `verify_snapshot`.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    let corrupt = temp.0.join("corrupt.bin");
+    std::fs::write(&corrupt, &bytes).unwrap();
+    assert!(FileStore::verify_snapshot(&corrupt).is_err());
+}
+
+#[test]
+fn sorted_pruned_search_matches_brute_force() {
+    let mut nodes = vec![
+        dir(10, 5, "Users"),
+        dir(11, 10, "hi"),
+        dir(12, 11, "node_modules"),
+        dir(13, 5, "Windows"),
+        dir(14, 11, "png"),
+    ];
+    let exts = ["png", "dll", "rs", "txt", "md"];
+    let mut rec = 100u64;
+    for i in 0..2500u64 {
+        let parent = match i % 4 {
+            0 => 11,
+            1 => 12,
+            2 => 13,
+            _ => 10,
+        };
+        let ext = exts[(i % exts.len() as u64) as usize];
+        let name = if i % 17 == 0 {
+            format!("icon.{ext}")
+        } else if i % 19 == 0 {
+            format!("item-{:04}.{ext}", i % 40)
+        } else {
+            format!("file-{i:05}.{ext}")
+        };
+        nodes.push(file(rec, parent, &name));
+        rec += 1;
+    }
+    // Same name as both a directory and a file to verify directory bonus handling.
+    nodes.push(dir(rec, 11, "item-0005.png"));
+    rec += 1;
+    nodes.push(file(rec, 11, "Ünïcode-file.png"));
+
+    let (store, slot) = store_with(nodes);
+    // Add live delta entries (both a reused base name as a dir and a brand-new delta name).
+    store.apply(
+        slot,
+        &[
+            upsert(dir(90_000, 11, "icon.png")),
+            upsert(file(90_001, 11, "delta-fresh.png")),
+            FsChange::Remove { record: 100, seq: 1 },
+        ],
+    );
+
+    let temp = TempDir::new();
+    let path = temp.0.join("diff-test.bin");
+    store.save_and_map(&path).expect("save_and_map");
+
+    // Re-add one more delta entry after mapping so both Base and Delta are exercised.
+    store.apply(slot, &[upsert(file(90_002, 11, "post-map.png"))]);
+
+    let queries = ["png", "icon", "item-0005", "file", "dll", "ui", "delta", "ünïcode", "post"];
+    for q in queries {
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let parsed = NameQuery::new(q, &tokens);
+        let limit = 8;
+        let wanted = (limit * CANDIDATES_PER_RESULT).max(MIN_CANDIDATES);
+        let got: Vec<String> = store
+            .candidates(&parsed, limit, false, &|| false)
+            .entries
+            .into_iter()
+            .map(|e| e.display_path)
+            .collect();
+
+        // Independent brute-force reference over every live entry in the store.
+        let inner = store.read();
+        let mut brute: Vec<Hit> = Vec::new();
+        for seg in inner.segments() {
+            for entry in 1..seg.entries() {
+                let flags = seg.flags_of(entry);
+                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 || !seg.parent_alive(entry) {
+                    continue;
+                }
+                let lower_id = seg.lower_of(entry);
+                let text = seg.name_str(lower_id as usize);
+                if !parsed.admits(text) {
+                    continue;
+                }
+                let is_dir = flags & FLAG_DIRECTORY != 0;
+                let Some(ns) = name_score(text, is_dir, &tokens, q) else {
+                    continue;
+                };
+                let score = ns - i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
+                brute.push(Hit {
+                    score,
+                    index: entry as u32,
+                    name: lower_id,
+                    seg: seg.slot,
+                    typo: false,
+                    places: seg.places_of(entry as u32),
+                });
+            }
+        }
+        brute.sort_unstable_by(|a, b| inner.compare(a, b));
+        brute.truncate(wanted);
+        let expected: Vec<String> = brute
+            .iter()
+            .map(|h| inner.seg(h.seg).candidate(h).display_path)
+            .collect();
+
+        assert_eq!(got, expected, "pruned search diverged from brute force on query {q:?}");
+    }
 }

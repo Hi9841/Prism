@@ -154,10 +154,14 @@ impl TextInput {
             return;
         }
         self.content = text;
+        self.last_layout = None;
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
-        self.restart_blink(cx);
+        self.caret_visible = true;
+        if self.blink.is_some() {
+            self.restart_blink(cx);
+        }
         cx.notify();
     }
 
@@ -178,8 +182,13 @@ impl TextInput {
         self.focus_handle.is_focused(window) && window.is_window_active() && !self.quiet_focus
     }
 
-    fn wake(&mut self) {
+    pub fn wake(&mut self) {
         self.quiet_focus = false;
+    }
+
+    /// Inserts text at the current selection (waking quiet focus) and emits `Changed`.
+    pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, text, window, cx);
     }
 
     /// Caret to the end (`setSelectionRange(len, len)`).
@@ -188,7 +197,10 @@ impl TextInput {
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
-        self.restart_blink(cx);
+        self.caret_visible = true;
+        if self.blink.is_some() {
+            self.restart_blink(cx);
+        }
         cx.emit(Changed(self.content.clone()));
         cx.notify();
     }
@@ -334,6 +346,10 @@ impl TextInput {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
+            if !event.dragging() {
+                self.is_selecting = false;
+                return;
+            }
             self.select_to(self.index_for_mouse_position(event.position), cx);
         }
     }
@@ -360,7 +376,10 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
-        self.restart_blink(cx);
+        self.caret_visible = true;
+        if self.blink.is_some() {
+            self.restart_blink(cx);
+        }
         cx.notify()
     }
 
@@ -381,7 +400,11 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
+        let mut idx = line.closest_index_for_x(position.x - bounds.left() + self.scroll_x).min(self.content.len());
+        while idx > 0 && !self.content.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -429,7 +452,9 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let start = self.offset_from_utf16(range_utf16.start);
+        let end = self.offset_from_utf16(range_utf16.end);
+        start.min(end)..start.max(end)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -447,8 +472,7 @@ impl TextInput {
     fn previous_word(&self, offset: usize) -> usize {
         self.content
             .split_word_bound_indices()
-            .filter(|(idx, word)| *idx < offset && !word.trim().is_empty())
-            .last()
+            .rfind(|(idx, word)| *idx < offset && !word.trim().is_empty())
             .map(|(idx, _)| idx)
             .unwrap_or(0)
     }
@@ -555,6 +579,7 @@ impl EntityInputHandler for TextInput {
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
         let changed = next != self.content;
         self.content = next;
+        self.last_layout = None;
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -578,15 +603,19 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let single_line: String = new_text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let new_text = self.clamp_to_max(&range, &single_line);
         self.wake();
-        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+        self.content = (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
+        self.last_layout = None;
+        self.selection_reversed = false;
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
         // `new_selected_range_utf16` is a caret inside the composition string
         // (`GCS_CURSORPOS`), not an offset into the whole field.
         let caret = match new_selected_range_utf16.as_ref() {
             Some(sel) => {
-                let start = utf8_index_at_utf16(new_text, sel.start);
-                let end = utf8_index_at_utf16(new_text, sel.end);
+                let start = utf8_index_at_utf16(&new_text, sel.start);
+                let end = utf8_index_at_utf16(&new_text, sel.end);
                 start.min(end)..start.max(end)
             }
             None => new_text.len()..new_text.len(),

@@ -1,0 +1,720 @@
+{
+  "backdrop": "#1c1d22",
+  "scenarios": [
+    {
+      "name": "smoke",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home"
+        }
+      ]
+    },
+    {
+      "name": "home-populated",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home-top"
+        },
+        {
+          "wheel": [
+            320,
+            400,
+            600
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "home-scrolled"
+        }
+      ]
+    },
+    {
+      "name": "home-empty",
+      "fixture": "empty",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home-empty"
+        }
+      ]
+    },
+    {
+      "name": "home-keyboard",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "wait": 200
+        },
+        {
+          "capture": "home-third-row"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 700
+        }
+      ]
+    },
+    {
+      "name": "app-search-launch",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "typed-note"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 700
+        }
+      ]
+    },
+    {
+      "name": "app-search-packaged",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "spo"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "typed-spo"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 700
+        }
+      ]
+    },
+    {
+      "name": "app-search-escape",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "spo"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "before-escape"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "after-escape"
+        }
+      ]
+    },
+    {
+      "name": "app-search-nomatch",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "zzqx"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "no-match"
+        }
+      ]
+    },
+    {
+      "name": "app-search-overflow",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "contoso"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "long-name"
+        }
+      ]
+    },
+    {
+      "name": "file-search-open",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "file-results"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "file-second"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 700
+        }
+      ]
+    },
+    {
+      "name": "file-search-path",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "C:\\Users\\demo\\"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "path-browse"
+        }
+      ]
+    },
+    {
+      "name": "file-search-indexing",
+      "fixture": "empty",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "indexing"
+        }
+      ]
+    },
+    {
+      "name": "calculator-copy",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "12*8"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "calc-result"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "calc-copied"
+        }
+      ]
+    },
+    {
+      "name": "calculator-context-menu",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "12*8"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "key": "shift-f10"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "calc-menu"
+        }
+      ]
+    },
+    {
+      "name": "context-menu-keys",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "shift-f10"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "menu-open"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "menu-closed"
+        }
+      ]
+    },
+    {
+      "name": "context-menu-admin",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "key": "menu"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "menu-app"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "menu-app-down"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 700
+        }
+      ]
+    },
+    {
+      "name": "settings-open-close",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "settings-open"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "settings-closed"
+        }
+      ]
+    },
+    {
+      "name": "settings-close-x",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            604,
+            34
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "closed-by-x"
+        }
+      ]
+    },
+    {
+      "name": "settings-theme-system",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            355,
+            168
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "theme-system"
+        }
+      ]
+    },
+    {
+      "name": "settings-theme-light",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            481,
+            168
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "theme-light"
+        }
+      ]
+    },
+    {
+      "name": "settings-accent",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            397,
+            266
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "accent-changed"
+        }
+      ]
+    },
+    {
+      "name": "power-plan-switch",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "power"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "plans"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "plan-switched"
+        }
+      ]
+    },
+    {
+      "name": "power-menu",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            604,
+            598
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "power-menu-open"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "power-menu-closed"
+        }
+      ]
+    },
+    {
+      "name": "windows-action",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "display"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "actions"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 600
+        }
+      ]
+    },
+    {
+      "name": "gpu-loss-recovery",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "before-loss"
+        },
+        {
+          "wait": 4500
+        },
+        {
+          "capture": "after-recovery"
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-recovery"
+        }
+      ]
+    }
+  ]
+}

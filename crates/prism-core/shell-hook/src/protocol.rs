@@ -20,7 +20,6 @@ pub const EVENT_TASKBAR_START_CLICK_Y: usize = 10;
 pub const CONTROL_START_ICON_REFRESH: usize = 11;
 pub const CONTROL_START_ICON_SHUTDOWN: usize = 12;
 pub const EVENT_START_ICON_SHUTDOWN: usize = 13;
-pub const EVENT_START_ICON_REFRESHED: usize = 14;
 pub const CONTROL_SEARCH_RECT_LEFT: usize = 15;
 pub const CONTROL_SEARCH_RECT_TOP: usize = 16;
 pub const CONTROL_SEARCH_RECT_RIGHT: usize = 17;
@@ -30,7 +29,6 @@ pub const CONTROL_TASKBAR_PIN: usize = 20;
 pub const CONTROL_TASKBAR_UNPIN: usize = 21;
 pub const EVENT_TASKBAR_PIN_COMPLETED: usize = 22;
 pub const CONTROL_FOREGROUND_WINDOW: usize = 23;
-pub const EVENT_FOREGROUND_RESULT: usize = 24;
 pub const EVENT_SHELL_START_COMMAND: usize = 25;
 pub const EVENT_SHELL_SEARCH_COMMAND: usize = 26;
 pub const EVENT_TASKBAR_POINTER: usize = 27;
@@ -42,8 +40,7 @@ pub const EVENT_TASKBAR_POINTER: usize = 27;
 /// - `%LOCALAPPDATA%\app.prism.launcher`: the bridge DLL (`shell-hook\`,
 ///   `shell_bridge`) and the pin request file (`pin_target_path`).
 /// - `%LOCALAPPDATA%\Prism\logs`: the always-on logs (`logs::dir`).
-/// - `%TEMP%\Prism`: the debug trace (`logs::debug_trace`) and the pin request
-///   file when neither `%LOCALAPPDATA%` nor `%APPDATA%` is set.
+/// - `%TEMP%\Prism`: the pin request file when neither `%LOCALAPPDATA%` nor `%APPDATA%` is set.
 ///
 /// `app.prism.launcher` is the Tauri app's identifier.
 pub const DATA_DIR_NAME: &str = "app.prism.launcher";

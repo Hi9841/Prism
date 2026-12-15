@@ -7,10 +7,9 @@ publish.workspace = true
 
 [dependencies]
 prism-vocab = { path = "../prism-vocab" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-rusqlite = { version = "0.33", features = ["bundled", "trace"] }
 windows = { version = "0.61", features = [
   "Win32_Devices_HumanInterfaceDevice",
   "Win32_Foundation",
@@ -50,4 +49,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 base64 = "0.22"
 # FFF's typo-tolerant SIMD matcher (the engine inside fff-search).
 neo_frizbee = "0.13.3"
+memmap2 = "0.9"
+crc32fast = "1"
+rayon = "1"
 windows-core = "0.61"

@@ -50,8 +50,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use util::post_inc;
-use util::{ResultExt, measure};
+use crate::util::{ResultExt, measure, post_inc};
 use uuid::Uuid;
 
 mod prompts;

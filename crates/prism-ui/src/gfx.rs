@@ -41,10 +41,8 @@ impl AssetSource for Assets {
     }
 }
 
-/// Chromium scrolls 100/3 px per wheel line on Windows (Step 2, M3), at any
-/// zoom. GPUI scrolls an overflow container by its own line height, so scroll
-/// containers carry this line height and their content resets it.
-pub const CHROMIUM_LINE_PX: f32 = 100.0 / 3.0;
+/// Scroll distance per wheel line in logical px.
+pub const SCROLL_LINE_PX: f32 = 36.0;
 
 /// A CSS pixel length that scales with the view zoom (`px / 16` rems).
 pub fn r(px: f32) -> Rems {
@@ -107,30 +105,74 @@ pub fn parity() -> Option<ParityOptions> {
     PARITY.get().copied()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ImageKey {
+    len: usize,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+impl ImageKey {
+    fn of(url: &str) -> Self {
+        let bytes = url.as_bytes();
+        // Dual independent 64-bit hashes (128-bit fingerprint + exact byte length) avoid
+        // duplicating 10-100 KB base64 URL strings as map keys while keeping O(1) lookup.
+        let mut a = 0xcbf2_9ce4_8422_2325_u64;
+        let mut b = 0x9e37_79b9_7f4a_7c15_u64 ^ bytes.len() as u64;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            a = (a ^ word).wrapping_mul(0x0100_0000_01b3);
+            b = b.rotate_left(27).wrapping_add(word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for &byte in rem {
+            a = (a ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            b = b.rotate_left(13).wrapping_add(u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        Self { len: bytes.len(), hash_a: a, hash_b: b }
+    }
+}
+
+struct ImageCacheEntry {
+    image: Option<Arc<RenderImage>>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct ImageCache {
+    map: HashMap<ImageKey, ImageCacheEntry>,
+    tick: u64,
+}
+
 /// `data:image/...;base64,` URLs (icons and thumbnails), decoded to pixels and
-/// cached by URL. `None` marks a URL that does not decode.
-static DATA_IMAGES: LazyLock<Mutex<HashMap<String, Option<Arc<RenderImage>>>>> = LazyLock::new(Mutex::default);
-const DATA_IMAGE_CACHE_LIMIT: usize = 1024;
+/// cached by 128-bit fingerprint with incremental LRU eviction.
+static DATA_IMAGES: LazyLock<Mutex<ImageCache>> = LazyLock::new(Mutex::default);
+const DATA_IMAGE_CACHE_LIMIT: usize = 512;
 
 /// The pixels of a data URL image, ready to paint in this frame.
-///
-/// The decode is synchronous on purpose (a 64 px PNG takes microseconds). An
-/// `img` of an `Arc<Image>` decodes on a background task and paints nothing
-/// until the task ends, so every row that a search brought on screen showed an
-/// empty icon box for a frame or more: the icons flickered while typing.
 pub fn data_url_image(url: &str, window: &mut Window, cx: &App) -> Option<Arc<RenderImage>> {
-    let mut cache = DATA_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(image) = cache.get(url) {
-        return image.clone();
-    }
-    let image = decode_data_url(url).and_then(|image| image.to_image_data(cx.svg_renderer()).ok());
-    if cache.len() >= DATA_IMAGE_CACHE_LIMIT {
-        // Free the evicted images from the sprite atlas too, or it grows forever.
-        for evicted in cache.drain().filter_map(|(_, image)| image) {
-            let _ = window.drop_image(evicted);
+    let key = ImageKey::of(url);
+    {
+        let mut cache = DATA_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some(entry) = cache.map.get_mut(&key) {
+            entry.tick = tick;
+            return entry.image.clone();
         }
     }
-    cache.insert(url.to_owned(), image.clone());
+    let image = decode_data_url(url).and_then(|image| image.to_image_data(cx.svg_renderer()).ok());
+    let mut cache = DATA_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    if cache.map.len() >= DATA_IMAGE_CACHE_LIMIT
+        && let Some((&oldest_key, _)) = cache.map.iter().min_by_key(|(_, entry)| entry.tick)
+        && let Some(evicted) = cache.map.remove(&oldest_key)
+        && let Some(evicted_image) = evicted.image
+    {
+        let _ = window.drop_image(evicted_image);
+    }
+    cache.map.insert(key, ImageCacheEntry { image: image.clone(), tick });
     image
 }
 
@@ -233,8 +275,9 @@ pub fn linear(t: f32) -> f32 {
     t
 }
 
-/// `prefers-reduced-motion: reduce` = Windows "Animation effects" off (read at each use).
-pub fn reduced_motion() -> bool {
+static REDUCED_MOTION_CACHED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn query_reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
@@ -248,6 +291,25 @@ pub fn reduced_motion() -> bool {
         )
     };
     ok.is_ok() && !enabled.as_bool()
+}
+
+/// Refreshes the cached Windows animation setting (called on palette open).
+pub fn refresh_reduced_motion() {
+    let val = if query_reduced_motion() { 2 } else { 1 };
+    REDUCED_MOTION_CACHED.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `prefers-reduced-motion: reduce` = Windows "Animation effects" off (cached between opens).
+pub fn reduced_motion() -> bool {
+    match REDUCED_MOTION_CACHED.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let reduced = query_reduced_motion();
+            REDUCED_MOTION_CACHED.store(if reduced { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            reduced
+        }
+    }
 }
 
 /// Duration for a decorative animation: 0 under reduced motion (`0.01ms !important`).
@@ -353,21 +415,16 @@ pub struct WheelScroll {
     drag: Option<(f32, f32)>,
 }
 
-const WHEEL_SCROLL_MS: f32 = 160.0;
+const WHEEL_SCROLL_MS: f32 = 150.0;
 
-/* Chromium's thin Fluent scrollbar (`.scroll-thin`: `scrollbar-width: thin`,
- * measured on the Tauri app): a 10px gutter that is reserved only while the
- * content overflows (WebView2 155: `offsetWidth - clientWidth` is 10 at scale
- * 1.0, `oploop/bench/webview_probe.py`), 12px arrow buttons at both ends, and a
- * 6px rounded thumb 2px from the right edge. The size follows the device scale,
- * not CSS zoom. */
-const SCROLLBAR_GUTTER: f32 = 10.0;
-const SCROLLBAR_BUTTON: f32 = 12.0;
-const SCROLLBAR_THUMB: f32 = 6.0;
+// Sleek native-feel pill overlay scrollbar: no arrow buttons, 8 px slim gutter
+// reserved only while overflowing, 5 px rounded capsule thumb with 2 px right
+// inset and 4 px top/bottom breathing room.
+const SCROLLBAR_GUTTER: f32 = 8.0;
+const SCROLLBAR_TRACK_INSET: f32 = 4.0;
+const SCROLLBAR_THUMB: f32 = 5.0;
 const SCROLLBAR_RIGHT_INSET: f32 = 2.0;
-const SCROLLBAR_MIN_THUMB: f32 = 17.0;
-/// Chromium scrolls 40px for an arrow click and 87.5% of the view for a track click.
-const SCROLLBAR_ARROW_STEP: f32 = 40.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const SCROLLBAR_PAGE_FRACTION: f32 = 0.875;
 
 impl WheelScroll {
@@ -414,7 +471,6 @@ impl WheelScroll {
 /// The scrollbar parts in the layer bounds. `None` while nothing overflows.
 struct ScrollbarGeometry {
     gutter: gpui::Bounds<gpui::Pixels>,
-    track_top: f32,
     track_len: f32,
     thumb: gpui::Bounds<gpui::Pixels>,
     max: f32,
@@ -424,21 +480,20 @@ impl ScrollbarGeometry {
     fn new(bounds: gpui::Bounds<gpui::Pixels>, handle: &gpui::ScrollHandle) -> Option<Self> {
         let max = f32::from(handle.max_offset().height);
         let view = f32::from(bounds.size.height);
-        let track_len = view - 2.0 * SCROLLBAR_BUTTON;
+        let track_len = view - 2.0 * SCROLLBAR_TRACK_INSET;
         if max <= 0.0 || track_len <= SCROLLBAR_MIN_THUMB {
             return None;
         }
         let right = f32::from(bounds.right());
         let thumb_len = (track_len * view / (view + max)).clamp(SCROLLBAR_MIN_THUMB, track_len);
         let offset = (-f32::from(handle.offset().y)).clamp(0.0, max);
-        let track_top = f32::from(bounds.top()) + SCROLLBAR_BUTTON;
+        let track_top = f32::from(bounds.top()) + SCROLLBAR_TRACK_INSET;
         let thumb_top = track_top + (track_len - thumb_len) * offset / max;
         Some(Self {
             gutter: gpui::Bounds::new(
                 gpui::point(gpui::px(right - SCROLLBAR_GUTTER), bounds.top()),
                 gpui::size(gpui::px(SCROLLBAR_GUTTER), bounds.size.height),
             ),
-            track_top,
             track_len,
             thumb: gpui::Bounds::new(
                 gpui::point(gpui::px(right - SCROLLBAR_RIGHT_INSET - SCROLLBAR_THUMB), gpui::px(thumb_top)),
@@ -453,32 +508,9 @@ impl ScrollbarGeometry {
         let free = self.track_len - f32::from(self.thumb.size.height);
         if free > 0.0 { self.max / free } else { 0.0 }
     }
-
-    /// The arrow triangle in one button: 6px wide, at the rows Chromium
-    /// paints it (measured; the down arrow sits 1px lower).
-    fn arrow(&self, up: bool) -> Option<gpui::Path<gpui::Pixels>> {
-        let center = f32::from(self.thumb.left()) + SCROLLBAR_THUMB / 2.0;
-        let half = SCROLLBAR_THUMB / 2.0;
-        let (tip, base) = if up {
-            let top = self.track_top - SCROLLBAR_BUTTON;
-            (top + 2.5, top + 8.0)
-        } else {
-            let bottom = self.track_top + self.track_len + SCROLLBAR_BUTTON;
-            (bottom - 1.5, bottom - 7.0)
-        };
-        let mut path = gpui::PathBuilder::fill();
-        path.move_to(gpui::point(gpui::px(center), gpui::px(tip)));
-        path.line_to(gpui::point(gpui::px(center + half), gpui::px(base)));
-        path.line_to(gpui::point(gpui::px(center - half), gpui::px(base)));
-        path.close();
-        path.build().ok()
-    }
 }
 
-/// The wheel and scrollbar layer for a scroll container. Place it after the
-/// container as an absolute, full-size sibling inside a relative wrapper, and
-/// give the container `WheelScroll::gutter` as right padding. `color` paints
-/// the thumb and arrows (`scrollbar-color: var(--t-scroll) transparent`).
+/// Smooth wheel scrolling and slim pill scrollbar layer for a scroll container.
 pub fn wheel_scroll_layer(
     handle: gpui::ScrollHandle,
     state: std::rc::Rc<std::cell::RefCell<WheelScroll>>,
@@ -494,9 +526,6 @@ pub fn wheel_scroll_layer(
             if state.borrow_mut().step(&handle) {
                 window.request_animation_frame();
             }
-            // The container used the last frame's gutter. When the overflow
-            // changed, render again with the right one. This converges: the
-            // gutter can only make the content taller.
             let overflowing = handle.max_offset().height > gpui::px(0.);
             if std::mem::replace(&mut state.borrow_mut().overflowing, overflowing) != overflowing {
                 window.request_animation_frame();
@@ -505,11 +534,6 @@ pub fn wheel_scroll_layer(
             let geometry = ScrollbarGeometry::new(bounds, &handle);
             if let Some(geometry) = &geometry {
                 window.paint_quad(gpui::fill(geometry.thumb, hsla(color)).corner_radii(gpui::px(SCROLLBAR_THUMB / 2.0)));
-                for up in [true, false] {
-                    if let Some(arrow) = geometry.arrow(up) {
-                        window.paint_path(arrow, hsla(color));
-                    }
-                }
             }
 
             {
@@ -520,10 +544,9 @@ pub fn wheel_scroll_layer(
                         return;
                     }
                     let delta = match event.delta {
-                        ScrollDelta::Lines(lines) => -lines.y * CHROMIUM_LINE_PX,
+                        ScrollDelta::Lines(lines) => -lines.y * SCROLL_LINE_PX,
                         ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
                     };
-                    // At the boundary the next scroller in the chain takes it.
                     if delta != 0.0 && state.borrow_mut().scroll_by(&handle, delta) {
                         cx.stop_propagation();
                         window.refresh();
@@ -538,7 +561,7 @@ pub fn wheel_scroll_layer(
             {
                 let handle = handle.clone();
                 let state = state.clone();
-                let ScrollbarGeometry { gutter, thumb, track_top, track_len, .. } = geometry;
+                let ScrollbarGeometry { gutter, thumb, .. } = geometry;
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !gutter.contains(&event.position)
                     {
@@ -555,15 +578,7 @@ pub fn wheel_scroll_layer(
                         return;
                     }
                     let page = f32::from(gutter.size.height) * SCROLLBAR_PAGE_FRACTION;
-                    let delta = if y < track_top {
-                        -SCROLLBAR_ARROW_STEP
-                    } else if y >= track_top + track_len {
-                        SCROLLBAR_ARROW_STEP
-                    } else if y < f32::from(thumb.top()) {
-                        -page
-                    } else {
-                        page
-                    };
+                    let delta = if y < f32::from(thumb.top()) { -page } else { page };
                     if state.scroll_by(&handle, delta) {
                         window.refresh();
                     }

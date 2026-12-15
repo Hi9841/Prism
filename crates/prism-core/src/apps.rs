@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use windows::core::{w, Interface, GUID, PCWSTR};
@@ -92,8 +93,8 @@ const NOISE_STEMS: &[&str] = &[
     "wub",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppEntry {
     /// Friendly display name shown in the UI and matched first.
     pub name: String,
@@ -103,7 +104,7 @@ pub struct AppEntry {
     pub app_id: String,
     /// Data-URL of the app's real icon (PNG), when it resolves.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
+    pub icon: Option<Arc<str>>,
     /// Resolved launch target (exe path or web URL).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -1359,7 +1360,7 @@ impl IconCache {
 
     /// Returns a PNG data-URL for a filesystem source (a path, .lnk or
     /// .url). Extracted PNGs are cached on disk so rescans are fast.
-    fn get(&self, source: &str) -> Option<String> {
+    fn get(&self, source: &str) -> Option<Arc<str>> {
         self.get_for(source, &[], "")
     }
 
@@ -1367,7 +1368,7 @@ impl IconCache {
     /// target and icon file) or from a package `version`. The key holds the
     /// stamp of each file, so an app updated in place gets a new key and its
     /// new icon is extracted.
-    fn get_for(&self, source: &str, files: &[&str], version: &str) -> Option<String> {
+    fn get_for(&self, source: &str, files: &[&str], version: &str) -> Option<Arc<str>> {
         let mut key = format!("{source}|{version}");
         for file in std::iter::once(source).chain(files.iter().copied()) {
             key.push('|');
@@ -1379,22 +1380,22 @@ impl IconCache {
     /// Same as `get`, but extraction is provided by the caller (used for
     /// virtual shell items that need their enumerated child PIDL). `key`
     /// must change when the icon can change.
-    fn get_with(&self, key: &str, extract: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
+    fn get_with(&self, key: &str, extract: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<str>> {
         self.load_or(&hash(key), extract)
     }
 
-    fn load_or(&self, key: &str, extract: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
+    fn load_or(&self, key: &str, extract: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<str>> {
         let png_path = self.dir.join(format!("{key}.png"));
         if let Ok(bytes) = std::fs::read(&png_path) {
             self.used.borrow_mut().insert(key.to_string());
-            return Some(crate::shell_icon::png_data_url(&bytes));
+            return Some(Arc::from(crate::shell_icon::png_data_url(&bytes)));
         }
         let png = extract()?;
         let _ = std::fs::create_dir_all(&self.dir);
         if std::fs::write(&png_path, &png).is_ok() {
             self.used.borrow_mut().insert(key.to_string());
         }
-        Some(crate::shell_icon::png_data_url(&png))
+        Some(Arc::from(crate::shell_icon::png_data_url(&png)))
     }
 
     /// Deletes cached icons that this scan did not use. Call it only after a
