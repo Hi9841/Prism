@@ -9,7 +9,7 @@ use crate::{
 use anyhow::Result;
 use core_graphics::display::CGDirectDisplayID;
 use std::ffi::c_void;
-use util::ResultExt;
+use crate::util::ResultExt;
 
 pub struct DisplayLink {
     display_link: Option<sys::DisplayLink>,

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::util::ResultExt;
+use crate::util::ResultExt;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot::{self, Receiver};

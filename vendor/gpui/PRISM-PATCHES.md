@@ -210,3 +210,24 @@
     which Prism does not use), the new swap chain is made while the lost one exists; if DXGI refuses that,
     each attempt fails. Test hook, debug builds only: `PRISM_TEST_GPU_LOSS=<ms>,<failures>`
     (`directx_devices.rs` `test_gpu_loss`), driven by the verify-prism journey `gpu-loss-recovery`.
+35. `src/app.rs` `release_dropped_entities` and `src/platform/windows/directx_atlas.rs` `DirectXAtlas::remove`
+    (plus warning fixes in `src/taffy.rs` and `src/platform/windows/directx_devices.rs`): remove dropped
+    entities from `window_invalidators_by_entity` so transient keyed entities do not leak permanently, and
+    call `texture.allocator.deallocate(tile.tile_id.into())` when removing an atlas tile so freed tiles are
+    reclaimed instead of leaking 4 MB VRAM textures.
+36. `Cargo.toml` `[dependencies.image]`: restrict codecs to `bmp`, `gif`, `ico`, `jpeg`, `png`, `webp`
+    (`default-features = false`), dropping unused `rav1e` AV1 video encoder, `exr`, `tiff`, `qoi`, `hdr`,
+    `pnm`, `dds`, `tga`, `ff`, and `rayon`.
+37. `Cargo.toml` `[dependencies.resvg]` and `src/svg_renderer.rs`: disable `text`, `system-fonts`, and
+    `memmap-fonts` features and use `usvg::Options::default()` directly (Prism's bundled SVGs contain no
+    `<text>` elements, dropping `fontdb`, `rustybuzz`, `ttf-parser`, `unicode-bidi`, and avoiding
+    `C:\Windows\Fonts` scans).
+38. `Cargo.toml`, `src/gpui.rs`, `src/app.rs`, `src/app/test_context.rs`, `src/elements/img.rs`: make
+    `gpui_http_client` optional behind the `http-client` feature (off by default). Prism never fetches
+    remote image URLs through GPUI, dropping `zed-reqwest`, `hyper`, `h2`, `quinn`, `tokio-rustls`, and
+    their transitive stack.
+39. `Cargo.toml` and `src/util.rs`: replace the external `gpui_util` dependency with an in-crate
+    implementation of the ten small helpers GPUI actually uses (`ResultExt`, `TryFutureExt`, `debug_panic!`,
+    `maybe!`, `post_inc`, `measure`, `defer`/`Deferred`, `ArcCow`, `SanitizedPath`, `new_std_command`),
+    dropping `regex`, `globset`, `rust-embed`, `async_zip`, `async-compression`, `sha2`, `tempfile`,
+    `serde_json_lenient`, and their transitive crates.

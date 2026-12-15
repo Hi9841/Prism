@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use util::ResultExt;
+use crate::util::ResultExt;
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -247,7 +247,7 @@ pub(crate) mod test_gpu_loss {
         let Some(plan) = PLAN.as_ref() else { return false };
         let failed = plan
             .failures
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
             .is_ok();
         eprintln!(
             "gpu-loss-test: renderer recovery attempt {}",

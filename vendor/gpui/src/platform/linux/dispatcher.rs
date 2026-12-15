@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use util::ResultExt;
+use crate::util::ResultExt;
 
 struct TimerAfter {
     duration: Duration,

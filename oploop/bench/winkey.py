@@ -11,7 +11,7 @@ agent desktop (Windows Sandbox guest, user WDAGUtilityAccount); the script refus
   uv run oploop/bench/winkey.py tail   --build base=... --delays 2 5 10 20 40
   uv run oploop/bench/winkey.py choose --build base=... --runs 10
 
-Rows go to `oploop/results/raw/<stamp>-winkey-<mode>/rows.json`; `compare.py`-style tables come from `summary`.
+Rows replace the previous run in `target/bench/winkey-<mode>`. Use `--out` to keep a run.
 """
 from __future__ import annotations
 
@@ -148,8 +148,8 @@ def open_once(app: apps.TestApp, cap: winapi.Capturer, run: int, label: str) -> 
 def cmd_open(args, out: Path, rows: list) -> None:
     for block in range(args.blocks):
         for kind in args.kinds:
-            with apps.Session(kind, out, f"{kind}-b{block}") as app:
-                app.find_type_target()
+            perf_log = out / f"perf-{kind}-b{block}.jsonl" if args.trace else None
+            with apps.Session(kind, perf_log=perf_log) as app:
                 bench.wait_ready(app)
                 cap = winapi.Capturer(app.palette)
                 try:
@@ -167,8 +167,8 @@ def cmd_tail(args, out: Path, rows: list) -> None:
     for block in range(args.blocks):
         for kind in args.kinds:
             for delay in args.delays:
-                with apps.Session(kind, out, f"{kind}-d{delay}-b{block}") as app:
-                    app.find_type_target()
+                perf_log = out / f"perf-{kind}-d{delay}-b{block}.jsonl" if args.trace else None
+                with apps.Session(kind, perf_log=perf_log) as app:
                     started = psutil_create_time(app.pid)
                     cap = winapi.Capturer(app.palette)
                     try:
@@ -207,13 +207,12 @@ def charmap_windows() -> set[int]:
     return {w.hwnd for w in winapi.top_windows(pids)} if pids else set()
 
 
-def cmd_choose(args, out: Path, rows: list) -> None:
+def cmd_choose(args, _out: Path, rows: list) -> None:
     """H2: Win key, type `charmap`, Enter; until the palette hides and Character Map shows."""
     import psutil
     for block in range(args.blocks):
         for kind in args.kinds:
-            with apps.Session(kind, out, f"{kind}-choose-b{block}") as app:
-                app.find_type_target()
+            with apps.Session(kind) as app:
                 bench.wait_ready(app)
                 cap = winapi.Capturer(app.palette)
                 try:
@@ -230,7 +229,7 @@ def cmd_choose(args, out: Path, rows: list) -> None:
                         bench.wait_quiet(cap, quiet_ms=300)
                         before = charmap_windows()
                         t_enter = bench.now_ms()
-                        winapi.post_key(app.type_target, VK_RETURN)
+                        winapi.post_key(app.palette, VK_RETURN)
                         hidden = wait_gone(app.palette, t_enter, 4000)
                         shown = None
                         while bench.now_ms() - t_enter < 8000:
@@ -282,20 +281,26 @@ def main() -> None:
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--delays", type=float, nargs="+", default=[2, 5, 10, 20, 40])
     parser.add_argument("--rows", help="rows.json for summary")
+    parser.add_argument("--out", type=Path, help="archive this run in a new directory")
+    parser.add_argument("--trace", action="store_true", help="collect app timings for open or tail (requires --out)")
     parser.add_argument("--purge", action="store_true", help="tail: also drop the standby list after the trim")
     parser.add_argument("--pressure", type=int, default=0, help="tail: MiB another process takes after the trim")
     args = parser.parse_args()
     if args.mode == "summary":
+        if not args.rows:
+            parser.error("summary requires --rows")
         print(summarize(json.loads(Path(args.rows).read_text(encoding="utf8"))))
         return
+    if not args.build:
+        parser.error(f"{args.mode} requires --build NAME=EXE")
+    if args.trace and (args.out is None or args.mode == "choose"):
+        parser.error("--trace requires open or tail with --out")
     args.kinds = []
     for spec in args.build:
         name, exe = spec.split("=", 1)
         apps.register_build(name, Path(exe))
         args.kinds.append(name)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = Path(__file__).resolve().parents[1] / "results" / "raw" / f"{stamp}-winkey-{args.mode}"
-    out.mkdir(parents=True, exist_ok=True)
+    out = apps.report_dir(f"winkey-{args.mode}", args.out)
     rows: list = []
     try:
         {"open": cmd_open, "tail": cmd_tail, "choose": cmd_choose}[args.mode](args, out, rows)

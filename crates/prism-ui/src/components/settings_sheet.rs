@@ -15,7 +15,10 @@ use crate::components::color_picker::{self, Hsv};
 use crate::components::taskbar_customization::TaskbarCustomization;
 use crate::components::text_input::{Changed, InputStyle, TextInput};
 use crate::components::focus;
-use crate::components::ui::{SegmentOption, row_icon, segmented, settings_row, title_tooltip, toggle, truncate, weight};
+use crate::components::ui::{
+    SegmentOption, SegmentedProps, ToggleProps, row_icon, segmented, settings_row, title_tooltip, toggle, truncate,
+    weight,
+};
 use crate::state::app::theme;
 use crate::gfx::{Tween, icon, icon_stroke, r, reduced_motion, zoomed};
 use crate::lib::bridge;
@@ -149,7 +152,7 @@ pub struct SettingsSheet {
     taskbar: Entity<TaskbarCustomization>,
     // App collections.
     new_name: Entity<TextInput>,
-    group_names: HashMap<String, Entity<TextInput>>,
+    group_names: HashMap<String, (Entity<TextInput>, gpui::Subscription)>,
     open_group_id: Option<String>,
     app_query: Entity<TextInput>,
     picker_scroll: ScrollHandle,
@@ -200,7 +203,11 @@ impl SettingsSheet {
             cx.notify();
         });
         let query_sub = cx.subscribe(&app_query, |_, _, _: &Changed, cx| cx.notify());
-        let palette_obs = cx.observe(&palette, |_, _, cx| cx.notify());
+        let palette_obs = cx.observe(&palette, |this, _, cx| {
+            if this.app.read(cx).open_settings {
+                cx.notify();
+            }
+        });
         let taskbar = cx.new(TaskbarCustomization::new);
         Self {
             app,
@@ -246,7 +253,7 @@ impl SettingsSheet {
         self.closing = Some(Instant::now());
         let app = self.app.clone();
         self.close_task = Some(cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(150)).await;
+            Timer::after(Duration::from_millis(125)).await;
             let _ = this.update(cx, |this, _| this.close_task = None);
             let _ = app.update(cx, |app, cx| app.set_open_settings(false, cx));
         }));
@@ -351,7 +358,7 @@ impl SettingsSheet {
     /* ---------------- app collections ---------------- */
 
     fn create_group(&mut self, cx: &mut Context<Self>) {
-        let name = crate::js::trim(self.new_name.read(cx).text()).to_owned();
+        let name = self.new_name.read(cx).text().trim().to_owned();
         if name.is_empty() {
             return;
         }
@@ -385,6 +392,10 @@ impl SettingsSheet {
     }
 
     fn remove_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.group_names.remove(id);
+        if self.open_group_id.as_deref() == Some(id) {
+            self.open_group_id = None;
+        }
         let id = id.to_owned();
         self.app.update(cx, |app, cx| app.update_settings(cx, |s| s.app_groups.retain(|g| g.id != id)));
     }
@@ -450,13 +461,13 @@ impl SettingsSheet {
     }
 
     fn available_apps(&self, cx: &App) -> Vec<AppEntry> {
-        let mut apps = self.palette.read(cx).apps().to_vec();
+        let mut apps = self.palette.read(cx).visible_apps().to_vec();
         apps.sort_by(|a, b| locale_compare(&a.name, &b.name));
         apps
     }
 
     fn filtered_apps(&self, cx: &App) -> Vec<AppEntry> {
-        let normalized = crate::js::trim(self.app_query.read(cx).text()).to_lowercase();
+        let normalized = self.app_query.read(cx).text().trim().to_lowercase();
         let apps = self.available_apps(cx);
         if normalized.is_empty() {
             return apps;
@@ -874,7 +885,7 @@ impl SettingsSheet {
     }
 
     fn group_name_input(&mut self, group: &AppGroup, focused: bool, t: &Theme, cx: &mut Context<Self>) -> Entity<TextInput> {
-        if let Some(input) = self.group_names.get(&group.id) {
+        if let Some((input, _)) = self.group_names.get(&group.id) {
             if !focused {
                 input.update(cx, |input, cx| input.set_text(group.name.clone(), cx));
             }
@@ -889,11 +900,15 @@ impl SettingsSheet {
             input
         });
         let sub = cx.subscribe(&input, move |this, _, event: &Changed, cx| {
-            let name = event.0.to_string();
-            this.update_group(&group_id, cx, |group| group.name = name);
+            // Keep the last non-empty name while editing so clearing the field
+            // temporarily never drops the collection on restart.
+            let trimmed = event.0.trim();
+            if !trimmed.is_empty() {
+                let name = event.0.to_string();
+                this.update_group(&group_id, cx, |group| group.name = name);
+            }
         });
-        self._subscriptions.push(sub);
-        self.group_names.insert(group.id.clone(), input.clone());
+        self.group_names.insert(group.id.clone(), (input.clone(), sub));
         input
     }
 }
@@ -908,9 +923,10 @@ impl Focusable for SettingsSheet {
 
 fn section_title(label: &str, first: bool, t: &Theme) -> gpui::Div {
     div()
+        .when(first, |d| d.pt(r(12.)))
         .when(!first, |d| d.border_t_1().border_color(hsla(t.line)).pt(r(16.)))
         .pb(r(4.))
-        .text_size(r(11.))
+        .text_size(r(10.5))
         .font_weight(weight(600.))
         .line_height(relative(1.45))
         .text_color(hsla(t.fg_quiet))
@@ -925,7 +941,7 @@ fn chip(id: impl Into<gpui::ElementId>, active: bool, t: &Theme, window: &mut Wi
     } else {
         transition::hover_paint(&id, (t.fg_tertiary, t.fg_secondary), (t.surface, t.surface_hover), Timing::PRESS, window, cx)
     };
-    focus::button(div().id(id), true, &t)
+    focus::button(div().id(id), true, t)
         .flex()
         .items_center()
         .rounded(r(9.))
@@ -985,7 +1001,7 @@ impl SettingsSheet {
                         .text_size(r(11.))
                         .line_height(relative(1.625))
                         .text_color(hsla(t.fg_tertiary))
-                        .child(crate::components::pretty_text::pretty("Standalone Win opens only Prism, including with replacement Start menus. Win + key shortcuts keep working.")),
+                        .child("Standalone Win opens only Prism, including with replacement Start menus. Win + key shortcuts keep working."),
                 )
             })
             .into_any_element()
@@ -996,11 +1012,12 @@ impl SettingsSheet {
         let at_min = zoom == VIEW_ZOOM_LEVELS[0];
         let at_max = zoom == VIEW_ZOOM_LEVELS[VIEW_ZOOM_LEVELS.len() - 1];
         let at_default = zoom == Settings::default().view_zoom;
+        type ZoomAction = Box<dyn Fn(&mut AppState, &mut Context<AppState>)>;
         let button = |id: &'static str,
                       title: &'static str,
                       glyph: &'static str,
                       disabled: bool,
-                      action: Box<dyn Fn(&mut AppState, &mut Context<AppState>)>,
+                      action: ZoomAction,
                       app: Entity<AppState>,
                       window: &mut Window,
                       cx: &mut App| {
@@ -1010,7 +1027,7 @@ impl SettingsSheet {
             let paint = transition::hover_paint(&key, (t.fg_tertiary, t.fg), (TRANSPARENT, t.surface_hover), Timing::PRESS, window, cx);
             let opacity = transition::number(&key, "opacity", if disabled { 0.35 } else { 1.0 }, Timing::PRESS, window, cx);
             let button = transition::press(div().id(key.clone()), &key, !disabled, window, cx);
-            focus::button(button, !disabled, &t)
+            focus::button(button, !disabled, t)
                 .tooltip(title_tooltip(title, t.mode))
                 .flex()
                 .items_center()
@@ -1051,7 +1068,7 @@ impl SettingsSheet {
                     .font_weight(weight(500.))
                     .line_height(relative(1.45))
                     .text_color(hsla(t.fg))
-                    .child(format!("{}%", crate::js::number_to_string(zoom))),
+                    .child(format!("{zoom}%")),
             ))
             .child(button(
                 "zoom-in",
@@ -1100,7 +1117,7 @@ impl SettingsSheet {
                 };
                 let opacity = transition::number(&key, "opacity", if disabled { 0.35 } else { 1.0 }, Timing::PRESS, window, cx);
                 let button = transition::press(div().id(key.clone()), &key, !disabled, window, cx);
-                focus::button(button, true, &t)
+                focus::button(button, true, t)
                     .flex()
                     .h(r(32.))
                     .min_w_0()
@@ -1137,7 +1154,7 @@ impl SettingsSheet {
     }
 
     fn app_groups_picker(&mut self, settings: &Settings, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let apps = self.palette.read(cx).apps().to_vec();
+        let apps = self.palette.read(cx).visible_apps().to_vec();
         let apps_loaded = self.palette.read(cx).apps_loaded;
         let new_name_focused = self.new_name.read(cx).focus_handle(cx).is_focused(window);
         self.new_name.update(cx, |input, _| input.style = field_style(t));
@@ -1168,7 +1185,7 @@ impl SettingsSheet {
                     let key = gpui::ElementId::Name("create-collection".into());
                     let paint = transition::hover_paint(&key, (t.accent, t.accent), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
                     let button = transition::press(div().id(key.clone()), &key, true, window, cx);
-                    focus::button(button, true, &t)
+                    focus::button(button, true, t)
                         .tooltip(title_tooltip("Create app collection", t.mode))
                         .flex()
                         .flex_none()
@@ -1188,7 +1205,7 @@ impl SettingsSheet {
             let name_input_focused = self
                 .group_names
                 .get(&group.id)
-                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                .is_some_and(|(input, _)| input.read(cx).focus_handle(cx).is_focused(window));
             let name_input = self.group_name_input(group, name_input_focused, t, cx);
             let assigned: Vec<AppEntry> =
                 group.app_ids.iter().filter_map(|id| apps.iter().find(|entry| &entry.app_id == id).cloned()).collect();
@@ -1221,18 +1238,39 @@ impl SettingsSheet {
                                 .flex_none()
                                 .items_center()
                                 .gap(r(2.))
-                                .child(self.small_icon_button(gpui::ElementId::Name(format!("group-up-{}", group.id).into()), "Move up", "chevron-up", first, false, t, {
-                                    let gid = gid.clone();
-                                    cx.listener(move |this, _, _, cx| this.move_group(&gid, -1, cx))
-                                }, window, cx))
-                                .child(self.small_icon_button(gpui::ElementId::Name(format!("group-down-{}", group.id).into()), "Move down", "chevron-down", last, false, t, {
-                                    let gid = gid.clone();
-                                    cx.listener(move |this, _, _, cx| this.move_group(&gid, 1, cx))
-                                }, window, cx))
-                                .child(self.small_icon_button(gpui::ElementId::Name(format!("group-delete-{}", group.id).into()), "Delete collection", "trash-2", false, true, t, {
-                                    let gid = gid.clone();
-                                    cx.listener(move |this, _, _, cx| this.remove_group(&gid, cx))
-                                }, window, cx)),
+                                .child(self.small_icon_button(
+                                    gpui::ElementId::Name(format!("group-up-{}", group.id).into()),
+                                    SmallButtonProps { title: "Move up", glyph: "chevron-up", disabled: first, danger: false },
+                                    t,
+                                    {
+                                        let gid = gid.clone();
+                                        cx.listener(move |this, _, _, cx| this.move_group(&gid, -1, cx))
+                                    },
+                                    window,
+                                    cx,
+                                ))
+                                .child(self.small_icon_button(
+                                    gpui::ElementId::Name(format!("group-down-{}", group.id).into()),
+                                    SmallButtonProps { title: "Move down", glyph: "chevron-down", disabled: last, danger: false },
+                                    t,
+                                    {
+                                        let gid = gid.clone();
+                                        cx.listener(move |this, _, _, cx| this.move_group(&gid, 1, cx))
+                                    },
+                                    window,
+                                    cx,
+                                ))
+                                .child(self.small_icon_button(
+                                    gpui::ElementId::Name(format!("group-delete-{}", group.id).into()),
+                                    SmallButtonProps { title: "Delete collection", glyph: "trash-2", disabled: false, danger: true },
+                                    t,
+                                    {
+                                        let gid = gid.clone();
+                                        cx.listener(move |this, _, _, cx| this.remove_group(&gid, cx))
+                                    },
+                                    window,
+                                    cx,
+                                )),
                         ),
                 );
             // The picker trigger.
@@ -1242,13 +1280,14 @@ impl SettingsSheet {
                 cx,
                 |_, _| Tween::at(if is_open { 1.0 } else { 0.0 }),
             );
-            chevron.update(cx, |tween, _| {
-                tween.set(if is_open { 1.0 } else { 0.0 }, crate::gfx::motion_ms(150), motion::tailwind_default)
-            });
+            let chevron_target = if is_open { 1.0 } else { 0.0 };
+            if (chevron.read(cx).target() - chevron_target).abs() > f32::EPSILON {
+                chevron.update(cx, |tween, _| {
+                    tween.set(chevron_target, crate::gfx::motion_ms(150), motion::ease_out_soft)
+                });
+            }
             let chevron_turn = std::f32::consts::PI * chevron.read(cx).animate(window);
-            // `shadow-[inset_0_0_0_1px_var(--accent-ring)]` (utilities) overrides `.focus-ring` while open.
-            // `transition-colors duration-150`.
-            let trigger_key: gpui::ElementId = ("group-add-apps", group_index).into();
+            let trigger_key = gpui::ElementId::Name(format!("group-add-apps-{}", group.id).into());
             let paint = if is_open {
                 transition::hover_paint(&trigger_key, (t.fg, t.fg), (t.surface_active, t.surface_active), Timing::tw(150), window, cx)
             } else {
@@ -1258,7 +1297,7 @@ impl SettingsSheet {
                 .id(trigger_key)
                 .tab_index(0)
                 .tab_stop(true)
-                .when(!is_open, |d| focus::focus_ring(d, &t))
+                .when(!is_open, |d| focus::focus_ring(d, t))
                 .flex()
                 .h(r(36.))
                 .w_full()
@@ -1301,14 +1340,14 @@ impl SettingsSheet {
             }
             block = block.child(picker_block);
             if !assigned.is_empty() && !is_open {
-                block = block.child(div().mt(r(6.)).flex().flex_wrap().gap(r(4.)).children(assigned.iter().enumerate().map(
-                    |(index, entry)| {
+                block = block.child(div().mt(r(6.)).flex().flex_wrap().gap(r(4.)).children(assigned.iter().map(
+                    |entry| {
                         let gid = gid.clone();
                         let app_id = entry.app_id.clone();
-                        let key = gpui::ElementId::Name(format!("assigned-{}-{index}", group.id).into());
+                        let key = gpui::ElementId::Name(format!("assigned-{}-{}", group.id, entry.app_id).into());
                         let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
                         let button = transition::press(div().id(key.clone()), &key, true, window, cx);
-                        focus::button(button, true, &t)
+                        focus::button(button, true, t)
                             .tooltip(title_tooltip(format!("Remove {}", entry.name), t.mode))
                             .flex()
                             .max_w_full()
@@ -1337,15 +1376,13 @@ impl SettingsSheet {
     fn small_icon_button(
         &self,
         id: impl Into<gpui::ElementId>,
-        title: &'static str,
-        glyph: &str,
-        disabled: bool,
-        danger: bool,
+        props: SmallButtonProps<'_>,
         t: &Theme,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::Stateful<gpui::Div> {
+        let SmallButtonProps { title, glyph, disabled, danger } = props;
         // `.press`: color, background-color, opacity, and scale.
         let id: gpui::ElementId = id.into();
         let (text, bg) = if danger { (t.danger, t.danger_soft) } else { (t.fg, t.surface_hover) };
@@ -1353,7 +1390,7 @@ impl SettingsSheet {
         let paint = transition::hover_paint(&id, (t.fg_quiet, text), (TRANSPARENT, bg), Timing::PRESS, window, cx);
         let opacity = transition::number(&id, "opacity", if disabled { 0.25 } else { 1.0 }, Timing::PRESS, window, cx);
         let button = transition::press(div().id(id.clone()), &id, !disabled, window, cx);
-        focus::button(button, !disabled, &t)
+        focus::button(button, !disabled, t)
             .tooltip(title_tooltip(title, t.mode))
             .flex()
             .items_center()
@@ -1392,7 +1429,7 @@ impl SettingsSheet {
             div()
                 .flex()
                 .flex_col()
-                .children(filtered.iter().enumerate().map(|(index, entry)| {
+                .children(filtered.iter().map(|entry| {
                     let owner = all_groups.iter().find(|candidate| candidate.app_ids.contains(&entry.app_id));
                     let selected = assigned_ids.contains(&entry.app_id);
                     let disabled = !selected && full;
@@ -1405,7 +1442,7 @@ impl SettingsSheet {
                     } else {
                         transition::hover_paint(&key, (t.fg_secondary, t.fg), (TRANSPARENT, t.surface_hover), Timing::tw(100), window, cx)
                     };
-                    focus::button(div().id(("picker-app", index)), !disabled, &t)
+                    focus::button(div().id(key.clone()), !disabled, t)
                         .when(disabled, |d| d.tooltip(title_tooltip(format!("{} is full", group.name), t.mode)))
                         .flex()
                         .min_h(r(40.))
@@ -1495,7 +1532,7 @@ impl SettingsSheet {
                     )
                     .when(has_query, |d| {
                         d.child(
-                            focus::button(div().id("clear-app-filter"), true, &t)
+                            focus::button(div().id("clear-app-filter"), true, t)
                                 .tooltip(title_tooltip("Clear filter", t.mode))
                                 .group("clear-filter")
                                 .flex()
@@ -1552,7 +1589,7 @@ impl SettingsSheet {
                         let key = gpui::ElementId::Name("app-picker-done".into());
                         let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
                         let button = transition::press(div().id(key.clone()), &key, true, window, cx);
-                        focus::button(button, true, &t)
+                        focus::button(button, true, t)
                             .rounded(r(7.))
                             .bg(hsla(paint.bg))
                             .px(r(10.))
@@ -1574,6 +1611,13 @@ impl SettingsSheet {
     }
 }
 
+struct SmallButtonProps<'a> {
+    title: &'static str,
+    glyph: &'a str,
+    disabled: bool,
+    danger: bool,
+}
+
 impl Render for SettingsSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.app.read(cx).open_settings {
@@ -1585,31 +1629,32 @@ impl Render for SettingsSheet {
         let settings = app.settings.clone();
         let persistence_error = app.persistence_error.clone();
 
-        // settings-backdrop 120 ms / -exit 110 ms; settings-panel 180 ms / -exit 140 ms.
+        // Settings sheet: 180 ms enter / 125 ms exit (exit faster than enter), 24 px travel.
         let reduced = reduced_motion();
         let (backdrop_opacity, panel_opacity, panel_shift, animating) = match self.closing {
             Some(since) => {
                 let ms = since.elapsed().as_millis() as f32;
-                let b = if reduced { 1.0 } else { (ms / 110.0).min(1.0) };
-                let p = if reduced { 1.0 } else { (ms / 140.0).min(1.0) };
-                (1.0 - motion::ease_out_soft(b), 1.0 - motion::ease_out_soft(p), 32.0 * motion::ease_out_soft(p), b < 1.0 || p < 1.0)
+                let b = if reduced { 1.0 } else { (ms / 90.0).min(1.0) };
+                let p = if reduced { 1.0 } else { (ms / 125.0).min(1.0) };
+                (1.0 - motion::ease_out_soft(b), 1.0 - motion::ease_out_soft(p), 24.0 * motion::ease_out_soft(p), b < 1.0 || p < 1.0)
             }
             None => {
                 let ms = self.opened_at.elapsed().as_millis() as f32;
                 let b = if reduced { 1.0 } else { (ms / 120.0).min(1.0) };
                 let p = if reduced { 1.0 } else { (ms / 180.0).min(1.0) };
                 let e = motion::ease_out_soft(p);
-                (motion::ease_out_soft(b), e, 32.0 * (1.0 - e), b < 1.0 || p < 1.0)
+                (motion::ease_out_soft(b), e, 24.0 * (1.0 - e), b < 1.0 || p < 1.0)
             }
         };
         if animating {
             window.request_animation_frame();
         }
         let panel_shadow = zoomed(vec![shadow(-24., 0., 64., 0., crate::theme::black(0.35 * panel_opacity))], zoom);
+        let right_radii = (24., 8.);
         let panel_radii = gpui::Corners {
             top_left: gpui::px(0.),
-            top_right: gpui::px(24. * zoom),
-            bottom_right: gpui::px(8. * zoom),
+            top_right: gpui::px(right_radii.0 * zoom),
+            bottom_right: gpui::px(right_radii.1 * zoom),
             bottom_left: gpui::px(0.),
         };
 
@@ -1621,27 +1666,36 @@ impl Render for SettingsSheet {
             .zip(THEME_LABELS)
             .map(|(value, label)| SegmentOption { value: (*value).into(), label: label.into() })
             .collect();
-        let appearance = segmented("appearance", &settings.theme, theme_options, false, &t, zoom, window, cx, {
-            let app = app_entity.clone();
-            move |value, _, cx| app.update(cx, |app, cx| app.update_settings(cx, |s| s.theme = value.to_string()))
-        });
+        let appearance = segmented(
+            "appearance",
+            SegmentedProps { value: &settings.theme, options: theme_options, disabled: false, zoom },
+            &t,
+            window,
+            cx,
+            {
+                let app = app_entity.clone();
+                move |value, _, cx| app.update(cx, |app, cx| app.update_settings(cx, |s| s.theme = value.to_string()))
+            },
+        );
         let width = segmented(
             "window-width",
-            &crate::js::number_to_string(settings.width),
-            prism_vocab::settings::WIDTHS
-                .iter()
-                .zip(["S", "M", "L"])
-                .map(|(width, label)| SegmentOption { value: width.to_string().into(), label: label.into() })
-                .collect(),
-            false,
+            SegmentedProps {
+                value: &settings.width.to_string(),
+                options: prism_vocab::settings::WIDTHS
+                    .iter()
+                    .zip(["S", "M", "L"])
+                    .map(|(width, label)| SegmentOption { value: width.to_string().into(), label: label.into() })
+                    .collect(),
+                disabled: false,
+                zoom,
+            },
             &t,
-            zoom,
             window,
             cx,
             {
                 let app = app_entity.clone();
                 move |value: SharedString, _, cx| {
-                    let width: f64 = value.parse().unwrap_or(f64::from(prism_vocab::settings::DEFAULT_WIDTH));
+                    let width: u32 = value.parse().unwrap_or(prism_vocab::settings::DEFAULT_WIDTH);
                     app.update(cx, |app, cx| app.update_settings(cx, |s| s.width = width))
                 }
             },
@@ -1650,15 +1704,17 @@ impl Render for SettingsSheet {
             let this = cx.entity().downgrade();
             let control = segmented(
                 "taskbar-alignment",
-                &settings.taskbar_alignment,
-                vec![
-                    SegmentOption { value: "left".into(), label: "Left".into() },
-                    SegmentOption { value: "center".into(), label: "Center".into() },
-                    SegmentOption { value: "right".into(), label: "Right".into() },
-                ],
-                self.alignment_busy,
+                SegmentedProps {
+                    value: &settings.taskbar_alignment,
+                    options: vec![
+                        SegmentOption { value: "left".into(), label: "Left".into() },
+                        SegmentOption { value: "center".into(), label: "Center".into() },
+                        SegmentOption { value: "right".into(), label: "Right".into() },
+                    ],
+                    disabled: self.alignment_busy,
+                    zoom,
+                },
                 &t,
-                zoom,
                 window,
                 cx,
                 move |value, _, cx| {
@@ -1669,18 +1725,17 @@ impl Render for SettingsSheet {
                 div()
                     .mt(r(6.))
                     .max_w(r(250.))
-                    .text_right()
                     .text_size(r(11.))
                     .line_height(relative(1.625))
                     .text_color(hsla(t.fg_tertiary))
-                    .child(crate::components::pretty_text::pretty("Right alignment requires the StartAllBack classic taskbar.")),
+                    .child("Right alignment requires the StartAllBack classic taskbar."),
             )
         };
-        let scroll_volume = toggle("scroll-volume", settings.taskbar_scroll_volume, false, &t, zoom, window, cx, {
+        let scroll_volume = toggle("scroll-volume", ToggleProps { checked: settings.taskbar_scroll_volume, disabled: false, zoom }, &t, window, cx, {
             let app = app_entity.clone();
             move |value, _, cx| app.update(cx, |app, cx| app.update_settings(cx, |s| s.taskbar_scroll_volume = value))
         });
-        let keep_on_top = toggle("keep-on-top", settings.always_on_top, false, &t, zoom, window, cx, {
+        let keep_on_top = toggle("keep-on-top", ToggleProps { checked: settings.always_on_top, disabled: false, zoom }, &t, window, cx, {
             let app = app_entity.clone();
             move |value, _, cx| app.update(cx, |app, cx| app.update_settings(cx, |s| s.always_on_top = value))
         });
@@ -1689,7 +1744,7 @@ impl Render for SettingsSheet {
         for (index, accent) in Accent::ALL.iter().enumerate() {
             let active = settings.accent_color.is_none() && settings.accent == accent.id();
             let id = accent.id().to_owned();
-            let label = format!("{}{}", &id[..1].to_uppercase(), &id[1..]);
+            let label = format!("{}{}", id[..1].to_uppercase(), &id[1..]);
             accents = accents.child(
                 self.swatch(("accent", index).into(), accent.swatch(), accent.swatch(), active, false, &label, &t, zoom, window, cx).on_click(
                     cx.listener(move |this, _, window, cx| {
@@ -1842,13 +1897,10 @@ impl Render for SettingsSheet {
             .w(r(340.))
             .max_w(gpui::relative(0.88))
             .overflow_hidden()
-            .rounded_tr(r(24.))
-            .rounded_br(r(8.))
+            .rounded_tr(r(right_radii.0))
+            .rounded_br(r(right_radii.1))
             .border_l_1()
             .border_color(hsla(t.line))
-            // `backdrop-blur-2xl` blurred nothing in the original (the animated
-            // `.settings-backdrop` is the backdrop root), so the palette showed through the
-            // panel unblurred. The port paints `bg-raised` opaque (D4, deviation 2026-10-28).
             .bg(hsla(Rgba { a: 1.0, ..t.bg_raised }))
             .opacity(panel_opacity)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1870,8 +1922,10 @@ impl Render for SettingsSheet {
                     .items_center()
                     .justify_between()
                     .px(r(20.))
-                    .pb(r(8.))
-                    .pt(r(20.))
+                    .pb(r(12.))
+                    .pt(r(18.))
+                    .border_b_1()
+                    .border_color(hsla(t.line))
                     .child(
                         div()
                             .text_size(r(15.))
@@ -1885,101 +1939,13 @@ impl Render for SettingsSheet {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(r(44.))
-                            .rounded(r(6.))
+                            .size(r(32.))
+                            .rounded(r(8.))
                             .bg(hsla(close_paint.bg))
                             .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)))
                             .child(icon("x", 16., close_paint.text))
                             .child(close_paint.tracker),
                     ),
-            )
-            .child(
-                div()
-                    .mx(r(20.))
-                    .mb(r(4.))
-                    .border_b_1()
-                    .border_color(hsla(t.line))
-                    .pb(r(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(r(12.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(r(13.))
-                                            .font_weight(weight(600.))
-                                            .line_height(relative(1.45))
-                                            .text_color(hsla(t.fg))
-                                            .child("Reset all settings"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(r(2.))
-                                            .text_size(r(11.5))
-                                            .line_height(relative(1.625))
-                                            .text_color(hsla(t.fg_tertiary))
-                                            .child(crate::components::pretty_text::pretty("Restore Prism's appearance, behavior, pins, and collections.")),
-                                    ),
-                            )
-                            .child(
-                                focus::button(reset_button, true, &t)
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(r(6.))
-                                    .rounded(r(9.))
-                                    .px(r(12.))
-                                    .py(r(8.))
-                                    .text_size(r(12.))
-                                    .font_weight(weight(600.))
-                                    .line_height(relative(1.45))
-                                    .bg(hsla(reset_paint.bg))
-                                    .text_color(hsla(reset_paint.text))
-                                    .opacity(reset_opacity)
-                                    .when(!reset_busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.confirm_reset(cx))))
-                                    .child(icon("rotate-ccw", 14., reset_paint.text))
-                                    .child(if reset_confirming { "Reset now" } else { "Reset" })
-                                    .child(reset_paint.tracker),
-                            ),
-                    )
-                    .when_some(cancel, |d, (cancel_button, cancel_paint)| {
-                        d.child(
-                            div()
-                                .mt(r(8.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(r(8.))
-                                .rounded(r(8.))
-                                .bg(hsla(t.danger_soft))
-                                .px(r(10.))
-                                .py(r(8.))
-                                .text_size(r(11.))
-                                .line_height(relative(1.45))
-                                .text_color(hsla(t.danger))
-                                .child("This cannot be undone.")
-                                .child(
-                                    focus::button(cancel_button, true, &t)
-                                        .flex_none()
-                                        .rounded(r(6.))
-                                        .px(r(8.))
-                                        .py(r(4.))
-                                        .font_weight(weight(600.))
-                                        .bg(hsla(cancel_paint.bg))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reset_confirming = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Cancel")
-                                        .child(cancel_paint.tracker),
-                                ),
-                        )
-                    }),
             )
             .when_some(retry, |d, (error, retry_button, retry_paint, retry_opacity)| {
                 let busy = self.retry_save_busy;
@@ -1996,7 +1962,7 @@ impl Render for SettingsSheet {
                         .px(r(12.))
                         .py(r(10.))
                         .text_color(hsla(t.danger))
-                        .child(div().min_w_0().text_size(r(11.5)).line_height(relative(1.625)).child(crate::components::pretty_text::pretty(error)))
+                        .child(div().min_w_0().text_size(r(11.5)).line_height(relative(1.625)).child(error))
                         .child(
                             focus::button(retry_button, true, &t)
                                 .flex()
@@ -2032,11 +1998,10 @@ impl Render for SettingsSheet {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .pr(self.wheel.borrow().gutter())
-                    // Chromium's wheel line (gfx::CHROMIUM_LINE_PX); the content resets it.
-                    .line_height(px(crate::gfx::CHROMIUM_LINE_PX))
+                    .line_height(px(crate::gfx::SCROLL_LINE_PX))
                     .child(div().line_height(relative(1.45)).px(r(20.)).pb(r(24.))
                     .child(section_title("Appearance", true, &t))
-                    .child(settings_row("Appearance", Some("Follows Windows light/dark mode"), appearance, &t))
+                    .child(settings_row("Theme", Some("Follows Windows light/dark mode"), appearance, &t))
                     .child(accent_block)
                     .child(background_block)
                     .child(settings_row("Window width", None, width, &t))
@@ -2101,6 +2066,91 @@ impl Render for SettingsSheet {
                                     .child("Quit")
                                     .child(quit_paint.tracker),
                             ),
+                    )
+                    .child(section_title("Reset", false, &t))
+                    .child(
+                        div()
+                            .py(r(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(r(12.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(r(13.))
+                                                    .font_weight(weight(500.))
+                                                    .line_height(relative(1.45))
+                                                    .text_color(hsla(t.fg))
+                                                    .child("Reset all settings"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt(r(2.))
+                                                    .text_size(r(11.5))
+                                                    .line_height(relative(1.625))
+                                                    .text_color(hsla(t.fg_tertiary))
+                                                    .child("Restore appearance, behavior, pins, and collections."),
+                                            ),
+                                    )
+                                    .child(
+                                        focus::button(reset_button, true, &t)
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(r(6.))
+                                            .rounded(r(9.))
+                                            .px(r(12.))
+                                            .py(r(8.))
+                                            .text_size(r(12.))
+                                            .font_weight(weight(600.))
+                                            .line_height(relative(1.45))
+                                            .bg(hsla(reset_paint.bg))
+                                            .text_color(hsla(reset_paint.text))
+                                            .opacity(reset_opacity)
+                                            .when(!reset_busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.confirm_reset(cx))))
+                                            .child(icon("rotate-ccw", 14., reset_paint.text))
+                                            .child(if reset_confirming { "Reset now" } else { "Reset" })
+                                            .child(reset_paint.tracker),
+                                    ),
+                            )
+                            .when_some(cancel, |d, (cancel_button, cancel_paint)| {
+                                d.child(
+                                    div()
+                                        .mt(r(8.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(r(8.))
+                                        .rounded(r(8.))
+                                        .bg(hsla(t.danger_soft))
+                                        .px(r(10.))
+                                        .py(r(8.))
+                                        .text_size(r(11.))
+                                        .line_height(relative(1.45))
+                                        .text_color(hsla(t.danger))
+                                        .child("This cannot be undone.")
+                                        .child(
+                                            focus::button(cancel_button, true, &t)
+                                                .flex_none()
+                                                .rounded(r(6.))
+                                                .px(r(8.))
+                                                .py(r(4.))
+                                                .font_weight(weight(600.))
+                                                .bg(hsla(cancel_paint.bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.reset_confirming = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel")
+                                                .child(cancel_paint.tracker),
+                                        ),
+                                )
+                            }),
                     )),
                     )
                     .child(crate::gfx::wheel_scroll_layer(self.scroll.clone(), self.wheel.clone(), t.scroll)),

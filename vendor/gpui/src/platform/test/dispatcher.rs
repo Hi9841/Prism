@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use util::post_inc;
+use crate::util::post_inc;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 struct TestDispatcherId(usize);

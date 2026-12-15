@@ -151,7 +151,11 @@ fn osd_thread_proc(start_generation: u64) {
         let _ = PostMessageW(Some(hwnd), WM_UPDATE_OSD, WPARAM(0), LPARAM(0));
 
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let code = GetMessageW(&mut msg, None, 0, 0).0;
+            if code <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -362,9 +366,21 @@ unsafe fn render_osd_surface(hwnd: HWND, state: &OsdState, width: i32, height: i
         ..Default::default()
     };
 
+    if width <= 0 || height <= 0 {
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        return;
+    }
+
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let bitmap = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-        Ok(bm) => bm,
+        Ok(bm) if !bits.is_null() => bm,
+        Ok(bm) => {
+            let _ = DeleteObject(bm.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
         Err(_) => {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
@@ -714,12 +730,26 @@ unsafe fn render_typography(pixels: &mut [u32], width: i32, _height: i32, state:
         ..Default::default()
     };
 
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let Ok(bitmap) = CreateDIBSection(Some(text_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-    else {
+    if width <= 0 {
         let _ = DeleteDC(text_dc);
         let _ = ReleaseDC(None, screen_dc);
         return;
+    }
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let bitmap = match CreateDIBSection(Some(text_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(bm) if !bits.is_null() => bm,
+        Ok(bm) => {
+            let _ = DeleteObject(bm.into());
+            let _ = DeleteDC(text_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
+        Err(_) => {
+            let _ = DeleteDC(text_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
     };
 
     let old_bmp = SelectObject(text_dc, bitmap.into());

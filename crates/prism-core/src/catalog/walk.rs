@@ -91,22 +91,74 @@ impl Exclusions {
         result
     }
 
-    /// The default list of the catalog v2 spec, as text items.
+    /// Default exclusions: OS internals, VCS metadata, browser caches, and
+    /// package/build caches that bloat index size and churn without holding
+    /// user documents or installed apps.
     pub fn default_entries(app_data_dir: &Path) -> Vec<String> {
         let mut list: Vec<String> = [
             "$recycle.bin",
             "system volume information",
             "node_modules",
             ".git",
+            ".hg",
+            ".svn",
             "__pycache__",
+            ".venv",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
             ".gradle",
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".svelte-kit",
+            ".parcel-cache",
+            ".angular",
+            ".pnpm-store",
             r"<home>\.cargo\registry",
+            r"<home>\.cargo\git",
             r"<home>\.rustup\toolchains",
             r"<home>\.nuget\packages",
+            r"<home>\.npm",
+            r"<home>\.bun\install\cache",
+            r"<home>\.cache",
+            r"<home>\.m2\repository",
+            r"<home>\go\pkg\mod",
             r"<home>\appdata\local\temp",
+            r"<home>\appdata\local\packages",
+            r"<home>\appdata\local\npm-cache",
+            r"<home>\appdata\local\pip",
+            r"<home>\appdata\local\uv\cache",
+            r"<home>\appdata\local\pnpm\store",
+            r"<home>\appdata\local\yarn",
+            r"<home>\appdata\local\nuget",
+            r"<home>\appdata\local\google\chrome\user data",
+            r"<home>\appdata\local\microsoft\edge\user data",
+            r"<home>\appdata\local\bravesoftware\brave-browser\user data",
+            r"<home>\appdata\local\mozilla\firefox\profiles",
+            r"<home>\appdata\local\crashdumps",
+            r"<home>\appdata\local\d3dscache",
+            r"<home>\appdata\local\nvidia",
+            r"<home>\appdata\local\amd",
+            r"<home>\appdata\roaming\npm-cache",
+            r"<home>\appdata\roaming\code\cache",
+            r"<home>\appdata\roaming\code\cacheddata",
+            r"<home>\appdata\roaming\code\cachedextensionvsixs",
             r"c:\windows\winsxs",
             r"c:\windows\installer",
+            r"c:\windows\servicing",
+            r"c:\windows\softwaredistribution",
+            r"c:\windows\assembly",
+            r"c:\windows\system32\driverstore",
+            r"c:\windows\syswow64\driverstore",
+            r"c:\windows\system32\catroot2",
+            r"c:\windows\logs",
+            r"c:\windows\temp",
+            r"c:\windows\prefetch",
+            r"c:\programdata\package cache",
             r"c:\programdata\microsoft\windows\containers",
+            r"c:\programdata\microsoft\windows defender",
+            r"c:\programdata\microsoft\search",
         ]
         .iter()
         .map(|item| item.to_string())
@@ -294,7 +346,7 @@ fn walk_inner(
         exclusions,
         cancel,
         mode,
-        queue: Mutex::new(Queue { items: vec![WorkItem { path, record }], active: 0 }),
+        queue: Mutex::new(Queue { items: Vec::new(), active: 0 }),
         wake: Condvar::new(),
         stop: AtomicBool::new(false),
         fatal: Mutex::new(None),
@@ -303,6 +355,7 @@ fn walk_inner(
         denied: AtomicU64::new(0),
     };
 
+    ctx.queue.lock().unwrap().items.push(WorkItem { path, record });
     let entries = std::thread::scope(|scope| {
         let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
         for _ in 0..threads.max(1) {

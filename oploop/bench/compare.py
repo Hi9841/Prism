@@ -82,12 +82,13 @@ def summary(values: list[float]) -> str:
 
 def table(title: str, apps: list[str], pick) -> None:
     print(f"\n### {title}\n")
-    print("| Measure | " + " | ".join(apps) + " | " + " | ".join(f"p {apps[0]} vs {a}" for a in apps[1:]) + " |")
-    print("|---" * (1 + len(apps) + len(apps) - 1) + "|")
+    columns = ["Measure", *apps, *(f"p {apps[0]} vs {app}" for app in apps[1:])]
+    print("| " + " | ".join(columns) + " |")
+    print("|---" * len(columns) + "|")
     for label, values in pick():
         cells = [summary(values[a]) for a in apps]
         ps = [f"{rank_sum_p(values[apps[0]], values[a]):.2g}" if values[apps[0]] and values[a] else "-" for a in apps[1:]]
-        print(f"| {label} | " + " | ".join(cells) + " | " + " | ".join(ps) + " |")
+        print("| " + " | ".join([label, *cells, *ps]) + " |")
 
 
 def main() -> None:

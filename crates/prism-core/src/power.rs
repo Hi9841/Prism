@@ -427,8 +427,8 @@ fn powercfg_executable() -> Result<PathBuf, String> {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PowerPlanHit {
     pub guid: String,
     pub name: String,

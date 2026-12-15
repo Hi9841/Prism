@@ -178,7 +178,7 @@ impl Accent {
 /// `Accent::colors` for a custom accent, in the presets' family: the lightness stays
 /// where the accent reads as text and as a fill on both themes, and a light accent
 /// takes dark text.
-fn custom_accent_colors(color: Rgba) -> (Rgba, Rgba, Rgba) {
+pub(crate) fn custom_accent_colors(color: Rgba) -> (Rgba, Rgba, Rgba) {
     let (l, c, h) = to_oklch(color);
     let l = l.clamp(0.55, 0.8);
     let fg = if l >= 0.7 { oklch(0.2, 0.03, h, 1.0) } else { oklch(0.985, 0.004, h, 1.0) };
@@ -454,7 +454,7 @@ impl Theme {
     /// surface in both themes (the old left-edge wash over surface-active read
     /// weaker than a hovered row on the light theme).
     pub fn row_selected_fill(&self) -> Rgba {
-        fade(self.accent, if self.mode == Mode::Dark { 24.0 } else { 24.0 })
+        fade(self.accent, 24.0)
     }
 
     /// The selected row's 1px ring.
@@ -491,6 +491,8 @@ pub mod motion {
     pub const FAST_MS: u64 = 110;
     pub const BASE_MS: u64 = 170;
     pub const SLOW_MS: u64 = 260;
+    pub const POPOVER_MOTION_MS: u64 = 120;
+    pub const POPOVER_EXIT_MS: u64 = 90;
     /// One spinner turn: a fast spinner makes the load seem shorter.
     pub const SPIN_MS: u64 = 700;
 
@@ -540,15 +542,9 @@ pub mod motion {
         bezier(y1, y2, s)
     }
 
-    /// `--ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1)`.
+    /// Strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`): fast response, crisp settle.
     pub fn ease_out_soft(t: f32) -> f32 {
-        cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
-    }
-
-    /// Tailwind `--default-transition-timing-function`: `cubic-bezier(0.4, 0, 0.2, 1)`.
-    /// A `transition-*` class without an `ease-*` class uses it.
-    pub fn tailwind_default(t: f32) -> f32 {
-        cubic_bezier(0.4, 0.0, 0.2, 1.0, t)
+        cubic_bezier(0.23, 1.0, 0.32, 1.0, t)
     }
 
     /// Tailwind `ease-out` (`--ease-out`): `cubic-bezier(0, 0, 0.2, 1)`.

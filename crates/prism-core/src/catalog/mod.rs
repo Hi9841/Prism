@@ -80,14 +80,8 @@ const EMIT_GAP: Duration = Duration::from_secs(2);
 const APPLY_CHUNK: usize = 4096;
 /// Nodes of a walk that go to the store in one message.
 const WALK_BATCH: usize = 4096;
-/// A walk of a new folder that is faster than this is not logged: the log
-/// would fill with small walks.
-const WALK_LOG_MIN: Duration = Duration::from_secs(1);
-
 const SNAPSHOT_FILE: &str = "file-index.bin";
 const EXCLUSIONS_FILE: &str = "file-index-exclusions.txt";
-/// The files of the old SQLite catalog. They go when the new index is built.
-const LEGACY_CATALOG_FILES: [&str; 3] = ["catalog.db", "catalog.db-wal", "catalog.db-shm"];
 
 pub fn catalog_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -96,41 +90,6 @@ pub fn catalog_debug_enabled() -> bool {
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
-}
-
-// ---------------------------------------------------------------------------
-// Walk log
-// ---------------------------------------------------------------------------
-
-/// One line of the always-on walk log (`catalog-walks`).
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WalkRecord<'a> {
-    unix_ms: u128,
-    /// `volume` (a full walk of a volume) or `folder` (a folder that became
-    /// visible).
-    kind: &'static str,
-    scope: &'a str,
-    entries: u64,
-    ms: u64,
-}
-
-/// Appends a record for a walk. A `folder` walk is logged only when it took
-/// `WALK_LOG_MIN` or more. File I/O: call it off the UI thread.
-fn log_walk(kind: &'static str, scope: &Path, entries: u64, elapsed: Duration) {
-    if kind == "folder" && elapsed < WALK_LOG_MIN {
-        return;
-    }
-    let Some(dir) = crate::logs::dir() else { return };
-    let scope = scope.to_string_lossy();
-    let record = WalkRecord {
-        unix_ms: crate::logs::unix_ms(),
-        kind,
-        scope: &scope,
-        entries,
-        ms: elapsed.as_millis() as u64,
-    };
-    crate::logs::append(&dir, "catalog-walks", &record);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,22 +230,6 @@ fn order_subtree(root: u64, nodes: Vec<FsNode>) -> Vec<FsChange> {
     ordered
 }
 
-/// Deletes the files of the old SQLite catalog. Returns how many it deleted.
-fn delete_legacy_catalog(app_data_dir: &Path) -> usize {
-    let mut deleted = 0;
-    for name in LEGACY_CATALOG_FILES {
-        let path = app_data_dir.join(name);
-        if !path.exists() {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => deleted += 1,
-            Err(error) => eprintln!("[Prism Catalog] cannot delete {}: {error}", path.display()),
-        }
-    }
-    deleted
-}
-
 // ---------------------------------------------------------------------------
 // Volume threads
 // ---------------------------------------------------------------------------
@@ -297,8 +240,6 @@ struct RunShared {
     state: AtomicU8,
     /// Entries a running walk has found.
     progress: AtomicU64,
-    /// The first build (or catch-up) of the volume ended.
-    built: AtomicBool,
 }
 
 impl RunShared {
@@ -306,7 +247,6 @@ impl RunShared {
         Self {
             state: AtomicU8::new(Self::code(VolumeState::Indexing)),
             progress: AtomicU64::new(0),
-            built: AtomicBool::new(false),
         }
     }
 
@@ -449,11 +389,8 @@ struct Core {
     /// Journal batches whose folder walks run now.
     walks_pending: AtomicUsize,
     ready: AtomicBool,
-    /// A good snapshot file exists: loaded or saved.
-    snapshot_ok: AtomicBool,
     /// A journal checkpoint moved since the last save, with no entry change.
     cursor_moved: AtomicBool,
-    legacy_done: AtomicBool,
     save_lock: Mutex<()>,
     last_save: Mutex<Instant>,
 }
@@ -479,9 +416,7 @@ impl Default for FileIndex {
                 builds: AtomicUsize::new(0),
                 walks_pending: AtomicUsize::new(0),
                 ready: AtomicBool::new(false),
-                snapshot_ok: AtomicBool::new(false),
                 cursor_moved: AtomicBool::new(false),
-                legacy_done: AtomicBool::new(false),
                 save_lock: Mutex::new(()),
                 last_save: Mutex::new(Instant::now()),
             }),
@@ -495,11 +430,8 @@ impl FileIndex {
     pub fn init(&self, app_data_dir: &Path) {
         *self.core.app_data_dir.write().unwrap_or_else(|e| e.into_inner()) = app_data_dir.to_path_buf();
         let path = app_data_dir.join(SNAPSHOT_FILE);
-        let store = match FileStore::load(&path) {
-            Ok(store) => {
-                self.core.snapshot_ok.store(true, Ordering::SeqCst);
-                store
-            }
+        let store = match FileStore::load_fast(&path) {
+            Ok(store) => store,
             Err(error) => {
                 if path.exists() {
                     eprintln!("[Prism Catalog] the snapshot is not usable, building again: {error}");
@@ -687,16 +619,15 @@ impl FileIndex {
         }
         // A folder walk of a journal batch runs: the store holds the folder
         // but not its contents yet, and the checkpoint is before the batch.
-        // A file saved now would lose the contents at the next start.
-        if why != "exit" && self.core.walks_pending.load(Ordering::SeqCst) > 0 {
+        // A file saved now would lose the contents at the next start, even on exit.
+        if self.core.walks_pending.load(Ordering::SeqCst) > 0 {
             return;
         }
         self.core.cursor_moved.store(false, Ordering::SeqCst);
         let path = self.app_data_dir().join(SNAPSHOT_FILE);
         let started = Instant::now();
-        match store.save(&path) {
+        match store.save_and_map(&path) {
             Ok(bytes) => {
-                self.core.snapshot_ok.store(true, Ordering::SeqCst);
                 *self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 eprintln!(
                     "[Prism Catalog] snapshot saved ({why}): {} MB in {} ms",
@@ -719,28 +650,6 @@ impl FileIndex {
         let since_save = self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
         (self.store().is_dirty() && since_save >= SNAPSHOT_INTERVAL)
             || (self.core.cursor_moved.load(Ordering::SeqCst) && since_save >= CURSOR_SNAPSHOT_INTERVAL)
-    }
-
-    /// When every volume has built and a snapshot exists, the old SQLite
-    /// catalog is not needed any more: deletes it, once.
-    fn finish_migration_if_ready(&self) {
-        if self.core.legacy_done.load(Ordering::SeqCst) || !self.core.snapshot_ok.load(Ordering::SeqCst) {
-            return;
-        }
-        // Every volume that is still mounted has built well (a volume in
-        // Error does not set `built`).
-        let all_built = {
-            let runs = self.core.runs.lock().unwrap_or_else(|e| e.into_inner());
-            let mut mounted = runs.values().filter(|run| run.missing == 0).peekable();
-            mounted.peek().is_some() && mounted.all(|run| run.ctl.shared.built.load(Ordering::SeqCst))
-        };
-        if !all_built || self.core.legacy_done.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let deleted = delete_legacy_catalog(&self.app_data_dir());
-        if deleted > 0 {
-            eprintln!("[Prism Catalog] deleted {deleted} file(s) of the old catalog");
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -893,22 +802,16 @@ impl FileIndex {
         }
     }
 
-    /// The first build of a volume ended (well or not): the status, the
-    /// snapshot, the migration. A build that ended in Error does not count for
-    /// the migration.
+    /// The first build of a volume ended (well or not): updates status and saves.
     fn finish_build(&self, ctl: &VolumeCtl, state: VolumeState, rebuilt: bool) {
         ctl.shared.set_state(state);
         self.core.ready.store(true, Ordering::SeqCst);
         if rebuilt && state == VolumeState::Ready {
             self.save_snapshot("build", false);
         }
-        if state != VolumeState::Error {
-            ctl.shared.built.store(true, Ordering::SeqCst);
-        }
         // A start from the snapshot changes only the status. A walk that
         // failed left the old entries.
         self.emit_updated(rebuilt && state == VolumeState::Ready);
-        self.finish_migration_if_ready();
     }
 
     /// Walks `ctl.mount` into the store with `meta`. The walk and the build of
@@ -924,7 +827,6 @@ impl FileIndex {
         let exclusions = self.exclusions();
         ctl.shared.progress.store(0, Ordering::Relaxed);
         let failed = AtomicBool::new(false);
-        let started = Instant::now();
         let (slot, walked) = std::thread::scope(|scope| {
             let (sender, receiver) = sync_channel::<Vec<FsNode>>(16);
             let (matcher, stop, progress, failed_flag) =
@@ -960,7 +862,6 @@ impl FileIndex {
         let walked = walked.map_err(|_| "the walk thread failed".to_string())?;
         match (slot, walked) {
             (Some(slot), Ok(stats)) => {
-                log_walk("volume", &ctl.mount, stats.entries, started.elapsed());
                 eprintln!(
                     "[Prism Catalog] walked {}: {} entries, {} folders, {} not read, {} ms",
                     ctl.mount_text, stats.entries, stats.folders, stats.denied, stats.ms
@@ -1267,7 +1168,6 @@ impl FileIndex {
         exclusions: &Exclusions,
     ) -> bool {
         let Some(path) = store.folder_path(slot, record) else { return true };
-        let started = Instant::now();
         let mut nodes = Vec::new();
         // One thread: a build makes thousands of new folders, and most hold a
         // few entries. Three threads per folder would cost more than the walk.
@@ -1279,8 +1179,8 @@ impl FileIndex {
             false,
             &mut |node| nodes.push(node),
         );
-        let stats = match result {
-            Ok(stats) => stats,
+        match result {
+            Ok(_) => {}
             // Stopped (exit, rebuild): the caller reads the batch again.
             Err(_) if ctl.stopped() => return false,
             // Any other error does not go away on a retry (the folder is gone
@@ -1290,12 +1190,11 @@ impl FileIndex {
                 eprintln!("[Prism Catalog] walk of new folder {path} failed: {error}");
                 return true;
             }
-        };
+        }
         let changes = order_subtree(record, nodes);
         for chunk in changes.chunks(APPLY_CHUNK) {
             store.apply(slot, chunk);
         }
-        log_walk("folder", Path::new(&path), stats.entries, started.elapsed());
         true
     }
 }
@@ -1321,7 +1220,31 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
     index.core.warming.store(true, Ordering::SeqCst);
     crate::runtime::spawn(async move {
         let init_index = index.clone();
-        let _ = crate::runtime::spawn_blocking(move || init_index.init(&app_data_dir)).await;
+        let init_dir = app_data_dir.clone();
+        let _ = crate::runtime::spawn_blocking(move || init_index.init(&init_dir)).await;
+
+        // Scrub the fast-loaded snapshot asynchronously in the background using
+        // a temporary mapping that unmaps on return so startup working set stays tiny.
+        if index.store().mapped_bytes() > 0 {
+            let verify_index = index.clone();
+            let snap_path = app_data_dir.join(SNAPSHOT_FILE);
+            crate::runtime::spawn(async move {
+                let res = crate::runtime::spawn_blocking(move || {
+                    FileStore::verify_snapshot(&snap_path)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => verify_index.store().mark_verified(),
+                    Ok(Err(error)) => {
+                        eprintln!(
+                            "[Prism Catalog] background snapshot verification failed, rebuilding: {error}"
+                        );
+                        verify_index.rebuild();
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
 
         loop {
             let volumes = crate::runtime::spawn_blocking(volume::discover_volumes)
@@ -1609,26 +1532,6 @@ mod tests {
         let at = |record: u64| records.iter().position(|&held| held == record).unwrap();
         assert!(at(31) < at(32));
         assert!(!records.contains(&30));
-    }
-
-    // --- migration ---
-
-    #[test]
-    fn the_old_catalog_files_are_deleted_and_other_files_stay() {
-        let dir = data_dir("legacy");
-        for name in ["catalog.db", "catalog.db-wal", "catalog.db-shm", "file-index.bin", "files.json"] {
-            std::fs::write(dir.join(name), b"x").unwrap();
-        }
-        assert_eq!(delete_legacy_catalog(&dir), 3);
-        for name in LEGACY_CATALOG_FILES {
-            assert!(!dir.join(name).exists(), "{name}");
-        }
-        assert!(dir.join("file-index.bin").exists());
-        assert!(dir.join("files.json").exists());
-        // Nothing left to delete, and a missing folder is not an error.
-        assert_eq!(delete_legacy_catalog(&dir), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(delete_legacy_catalog(&dir), 0);
     }
 
     // --- FileIndex ---

@@ -10,9 +10,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WindowFromPoint, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP,
-    WM_MOUSEWHEEL,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, HHOOK, MSG, MSLLHOOKSTRUCT,
+    WH_MOUSE_LL, WM_APP, WM_MOUSEWHEEL,
 };
 
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -41,20 +41,37 @@ struct ResolvedRequest {
 
 pub fn init() {
     AUDIO_REQUESTS.get_or_init(start_audio_worker);
-    start_hook_thread();
+    if HOOK_ENABLED.load(Ordering::SeqCst) {
+        start_hook_thread();
+    }
 }
 
 pub fn set_enabled(enabled: bool) {
     if HOOK_ENABLED.swap(enabled, Ordering::SeqCst) != enabled {
         AUDIO_ENABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
+    if enabled {
+        AUDIO_REQUESTS.get_or_init(start_audio_worker);
+        start_hook_thread();
+    } else {
+        stop_hook_thread();
+    }
 }
 
 fn start_hook_thread() {
-    if HOOK_THREAD_ID.load(Ordering::SeqCst) != 0 {
+    if HOOK_THREAD_ID.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
     std::thread::spawn(hook_thread_proc);
+}
+
+fn stop_hook_thread() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid > 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid as u32, WM_APP + 99, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn start_audio_worker() -> SyncSender<AudioRequest> {
@@ -181,8 +198,12 @@ fn hook_thread_proc() {
         HOOK_HANDLE.store(hook.0 as isize, Ordering::SeqCst);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_APP + 99 {
+        loop {
+            if !HOOK_ENABLED.load(Ordering::SeqCst) {
+                break;
+            }
+            let code = GetMessageW(&mut msg, None, 0, 0).0;
+            if code <= 0 || msg.message == WM_APP + 99 {
                 break;
             }
             let _ = TranslateMessage(&msg);
@@ -194,6 +215,9 @@ fn hook_thread_proc() {
             let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
         }
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+        if HOOK_ENABLED.load(Ordering::SeqCst) {
+            start_hook_thread();
+        }
     }
 }
 

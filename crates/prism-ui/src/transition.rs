@@ -21,15 +21,15 @@ pub struct Timing {
 }
 
 impl Timing {
-    /// A Tailwind `transition-*` class with `duration-<ms>` and no `ease-*` class.
+    /// Interactive UI transition: ease-out so hover and color changes never drag at the start.
     pub const fn tw(ms: u64) -> Self {
-        Self { ms, ease: motion::tailwind_default }
+        Self { ms, ease: motion::ease_out_soft }
     }
 
-    /// `.press`: color, background-color, border-color, opacity, and scale, 150ms `--ease-out-soft`.
+    /// `.press`: color, background-color, border-color, opacity, and scale, 150ms strong ease-out.
     pub const PRESS: Self = Self { ms: 150, ease: motion::ease_out_soft };
 
-    /// A property that `transition-property` leaves out: it jumps.
+    /// A property that jumps immediately.
     pub const NONE: Self = Self { ms: 0, ease: linear };
 }
 

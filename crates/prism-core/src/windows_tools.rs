@@ -1008,7 +1008,9 @@ fn add_control_panel_applets(tools: &mut Vec<WindowsTool>) {
         let key = key.0;
 
         for name in registry::subkeys(key).into_iter().take(256) {
-            let default_value = registry::string(key, "");
+            let subkey_path = format!("{path}\\{name}");
+            let default_value = registry::Key::open_read(root, &subkey_path)
+                .and_then(|subkey| registry::string(subkey.0, ""));
             add_cpl_candidate(tools, &titles, &name, default_value.as_deref());
         }
 
@@ -1110,16 +1112,20 @@ fn normalize_cpl_target(name: &str, value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn is_windows_system_path(path: &Path) -> bool {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
         .to_string_lossy()
+        .trim_end_matches('\\')
         .to_ascii_lowercase();
     let path = path.to_string_lossy().to_ascii_lowercase();
     [
         format!("{root}\\system32\\"),
         format!("{root}\\syswow64\\"),
-        format!("{root}\\windows\\"),
+        format!("{root}\\"),
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))

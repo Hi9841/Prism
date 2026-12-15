@@ -8,7 +8,7 @@ release 1.0.11 it also measured the original React/Tauri app; that app left the 
 
 | File | Purpose |
 |---|---|
-| `bench.py` | Runs J2 and J3 (and keeps the settled J3 frames), or J4. Writes raw data to `../results/raw/<stamp>/`. |
+| `bench.py` | Runs J2 and J3, or J4. Keeps the latest report for each in `target/bench/`. |
 | `compare.py` | Tables for any builds of one run: median, p95, n, and a rank-sum p value against the first build. |
 | `probe.py` | Smoke test: open, type `c`, clear, close, and save PNGs. Use it after a product change that can break the bench. |
 | `apps.py` | Starts, finds, drives, and stops one build. Stops and restarts the owner's Prism. Guards `prism.json`. |
@@ -24,6 +24,8 @@ release 1.0.11 it also measured the original React/Tauri app; that app left the 
 
 ## Safety rules of the bench
 
+- Get the owner's approval before a real desktop session. Use the offline harnesses below when you
+  do not need Windows shell integration.
 - The bench sends keys only to the palette window with `PostMessage`. It does not send global input. It never sends Enter.
 - The owner's Prism is the launcher that runs when the bench starts (the installed Prism, or a build the owner
   runs from `%LOCALAPPDATA%\PrismGpuiE2E\gpui`); the bench writes it to `owner-launcher.txt`. A session stops it,
@@ -43,14 +45,15 @@ Use Git Bash at the repo root.
 1. Set the temporary folder (the shell cannot write `%TEMP%`):
 
    ```sh
+   mkdir -p target/tmp
    export TMP=$PWD/target/tmp TEMP=$PWD/target/tmp
    ```
 
-2. Build the GPUI app (release, own target folder). For an A/B, build the other commit too (for example in a
+2. Build the GPUI app in release mode. For an A/B, build the other commit too (for example in a
    worktree) and keep its exe:
 
    ```sh
-   CARGO_TARGET_DIR=target/agent-e2e cargo build --release -p prism-app
+   cargo build --locked --release -p prism-app
    ```
 
 3. Do a smoke test:
@@ -74,7 +77,7 @@ Use Git Bash at the repo root.
 6. Make the tables:
 
    ```sh
-   uv run oploop/bench/compare.py oploop/results/raw/<run stamp> gpui gpui-base --j4 oploop/results/raw/<j4 stamp>-j4
+   uv run oploop/bench/compare.py target/bench/j2-j3 gpui-base gpui --j4 target/bench/j4
    ```
 
 If a run stops and the owner's Prism does not run, do this command at once (it restores
@@ -90,13 +93,17 @@ uv run oploop/bench/bench.py restore
 - `bench.py --build NAME=EXE` adds a build; each build deploys to `%LOCALAPPDATA%\PrismGpuiE2E\<NAME>`.
 - `bench.py run --blocks N` splits the runs into N sessions for each build, interleaved.
 - `bench.py j4 --idle 60 --cycles 20` sets the idle time and the cycle count.
+- Pass `--out <new-directory>` to save a run and its J3 frames. Win-key and Win-chord runs also replace their latest
+  default reports in `target/bench/` unless you pass `--out`.
+- `bench.py run --trace --out <new-directory>` adds app-side timings. Use normal runs for comparisons;
+  trace writes can change the latency you measure. The probe always records app-side timings to one fixed file.
 
 ## Raw data
 
 - `rows.json`: one row for each measurement. J2 and J3 rows have `first_ms`, `settled_ms`, `changes`
   (time, changed pixels, first and last changed row), `perf` (the app's own time events in that period), and `machine_cpu_pct`.
-- `perf-<session>.jsonl`: the `PRISM_PERF_LOG` file of each session.
-- `frames/`: the settled J3 frames (`<build>-qNN-rMM.png`).
+- `perf-<session>.jsonl`: only for `--trace`. `PRISM_PERF_LOG` stops writing at 2 MiB per session.
+- `frames/`: the settled J3 frames (`<build>-qNN-rMM.png`), only for `--out`.
 
 ## Functional test of the real app (`functest.py`)
 
@@ -122,6 +129,8 @@ clicks and wheel steps. It does not send global input.
 
 These run beside the owner's Prism and do not stop it. The backend benches are examples of `prism-core`
 (`cargo build --release -p prism-core --example <name>`); they read and write only a copy of the app data.
+Use `cargo build --locked --profile profiling -p prism-app` for a release-optimized exe with source
+line information. For an A/B, use the same profile for both builds.
 
 1. Copy the app data once (`file-index.bin`, `apps.json`, `prism.json`, icons) into
    `target/tmp/bench/data`.

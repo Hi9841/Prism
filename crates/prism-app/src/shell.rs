@@ -9,10 +9,7 @@ use std::time::Duration;
 
 use gpui::{App, AppContext, AsyncApp, Task, Timer};
 use prism_core::backend::backend;
-use prism_core::palette_window::{
-    self, DEFAULT_LOGICAL_WIDTH, PresentationAnchor, is_prism_foreground, log_foreground,
-    presentation_anchor,
-};
+use prism_core::palette_window::{self, DEFAULT_LOGICAL_WIDTH, PresentationAnchor, is_prism_foreground, presentation_anchor};
 use prism_core::{drag, shell_bridge, taskbar, taskbar_alignment};
 use prism_ui::lib::bridge::{self, BackendEvent, BridgeResult};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -21,8 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
 };
 
-/// A deferred hide waits for the view's close motion.
-const PALETTE_HIDE_DELAY: Duration = Duration::from_millis(prism_ui::lib::launcher_motion::LAUNCHER_MOTION_MS);
 /// Reassert over ~500 ms, not once: the Explorer bridge grants foreground
 /// asynchronously and an elevated or fullscreen owner can deny the first
 /// SetForegroundWindow.
@@ -36,18 +31,11 @@ static ACTIVATION_FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
 /// This open has already put Prism in the foreground; a later raise retry
 /// would steal Alt-Tab and launches back.
 static PALETTE_TOOK_FOREGROUND: AtomicBool = AtomicBool::new(false);
-/// When this open first held the foreground (`now_ms`); 0 while it has not.
-static FOREGROUND_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// Explorer bridge requests posted in this open.
-static EXPLORER_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// The window that had the foreground when this open began.
 static OPEN_ORIGIN: AtomicIsize = AtomicIsize::new(0);
 /// The user brought another window forward during this open: no retry or
 /// Explorer request of this open may take the focus back.
 static USER_MOVED_FOCUS: AtomicBool = AtomicBool::new(false);
-/// After the last raise retry: an open still without the foreground here is
-/// the "opened but takes no keys" state, and the focus log records it.
-const FOCUS_VERDICT_MS: u64 = 800;
 static PRESENTATION_ANCHOR: Mutex<Option<PresentationAnchor>> = Mutex::new(None);
 /// When the last open started (`now_ms`).
 static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
@@ -230,6 +218,9 @@ impl GpuiShell {
     }
 
     fn schedule_palette_raise_retry(&self, transition: u64, cx: &mut App) {
+        if PALETTE_TOOK_FOREGROUND.load(Ordering::Acquire) || USER_MOVED_FOCUS.load(Ordering::Acquire) {
+            return;
+        }
         for &delay_ms in PALETTE_RAISE_RETRY_DELAYS {
             let hwnd = self.hwnd.get();
             // Timers check the transition counter when they fire, so they run detached.
@@ -249,47 +240,15 @@ impl GpuiShell {
                 }
                 // Prism's own request is refused in the background. Explorer's
                 // first answer can come too late; ask it again.
-                ask_explorer_for_foreground(hwnd);
+                shell_bridge::request_foreground(hwnd);
             });
             task.detach();
         }
-        let verdict = cx.spawn(async move |cx: &mut AsyncApp| {
-            Timer::after(Duration::from_millis(FOCUS_VERDICT_MS)).await;
-            if !PALETTE_OPEN.load(Ordering::Acquire) || PALETTE_TRANSITION.load(Ordering::Acquire) != transition {
-                return;
-            }
-            if is_prism_foreground() {
-                mark_took_foreground();
-            }
-            let at = FOREGROUND_AT_MS.load(Ordering::Acquire);
-            let open = prism_core::focus_log::OpenFocus {
-                foreground_after_ms: (at != 0).then(|| at.saturating_sub(LAST_OPEN_MS.load(Ordering::Acquire))),
-                explorer_requests: EXPLORER_REQUESTS.load(Ordering::Acquire),
-                explorer_granted: shell_bridge::foreground_ack(),
-            };
-            let owner = prism_core::focus_log::foreground_owner();
-            cx.background_spawn(async move {
-                prism_core::focus_log::record(open, owner, env!("PRISM_VERSION"));
-            })
-            .detach();
-        });
-        verdict.detach();
     }
 
-    fn schedule_palette_hide(&self, transition: u64, cx: &mut App) {
-        let hwnd = self.hwnd.get();
-        let visible = self.palette_visible.clone();
-        let task = cx.spawn(async move |_cx: &mut AsyncApp| {
-            Timer::after(PALETTE_HIDE_DELAY).await;
-            if PALETTE_TRANSITION.load(Ordering::Acquire) == transition && !PALETTE_OPEN.load(Ordering::Acquire) {
-                unsafe {
-                    let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
-                }
-                visible.store(false, Ordering::Release);
-                taskbar::release();
-            }
-        });
-        task.detach();
+    fn close_now(&self) {
+        self.hide_window();
+        taskbar::release();
     }
 
     pub fn toggle_palette(&self, cx: &mut App) {
@@ -323,12 +282,8 @@ impl GpuiShell {
             LAST_OPEN_MS.store(now, Ordering::Release);
         }
         let transition = PALETTE_TRANSITION.fetch_add(1, Ordering::AcqRel) + 1;
-        log_foreground(if opening { "toggle-open-before" } else { "toggle-close-before" });
-        prism_core::logs::debug_trace(&format!("palette-toggle open={opening}"));
         if opening {
             PALETTE_TOOK_FOREGROUND.store(false, Ordering::Release);
-            FOREGROUND_AT_MS.store(0, Ordering::Release);
-            EXPLORER_REQUESTS.store(0, Ordering::Release);
             OPEN_ORIGIN.store(palette_window::foreground_window(), Ordering::Release);
             USER_MOVED_FOCUS.store(false, Ordering::Release);
             backend().schedule_installed_apps_refresh();
@@ -337,7 +292,7 @@ impl GpuiShell {
         } else {
             ACTIVATION_FOCUS_PENDING.store(false, Ordering::Release);
             PRESENTATION_ANCHOR.lock().map(|mut value| *value = None).ok();
-            self.schedule_palette_hide(transition, cx);
+            self.close_now();
         }
         // Send the desired state, not an ambiguous toggle.
         bridge::emit_event(BackendEvent::Toggle { open: opening }, cx);
@@ -419,31 +374,18 @@ impl GpuiShell {
             let _ = self.apply_topmost();
         }
         if !is_prism_foreground() && !user_moved_focus() {
-            ask_explorer_for_foreground(self.hwnd.get());
-            prism_core::logs::debug_trace(&format!("explorer-fg self={}", is_prism_foreground()));
+            shell_bridge::request_foreground(self.hwnd.get());
         }
         if is_prism_foreground() {
             mark_took_foreground();
         }
         self.schedule_palette_raise_retry(PALETTE_TRANSITION.load(Ordering::Acquire), cx);
-        log_foreground("present-after");
         prism_core::perf::finish(timer, "palette_present", || "window=main".to_string());
     }
 }
 
 fn mark_took_foreground() {
-    if !PALETTE_TOOK_FOREGROUND.swap(true, Ordering::AcqRel) {
-        FOREGROUND_AT_MS.store(now_ms(), Ordering::Release);
-    }
-}
-
-/// Explorer holds the foreground permission of the Win key only until the
-/// next input. Under load it can handle the request after the user's first
-/// typed key went to the old window, and Windows then refuses it.
-fn ask_explorer_for_foreground(hwnd: isize) {
-    if shell_bridge::request_foreground(hwnd) {
-        EXPLORER_REQUESTS.fetch_add(1, Ordering::AcqRel);
-    }
+    PALETTE_TOOK_FOREGROUND.store(true, Ordering::Release);
 }
 
 fn palette_raise_still_wanted(transition: u64) -> bool {
@@ -480,15 +422,10 @@ impl bridge::Shell for GpuiShell {
         self.present(cx)
     }
 
-    fn hide_palette(&self, defer: bool, cx: &mut App) -> BridgeResult<()> {
-        prism_core::logs::debug_trace(&format!("palette-hide-command defer={defer}"));
-        let transition = begin_palette_close();
-        if defer {
-            self.schedule_palette_hide(transition, cx);
-            return Ok(());
-        }
-        self.hide_window();
-        taskbar::release();
+    fn hide_palette(&self, _cx: &mut App) -> BridgeResult<()> {
+        prism_core::logs::debug_trace("palette-hide-command");
+        let _ = begin_palette_close();
+        self.close_now();
         Ok(())
     }
 
@@ -499,15 +436,6 @@ impl bridge::Shell for GpuiShell {
     fn set_always_on_top(&self, on: bool, _cx: &mut App) -> BridgeResult<()> {
         self.always_on_top.set(on);
         self.apply_topmost()
-    }
-
-    /// The Tauri app set the native window theme and cleared DWM materials.
-    /// The GPUI window has no native material or frame to theme.
-    fn set_window_style(&self, theme: &str, _cx: &mut App) -> BridgeResult<()> {
-        match theme {
-            "light" | "dark" => Ok(()),
-            _ => Err(format!("unknown theme '{theme}'")),
-        }
     }
 
     fn set_window_width(&self, width: u32, cx: &mut App) -> BridgeResult<()> {
@@ -549,7 +477,7 @@ impl bridge::Shell for GpuiShell {
             if dropped {
                 let _ = cx.update(|cx| {
                     let shell = bridge::shell(cx);
-                    let _ = shell.hide_palette(false, cx);
+                    let _ = shell.hide_palette(cx);
                 });
             }
             Ok(dropped)
@@ -611,9 +539,9 @@ impl GpuiShell {
         if !self.visible() || drag::is_dragging() || is_prism_foreground() || !PALETTE_OPEN.load(Ordering::Acquire) {
             return;
         }
-        let transition = begin_palette_close();
+        let _ = begin_palette_close();
         prism_core::logs::debug_trace(trace);
         bridge::emit_event(BackendEvent::Toggle { open: false }, cx);
-        self.schedule_palette_hide(transition, cx);
+        self.close_now();
     }
 }

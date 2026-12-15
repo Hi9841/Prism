@@ -3,7 +3,7 @@
 //! that need the window or the event loop go through [`crate::host`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -35,6 +35,7 @@ pub struct Backend {
     launches: query::LaunchStore,
     shortcut: Mutex<String>,
     shortcut_generation: AtomicU64,
+    shutting_down: AtomicBool,
 }
 
 static BACKEND: OnceLock<Backend> = OnceLock::new();
@@ -50,6 +51,7 @@ pub fn backend() -> &'static Backend {
         launches: query::LaunchStore::new(),
         shortcut: Mutex::new(String::new()),
         shortcut_generation: AtomicU64::new(0),
+        shutting_down: AtomicBool::new(false),
     })
 }
 
@@ -119,7 +121,7 @@ impl Backend {
         // initialized off the UI thread.
         self.apply_startup_shortcut(startup_shortcut(persisted));
         let app_data_dir = crate::host::data_dir();
-        self.intent.set_path(app_data_dir.join("intent-cache.db"));
+        self.intent.set_path(app_data_dir.join("intent-cache.json"));
         self.launches.set_path(app_data_dir.join("launch-counts.json"));
         catalog::warm(self.file_index.clone(), app_data_dir);
         for warm in query::ACTION_SOURCES.iter().filter_map(|source| source.warm) {
@@ -262,11 +264,11 @@ impl Backend {
         // Only launch apps that came from our own scan. The entry is cloned so
         // the cache lock is released before ShellExecuteW, which can block.
         let entry = self.cached_app(&id)?;
-        let detail = format!("name={};source={}", entry.name, entry.source);
+        let detail = timer.map(|_| format!("name={};source={}", entry.name, entry.source));
         let result = crate::runtime::spawn_blocking(move || crate::launch::launch(&entry))
             .await
             .map_err(|e| join_error("launch task failed", e))?;
-        perf::finish(timer, "launch_app", move || detail.clone());
+        perf::finish(timer, "launch_app", || detail.unwrap_or_default());
         if result.is_ok() {
             self.count_launch(&id);
         }
@@ -304,11 +306,11 @@ impl Backend {
         if !path.is_absolute() || !path.exists() {
             return Err("path must be an existing absolute file or folder".to_string());
         }
-        let kind = if path.is_dir() { "directory" } else { "file" };
+        let is_dir = timer.is_some() && path.is_dir();
         let result = crate::runtime::spawn_blocking(move || crate::launch::open_path(&path))
             .await
             .map_err(|e| join_error("open path task failed", e))?;
-        perf::finish(timer, "open_path", move || format!("kind={kind}"));
+        perf::finish(timer, "open_path", || if is_dir { "kind=directory" } else { "kind=file" }.into());
         result
     }
 
@@ -384,18 +386,20 @@ impl Backend {
 
     pub fn query_phase1(&self, query: String) -> query::Phase1Response {
         let timer = perf::start();
-        let query_length = query.chars().count();
         let windows = query::list_open_windows();
-        let apps_guard = self.apps_cache.lock().ok();
-        let apps = apps_guard
-            .as_ref()
-            .and_then(|guard| guard.as_ref())
-            .map(|list| list.as_slice())
-            .unwrap_or(&[]);
-        let response = query::phase1(&query, apps, &windows, &self.intent, &self.launches);
+        let response = {
+            let apps_guard = self.apps_cache.lock().ok();
+            let apps = apps_guard
+                .as_ref()
+                .and_then(|guard| guard.as_ref())
+                .map(|list| list.as_slice())
+                .unwrap_or(&[]);
+            query::phase1(&query, apps, &windows, &self.intent, &self.launches)
+        };
         perf::finish(timer, "query_phase1", || {
             format!(
-                "queryLength={query_length};actions={};apps={};windows={}",
+                "queryLength={};actions={};apps={};windows={}",
+                query.chars().count(),
                 response.actions.len(),
                 response.apps.len(),
                 response.windows.len()
@@ -434,7 +438,7 @@ impl Backend {
         limit: Option<usize>,
     ) -> Result<catalog::types::FileSearchResponse, String> {
         let timer = perf::start();
-        let query_length = query.chars().count();
+        let query_length = timer.map(|_| query.chars().count()).unwrap_or_default();
         let index = self.file_index.clone();
         // Allocate the generation before scheduling. Worker start order is not
         // request order, so allocating inside spawn_blocking lets an older query
@@ -578,14 +582,16 @@ impl Backend {
                 })
                 .await
             };
-            if matches!(first_attempt, Ok(Ok(()))) {
+            if matches!(first_attempt, Ok(Ok(()))) || combo != WIN_SHORTCUT {
                 return;
             }
 
             let mut attempts = 0;
             while attempts < STARTUP_SHELL_RETRY_ATTEMPTS {
                 tokio::time::sleep(STARTUP_SHELL_RETRY_DELAY).await;
-                if self.shortcut_generation.load(Ordering::Acquire) != generation {
+                if self.shutting_down.load(Ordering::Acquire)
+                    || self.shortcut_generation.load(Ordering::Acquire) != generation
+                {
                     return;
                 }
                 // The Win mode needs Explorer's taskbar; until it exists an
@@ -593,7 +599,7 @@ impl Backend {
                 // Explorer can be missing for longer than the retries (a
                 // stopped shell that the user starts again): wait for it,
                 // and count only the attempts made while it runs.
-                if combo == WIN_SHORTCUT && !crate::shell_bridge::shell_windows_ready() {
+                if !crate::shell_bridge::shell_windows_ready() {
                     continue;
                 }
                 attempts += 1;
@@ -606,9 +612,13 @@ impl Backend {
                     return;
                 }
             }
-            crate::host::emit(crate::host::CoreEvent::WinModeFailed(
-                "Explorer taskbar integration was unavailable during startup".to_string(),
-            ));
+            if !self.shutting_down.load(Ordering::Acquire)
+                && self.shortcut_generation.load(Ordering::Acquire) == generation
+            {
+                crate::host::emit(crate::host::CoreEvent::WinModeFailed(
+                    "Explorer taskbar integration was unavailable during startup".to_string(),
+                ));
+            }
         });
     }
 
@@ -619,7 +629,9 @@ impl Backend {
         validate_shortcut(combo)?;
         let host = crate::host::get().ok_or("the app host is not installed")?;
         let mut prev = self.shortcut.lock().map_err(|e| e.to_string())?;
-        if self.shortcut_generation.load(Ordering::Acquire) != generation {
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.shortcut_generation.load(Ordering::Acquire) != generation
+        {
             return Err("shortcut request was superseded".to_string());
         }
         if *prev == combo {
@@ -689,10 +701,15 @@ impl Backend {
     /// Tears down interception before exit. Tearing down the Win-key bridge can
     /// take up to two seconds (pump stop handshake); call it off the UI thread.
     pub fn teardown_for_exit(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shortcut_generation.fetch_add(1, Ordering::AcqRel);
+        let _shortcut_guard = self.shortcut.lock().ok();
+        audio_hook::set_enabled(false);
         taskbar::release_on_exit();
         let _ = win_key::set_enabled(false);
         let _ = start_menu::restore();
         win_key::set_provider_suppression(false);
+        drop(_shortcut_guard);
         // Last: the snapshot is a write of about 100 MB, and the shell hooks
         // above must be released first.
         self.file_index.flush_for_exit();

@@ -1,13 +1,23 @@
-//! Palette items built from backend Phase 1 hits (`src/features/palette/phase1.ts`).
+//! Palette items built from backend Phase 1 hits.
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use crate::lib::types::{
+    AppEntry, LucideIcon, PaletteIcon, PaletteItem, Phase1Hit, Phase1Response, PowerPlanHit, RowAction, TileTint,
+    is_elevatable_path,
+};
 
-use crate::lib::query::{Phase1Hit, PowerPlanHit};
-use crate::lib::types::{AppEntry, LucideIcon, PaletteIcon, PaletteItem, RowAction, TileTint, is_elevatable_path};
+pub fn phase1_matches_query(phase1: Option<&Phase1Response>, query: &str) -> bool {
+    phase1.is_some_and(|p| {
+        p.query.trim().eq_ignore_ascii_case(query.trim())
+            || p.query.trim().to_lowercase() == query.trim().to_lowercase()
+    })
+}
 
-/// `ICONS[key]`. `Home` is `House` in lucide.
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 fn icon_for_key(key: &str) -> Option<(LucideIcon, TileTint)> {
     Some(match key {
         "nightlight" => (LucideIcon("Moon"), "amber"),
@@ -37,10 +47,8 @@ fn icon_for_key(key: &str) -> Option<(LucideIcon, TileTint)> {
 }
 
 pub fn action_palette_item(hit: &Phase1Hit) -> PaletteItem {
-    // BUG(port): an iconKey that names an Object.prototype member ("toString")
-    // breaks the source; the port falls back to "settings".
     let (icon, tint) = icon_for_key(hit.icon_key.as_deref().unwrap_or("settings"))
-        .unwrap_or_else(|| icon_for_key("settings").expect("settings icon"));
+        .unwrap_or((LucideIcon("House"), "azure"));
     let action_id = match &hit.action_id {
         Some(id) => id.clone(),
         None => hit.id.strip_prefix("action::").unwrap_or(&hit.id).to_owned(),
@@ -54,9 +62,9 @@ pub fn action_palette_item(hit: &Phase1Hit) -> PaletteItem {
         hit.title.clone(),
         icon,
         hit.title.clone(),
-        RowAction::call("execute_action", json!({ "id": action_id })),
+        RowAction::ExecuteAction { id: action_id },
     );
-    item.subtitle = hit.subtitle.clone();
+    item.subtitle = non_empty(&hit.subtitle);
     item.copy_path = hit.uri.clone().filter(|uri| !uri.is_empty());
     item
 }
@@ -67,7 +75,7 @@ pub fn power_plan_palette_item(hit: &PowerPlanHit) -> PaletteItem {
         hit.name.clone(),
         PaletteIcon::Tile { icon: LucideIcon("Power"), tint: if hit.active { "mint" } else { "slate" } },
         hit.name.clone(),
-        RowAction::call("set_power_plan", json!({ "guid": hit.guid })),
+        RowAction::SetPowerPlan { guid: hit.guid.clone() },
     );
     item.subtitle = Some(if hit.active { "Power plan · Active now" } else { "Power plan" }.into());
     item.power_plan_guid = Some(hit.guid.clone());
@@ -78,11 +86,11 @@ pub fn window_palette_item(hit: &Phase1Hit) -> PaletteItem {
     let (icon, tint) = icon_for_key("window").expect("window icon");
     let run = match hit.hwnd {
         None => RowAction::None,
-        Some(hwnd) => RowAction::call("focus_window", json!({ "hwnd": hwnd })),
+        Some(hwnd) => RowAction::FocusWindow { hwnd },
     };
     let mut item =
         PaletteItem::new(hit.id.clone(), hit.title.clone(), PaletteIcon::Tile { icon, tint }, hit.title.clone(), run);
-    item.subtitle = hit.subtitle.clone();
+    item.subtitle = non_empty(&hit.subtitle);
     item
 }
 
@@ -98,14 +106,17 @@ pub fn app_hit_palette_item(
     let mut item = PaletteItem::new(
         hit.id.clone(),
         hit.title.clone(),
-        PaletteIcon::App { name: hit.title.clone(), icon: hit.icon.as_deref().filter(|icon| !icon.is_empty()).map(|icon| icon.to_owned().into()) },
+        PaletteIcon::App {
+            name: hit.title.clone(),
+            icon: hit.icon.as_deref().filter(|icon| !icon.is_empty()).map(|icon| icon.to_owned().into()),
+        },
         hit.title.clone(),
-        RowAction::call("launch_app", json!({ "id": app_id })),
+        RowAction::LaunchApp { id: app_id.to_owned() },
     );
-    item.subtitle = hit.subtitle.clone();
+    item.subtitle = non_empty(&hit.subtitle);
     item.app_id = Some(app_id.to_owned());
-    item.run_as_admin = is_elevatable_path(hit.path.as_deref())
-        .then(|| RowAction::call("launch_app_as_admin", json!({ "id": app_id })));
+    item.run_as_admin =
+        is_elevatable_path(hit.path.as_deref()).then(|| RowAction::LaunchAppAsAdmin { id: app_id.to_owned() });
     item.copy_path = hit
         .path
         .clone()
@@ -113,4 +124,3 @@ pub fn app_hit_palette_item(
         .or_else(|| crate::features::palette::sections::apps_folder_path(Some(app_id)));
     Some(item)
 }
-

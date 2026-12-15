@@ -10,7 +10,6 @@ use prism_vocab::settings::{
 };
 use serde_json::Value;
 
-use crate::js;
 use crate::lib::types::{
     APP_GROUP_APP_LIMIT, APP_GROUP_LIMIT, AppGroup, DEFAULT_QUICK_ACCESS, DEFAULT_SECTION_ORDER, HistoryEntry,
     PINNED_APP_LIMIT, QUICK_ACCESS_KINDS, QUICK_ACCESS_LIMIT, Settings, VIEW_ZOOM_LEVELS,
@@ -32,9 +31,9 @@ fn pick_str(value: Option<&Value>, allowed: &[&str], fallback: &str) -> String {
     }
 }
 
-/// `allowed.includes(value) ? value : fallback` for number options.
-fn pick_num(value: Option<&Value>, allowed: &[f64], fallback: f64) -> f64 {
-    match value.and_then(Value::as_f64) {
+/// `allowed.includes(value) ? value : fallback` for integer options.
+fn pick_u32(value: Option<&Value>, allowed: &[u32], fallback: u32) -> u32 {
+    match value.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
         Some(n) if allowed.contains(&n) => n,
         _ => fallback,
     }
@@ -56,13 +55,12 @@ pub fn sanitize_settings(raw: Option<&Value>) -> Settings {
     let src = raw.and_then(Value::as_object);
     let field = |key: &str| src.and_then(|o| o.get(key));
     let defaults = Settings::default();
-    let widths = WIDTHS.map(f64::from);
     Settings {
         accent: pick_str(field("accent"), &ACCENTS, &defaults.accent),
         accent_color: pick_color(field("accentColor")),
         background_color: pick_color(field("backgroundColor")),
-        width: pick_num(field("width"), &widths, defaults.width),
-        view_zoom: pick_num(field("viewZoom"), &VIEW_ZOOM_LEVELS, defaults.view_zoom),
+        width: pick_u32(field("width"), &WIDTHS, defaults.width),
+        view_zoom: pick_u32(field("viewZoom"), &VIEW_ZOOM_LEVELS, defaults.view_zoom),
         shortcut: pick_str(field("shortcut"), &SHORTCUTS, &defaults.shortcut),
         always_on_top: pick_bool(field("alwaysOnTop"), defaults.always_on_top),
         taskbar_alignment: pick_str(field("taskbarAlignment"), &TASKBAR_ALIGNMENTS, &defaults.taskbar_alignment),
@@ -115,13 +113,13 @@ fn sanitize_app_groups(raw: Option<&Value>) -> Vec<AppGroup> {
         let Some(src) = value.as_object() else {
             continue;
         };
-        let id = src.get("id").and_then(Value::as_str).map_or("", js::trim);
-        let name = src.get("name").and_then(Value::as_str).map_or("", js::trim);
+        let id = src.get("id").and_then(Value::as_str).map_or("", str::trim);
+        let name = src.get("name").and_then(Value::as_str).map_or("", str::trim);
         if id.is_empty()
-            || js::len(id) > APP_GROUP_ID_MAX
+            || id.chars().count() > APP_GROUP_ID_MAX
             || seen.contains(id)
             || name.is_empty()
-            || js::len(name) > APP_GROUP_NAME_MAX
+            || name.chars().count() > APP_GROUP_NAME_MAX
         {
             continue;
         }
@@ -154,7 +152,7 @@ fn sanitize_ids(raw: Option<&Value>, limit: usize) -> Vec<String> {
         let Some(value) = value.as_str() else {
             continue;
         };
-        if value.is_empty() || js::len(value) > ID_MAX || seen.contains(value) {
+        if value.is_empty() || value.chars().count() > ID_MAX || seen.contains(value) {
             continue;
         }
         seen.insert(value);
@@ -201,15 +199,20 @@ pub fn sanitize_history(raw: Option<&Value>) -> Vec<HistoryEntry> {
         let (Some(id), Some(title), Some(ts)) = (
             entry.get("id").and_then(Value::as_str),
             entry.get("title").and_then(Value::as_str),
-            entry.get("ts").filter(|ts| ts.is_number()).and_then(Value::as_f64),
+            entry.get("ts").and_then(|ts| {
+                ts.as_u64().or_else(|| {
+                    ts.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                        .map(|f| f as u64)
+                })
+            }),
         ) else {
             continue;
         };
         if id.is_empty()
-            || js::len(id) > ID_MAX
+            || id.chars().count() > ID_MAX
             || title.is_empty()
-            || js::len(title) > HISTORY_TITLE_MAX
-            || !ts.is_finite()
+            || title.chars().count() > HISTORY_TITLE_MAX
             || seen.contains(id)
         {
             continue;
@@ -225,10 +228,8 @@ pub fn sanitize_history(raw: Option<&Value>) -> Vec<HistoryEntry> {
 
 /* ---------------- the provider (app.tsx:96-653) ---------------- */
 
-#[cfg(feature = "gpui")]
 pub use provider::*;
 
-#[cfg(feature = "gpui")]
 mod provider {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -242,7 +243,7 @@ mod provider {
     use crate::gfx::reduced_motion;
     use crate::lib::bridge::{self, BackendEvent};
     use crate::lib::types::{DEFAULT_SECTION_ORDER, HistoryEntry, Settings, step_view_zoom};
-    use crate::theme::{Accent, Mode, Rgba, Theme, to_hex};
+    use crate::theme::{Accent, Mode, Rgba, Theme, custom_accent_colors, to_hex};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ToastKind {
@@ -311,24 +312,11 @@ mod provider {
         }
     }
 
-    /// JSON numbers the backend validator reads with `as_u64` must be integers.
-    fn integralize(value: Value) -> Value {
-        match value {
-            Value::Number(n) => match n.as_f64() {
-                Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => json!(f as i64),
-                _ => Value::Number(n),
-            },
-            Value::Array(items) => Value::Array(items.into_iter().map(integralize).collect()),
-            Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, integralize(v))).collect()),
-            other => other,
-        }
-    }
-
-    fn now_ms() -> f64 {
+    fn now_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as f64)
-            .unwrap_or(0.0)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 
     impl AppState {
@@ -415,7 +403,6 @@ mod provider {
             self.system_theme = bridge::get_system_theme();
             self.update_theme(cx);
             bridge::set_osd_accent(&self.osd_accent());
-            self.apply_window_style(cx);
             self.apply_width(cx);
             self.apply_always_on_top(cx);
             self.apply_view_zoom(cx);
@@ -426,21 +413,16 @@ mod provider {
             if self.settings.theme == "system" { &self.system_theme } else { &self.settings.theme }
         }
 
-        /// The original's `[accent, effectiveTheme]` and `[effectiveTheme]` effects: the OSD
-        /// accent and the window style go to the shell only when their own input changes.
         fn refresh_theme(&mut self, cx: &mut Context<Self>) {
-            let (changed, changed_mode) = self.update_theme(cx);
+            let (changed, _) = self.update_theme(cx);
             if self.ready && changed {
                 bridge::set_osd_accent(&self.osd_accent());
-                if changed_mode {
-                    self.apply_window_style(cx);
-                }
             }
         }
 
         /// The volume pill's accent: the preset id, or the custom accent as `#rrggbb`.
         fn osd_accent(&self) -> String {
-            if self.theme.custom_accent.is_some() { to_hex(self.theme.accent) } else { self.settings.accent.clone() }
+            self.theme.custom_accent.map_or_else(|| self.settings.accent.clone(), |color| to_hex(custom_accent_colors(color).0))
         }
 
         /// Rebuilds the palette theme; returns (anything changed, the mode changed).
@@ -460,13 +442,6 @@ mod provider {
                 cx.notify();
             }
             (changed, changed_mode)
-        }
-
-        fn apply_window_style(&mut self, cx: &mut Context<Self>) {
-            let theme = self.effective_theme().to_owned();
-            if let Err(error) = bridge::shell(cx).set_window_style(&theme, cx) {
-                self.show_toast("Appearance not applied", Some(error.to_string()), ToastKind::Error, cx);
-            }
         }
 
         fn apply_always_on_top(&mut self, cx: &mut Context<Self>) {
@@ -492,7 +467,7 @@ mod provider {
         /// Animates the native window width (app.tsx:518-568): 240 ms ease-out cubic,
         /// at most one native resize per 45 ms.
         fn apply_width(&mut self, cx: &mut Context<Self>) {
-            let target = self.settings.width as u32;
+            let target = self.settings.width;
             let from = self.rendered_width;
             self.width_task = None;
             if from.is_none() || from == Some(target) || reduced_motion() {
@@ -591,11 +566,11 @@ mod provider {
         }
 
         fn persisted_state(&self) -> Value {
-            integralize(json!({
+            json!({
                 "version": prism_vocab::settings::STATE_VERSION,
                 "settings": self.settings,
                 "history": self.history,
-            }))
+            })
         }
 
         /// A flush drains changes made during a pending write before resolving.
@@ -988,7 +963,7 @@ mod provider {
     /// The resolved theme and the view zoom factor for this frame.
     pub fn theme(cx: &App) -> (Theme, f32) {
         let app = app_state(cx).read(cx);
-        (app.theme.clone(), (app.settings.view_zoom / 100.0) as f32)
+        (app.theme.clone(), f32::from(app.settings.view_zoom as u16) / 100.0)
     }
 
     pub fn install(cx: &mut App) -> Entity<AppState> {

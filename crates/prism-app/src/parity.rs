@@ -93,8 +93,8 @@ impl bridge::Shell for ParityShell {
         Ok(true)
     }
 
-    fn hide_palette(&self, defer: bool, _cx: &mut App) -> BridgeResult<()> {
-        fixture::record("hide_palette", serde_json::json!({ "defer": defer }));
+    fn hide_palette(&self, _cx: &mut App) -> BridgeResult<()> {
+        fixture::record("hide_palette", serde_json::json!({}));
         unsafe {
             let _ = ShowWindow(self.hwnd(), SW_HIDE);
         }
@@ -107,11 +107,6 @@ impl bridge::Shell for ParityShell {
 
     fn set_always_on_top(&self, on: bool, _cx: &mut App) -> BridgeResult<()> {
         fixture::record("plugin:window|set_always_on_top", serde_json::json!({ "value": on }));
-        Ok(())
-    }
-
-    fn set_window_style(&self, theme: &str, _cx: &mut App) -> BridgeResult<()> {
-        fixture::record("set_window_style", serde_json::json!({ "theme": theme }));
         Ok(())
     }
 
@@ -195,7 +190,7 @@ fn capture(hwnd: HWND) -> Result<image::RgbaImage, String> {
         ReleaseDC(None, screen);
         let mut rgba = pixels.ok_or_else(|| "PrintWindow failed".to_string())?;
 
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }
@@ -323,11 +318,11 @@ pub fn run(args: &[String]) {
         .and_then(|list| list.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(scenario_name.as_str())))
         .cloned()
         .expect("scenario");
-    let backdrop = script.get("backdrop").and_then(Value::as_str).unwrap_or("#1c1d22").to_owned();
+    let backdrop = scenario.get("backdrop").or_else(|| script.get("backdrop")).and_then(Value::as_str).unwrap_or("#1c1d22");
     let out = PathBuf::from(out_dir);
     std::fs::create_dir_all(&out).expect("create out dir");
     fixture::install(fixture);
-    prism_ui::gfx::enable_parity(prism_ui::gfx::ParityOptions { backdrop: parse_hex(&backdrop) });
+    prism_ui::gfx::enable_parity(prism_ui::gfx::ParityOptions { backdrop: parse_hex(backdrop) });
 
     let scenario_label = scenario_name.clone();
     Application::new().with_assets(prism_ui::gfx::Assets).run(move |cx: &mut App| {

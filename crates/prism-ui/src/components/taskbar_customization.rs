@@ -11,7 +11,9 @@ use gpui::{
 
 use prism_core::taskbar_customization::{BUILTIN_START_ICONS, COMBINE_BUTTONS, THICKNESSES};
 
-use crate::components::ui::{SegmentOption, segmented, settings_row, shadow_sm, title_tooltip, toggle, weight};
+use crate::components::ui::{
+    SegmentOption, SegmentedProps, ToggleProps, segmented, settings_row, shadow_sm, title_tooltip, toggle, weight,
+};
 use crate::state::app::theme;
 use crate::gfx::{icon, png_image, r, zoomed};
 use crate::lib::bridge::{self, TaskbarSettings};
@@ -104,11 +106,14 @@ impl TaskbarCustomization {
     }
 
     /// The `<input type="file" multiple accept=".png">` flow: the native picker
-    /// runs from a foreground task (A7), then each PNG is sent to the backend.
+    /// runs from a foreground task (A7), then each PNG is read off the UI thread.
     fn choose_icon(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
+        self.busy = Some(BusyControl::Icon);
+        cx.notify();
+        let app = self.app.clone();
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -116,30 +121,54 @@ impl TaskbarCustomization {
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.apply(
-                    BusyControl::Icon,
-                    async move {
-                        for path in paths {
+            let selected = match paths.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                _ => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let result: Result<TaskbarSettings, String> = async {
+                let files = cx
+                    .background_spawn(async move {
+                        let mut out = Vec::with_capacity(selected.len());
+                        for path in selected {
+                            let meta = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+                            if meta.len() > 2 * 1024 * 1024 {
+                                return Err("Choose PNGs smaller than 2 MB".to_string());
+                            }
                             let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
                             if bytes.len() > 2 * 1024 * 1024 {
-                                return Err("Choose PNGs smaller than 2 MB".into());
+                                return Err("Choose PNGs smaller than 2 MB".to_string());
                             }
                             let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
                                 || bytes.starts_with(b"\x89PNG");
                             if !is_png {
-                                return Err("Choose PNG images".into());
+                                return Err("Choose PNG images".to_string());
                             }
-                            bridge::set_custom_start_icon(bytes).await?;
+                            out.push(bytes);
                         }
-                        Ok(())
-                    },
-                    cx,
-                )
+                        Ok::<Vec<Vec<u8>>, String>(out)
+                    })
+                    .await?;
+                for bytes in files {
+                    bridge::set_custom_start_icon(bytes).await?;
+                }
+                bridge::get_taskbar_settings().await
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(settings) => this.set_settings(settings),
+                    Err(error) => app.update(cx, |app, cx| {
+                        app.show_toast("Taskbar not changed", Some(error), ToastKind::Error, cx)
+                    }),
+                }
+                this.busy = None;
+                cx.notify();
             });
         })
         .detach();
@@ -208,7 +237,7 @@ fn windows_glyph(t: &Theme) -> AnyElement {
 impl Render for TaskbarCustomization {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (t, zoom) = theme(cx);
-        let Some(settings) = self.settings.clone() else {
+        let Some(settings) = self.settings.as_ref() else {
             return div()
                 .flex()
                 .min_h(r(48.))
@@ -221,15 +250,17 @@ impl Render for TaskbarCustomization {
         let this = cx.entity().downgrade();
         let density = segmented(
             "taskbar-density",
-            &settings.thickness,
-            THICKNESSES
-                .iter()
-                .zip(["Compact", "Default", "When full"])
-                .map(|(value, label)| SegmentOption { value: (*value).into(), label: label.into() })
-                .collect(),
-            busy,
+            SegmentedProps {
+                value: &settings.thickness,
+                options: THICKNESSES
+                    .iter()
+                    .zip(["Compact", "Default", "When full"])
+                    .map(|(value, label)| SegmentOption { value: (*value).into(), label: label.into() })
+                    .collect(),
+                disabled: busy,
+                zoom,
+            },
             &t,
-            zoom,
             window,
             cx,
             {
@@ -241,7 +272,7 @@ impl Render for TaskbarCustomization {
                 }
             },
         );
-        let auto_hide = toggle("taskbar-auto-hide", settings.auto_hide, busy, &t, zoom, window, cx, {
+        let auto_hide = toggle("taskbar-auto-hide", ToggleProps { checked: settings.auto_hide, disabled: busy, zoom }, &t, window, cx, {
             let this = this.clone();
             move |value, _, cx| {
                 let _ = this.update(cx, |this, cx| this.apply(BusyControl::AutoHide, bridge::set_taskbar_auto_hide(value), cx));
@@ -249,15 +280,17 @@ impl Render for TaskbarCustomization {
         });
         let combine = segmented(
             "taskbar-combine",
-            &settings.combine_buttons,
-            COMBINE_BUTTONS
-                .iter()
-                .zip(["Always", "When full", "Never"])
-                .map(|(value, label)| SegmentOption { value: (*value).into(), label: label.into() })
-                .collect(),
-            busy,
+            SegmentedProps {
+                value: &settings.combine_buttons,
+                options: COMBINE_BUTTONS
+                    .iter()
+                    .zip(["Always", "When full", "Never"])
+                    .map(|(value, label)| SegmentOption { value: (*value).into(), label: label.into() })
+                    .collect(),
+                disabled: busy,
+                zoom,
+            },
             &t,
-            zoom,
             window,
             cx,
             {
@@ -315,7 +348,7 @@ impl Render for TaskbarCustomization {
                 .child(div().flex().flex_shrink_0().size(r(24.)).items_center().justify_center().child(icon("image-up", 16., glyph)))
                 .child("Custom"),
         );
-        for (index, (id, image)) in self.custom_images.clone().into_iter().enumerate() {
+        for (index, (id, image)) in self.custom_images.iter().enumerate() {
             let selected = settings.start_icon == "custom" && settings.selected_custom_icon.as_deref() == Some(id.as_str());
             let select_id = id.clone();
             let remove_id = id.clone();
@@ -337,7 +370,7 @@ impl Render for TaskbarCustomization {
                                     this.apply(BusyControl::Icon, bridge::select_custom_start_icon(select_id.clone()), cx)
                                 }))
                             })
-                            .child(div().flex().flex_shrink_0().size(r(24.)).items_center().justify_center().child(img(image).size(r(20.))))
+                            .child(div().flex().flex_shrink_0().size(r(24.)).items_center().justify_center().child(img(Arc::clone(image)).size(r(20.))))
                             .child(format!("Custom {}", index + 1)),
                     )
                     .child(

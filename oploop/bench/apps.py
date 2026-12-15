@@ -11,10 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
@@ -33,7 +34,7 @@ HELPER_ARGS = ("--prism-start-restore-watchdog", "--prism-restore-start-menu", "
 
 REPO = Path(__file__).resolve().parents[2]
 BUILDS = {
-    "gpui": REPO / "target" / "agent-e2e" / "release" / "prism.exe",
+    "gpui": REPO / "target" / "release" / "prism.exe",
 }
 GPUI_ACTIVATE_EVENT = "Local\\PrismGpuiActivate"
 PALETTE_CLASS = "Zed::Window"
@@ -41,6 +42,12 @@ PALETTE_CLASS = "Zed::Window"
 
 def log(message: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def report_dir(name: str, archive: Path | None = None) -> Path:
+    path = archive.resolve() if archive is not None else REPO / "target" / "bench" / name
+    path.mkdir(parents=True, exist_ok=archive is None)
+    return path
 
 
 def sha256(path: Path) -> str:
@@ -236,9 +243,11 @@ def check_prism_json() -> bool:
 
 def register_build(name: str, path: Path) -> None:
     """An extra build to measure (`bench.py --build gpui-base=<exe>`). It deploys to its own folder."""
-    if name == "gpui":
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise ValueError(f"invalid build name: {name!r}")
+    if name.lower() == "gpui":
         raise ValueError("'gpui' is the owner's folder when the owner runs a test build; use another name")
-    BUILDS[name] = path
+    BUILDS[name] = path.resolve()
 
 
 def deploy(kind: str) -> Path:
@@ -275,17 +284,12 @@ class TestApp:
     kind: str
     exe: Path
     pid: int
-    perf_log: Path
+    perf_log: Path | None
     palette: int = 0
-    type_target: int = 0
-    notes: list[str] = field(default_factory=list)
 
     def processes(self) -> list[psutil.Process]:
         root = psutil.Process(self.pid)
         return [root, *root.children(recursive=True)]
-
-    def alive(self) -> bool:
-        return psutil.pid_exists(self.pid)
 
     def find_palette(self, timeout: float = 20.0) -> int:
         deadline = time.time() + timeout
@@ -297,58 +301,59 @@ class TestApp:
             time.sleep(0.2)
         raise RuntimeError(f"{self.kind}: no palette window")
 
-    def find_type_target(self) -> int:
-        """GPUI reads keys on the palette window itself."""
-        self.type_target = self.palette
-        return self.type_target
-
     def activate(self) -> None:
         """The second-instance signal, sent the way a second launch sends it."""
         if not winapi.set_named_event(GPUI_ACTIVATE_EVENT):
             raise RuntimeError("SetEvent(PrismGpuiActivate) failed")
 
     def escape(self) -> None:
-        winapi.post_key(self.type_target, winapi.VK_ESCAPE)
+        winapi.post_key(self.palette, winapi.VK_ESCAPE)
 
     def type_text(self, text: str) -> None:
-        winapi.post_text(self.type_target, text)
+        winapi.post_text(self.palette, text)
 
     def perf_events(self) -> list[dict]:
-        if not self.perf_log.exists():
+        if self.perf_log is None or not self.perf_log.exists():
             return []
         return [json.loads(line) for line in self.perf_log.read_text(encoding="utf8").splitlines() if line.strip()]
 
 
 class Session:
-    """with Session("gpui", out) as app: ... ; restores the owner's setup on exit."""
+    """Runs a test build and restores the owner's setup on exit."""
 
-    def __init__(self, kind: str, out: Path, tag: str = ""):
+    def __init__(self, kind: str, *, perf_log: Path | None = None):
         self.kind = kind
-        self.out = out
-        self.tag = tag or kind
+        self.perf_log = perf_log
         self.app: TestApp | None = None
 
     def __enter__(self) -> TestApp:
+        source = BUILDS[self.kind]
+        if not source.is_file():
+            raise FileNotFoundError(f"{source} not found. Build Prism in release mode or pass --build NAME=EXE.")
         owner_launcher()
         env = default_environment(E2E_DIR / "default-env.txt")
-        perf_log = self.out / f"perf-{self.tag}.jsonl"
-        perf_log.parent.mkdir(parents=True, exist_ok=True)
-        perf_log.unlink(missing_ok=True)
-        env["PRISM_PERF_LOG"] = str(perf_log)
-        stop_installed()
+        env.pop("PRISM_PERF_LOG", None)
+        if self.perf_log is not None:
+            self.perf_log.unlink(missing_ok=True)
+            env["PRISM_PERF_LOG"] = str(self.perf_log)
         exe = deploy(self.kind)
+        stop_installed()
         # The owner's Prism saves prism.json between sessions, so a difference from an older
         # backup is the owner's own change. Take the backup only now, with the installed Prism
         # stopped; the exit (and the guardian) restore only what a test build changed.
-        backup_prism_json()
-        start_guardian()
+        try:
+            backup_prism_json()
+            start_guardian()
+        except BaseException:
+            start_installed()
+            raise
         try:
             others = prism_processes()
             if others:
                 raise RuntimeError(f"another Prism still runs: {[p.pid for p in others]}")
             pid = wmi_create(f'"{exe}" --autostart', exe.parent, env)
             log(f"started {self.kind} test build pid={pid}")
-            self.app = TestApp(self.kind, exe, pid, perf_log)
+            self.app = TestApp(self.kind, exe, pid, self.perf_log)
             self.app.find_palette()
         except BaseException:
             self.__exit__(None, None, None)
@@ -361,7 +366,7 @@ class Session:
                 log(f"stop {self.kind} test build pid={self.app.pid}")
                 kill_tree(self.app.pid)
                 time.sleep(1.0)
-        finally:
-            start_installed()
             same = check_prism_json()
             log(f"prism.json unchanged: {same}")
+        finally:
+            start_installed()

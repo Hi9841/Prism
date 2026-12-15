@@ -1,7 +1,6 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -335,19 +334,6 @@ fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn debug_log(message: &str) {
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(
-        std::env::temp_dir()
-            .join("Prism")
-            .join("semantic-debug.log"),
-    ) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let _ = writeln!(file, "{} [dll] {message}", now.as_millis());
-    }
-}
-
 fn handle_taskbar_pin(pinned: bool) -> isize {
     let Some(target_file) = pin_target_path() else {
         return 0;
@@ -357,11 +343,12 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
         _ => return 0,
     };
     let _ = std::fs::remove_file(&target_file);
-    debug_log(&format!("pin start pinned={pinned} target={target}"));
 
     let target_wide = to_wide(&target);
     unsafe {
-        let _ = CoInitialize(std::ptr::null_mut());
+        let co_hr = CoInitialize(std::ptr::null_mut());
+        let co_initialized = co_hr >= 0;
+        let mut modified = false;
         let pidl = ILCreateFromPathW(target_wide.as_ptr());
         if !pidl.is_null() {
             let mut pinned_list_raw: *mut c_void = std::ptr::null_mut();
@@ -404,18 +391,16 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
                     );
                 }
                 ((*(*pinned_list).vtbl).Release)(pinned_list_raw);
-                ILFree(pidl);
-                CoUninitialize();
-                debug_log(&format!("pin IPinnedList3 modify_hr=0x{modify_hr:08x}"));
-                if modify_hr >= 0 {
-                    return 1;
-                }
-            } else {
-                debug_log(&format!("pin IPinnedList3 cocreate hr=0x{hr:08x}"));
-                ILFree(pidl);
+                modified = modify_hr >= 0;
             }
+            ILFree(pidl);
         }
-        CoUninitialize();
+        if co_initialized {
+            CoUninitialize();
+        }
+        if modified {
+            return 1;
+        }
 
         // Fallback to ShellExecute verb
         let verb = to_wide(if pinned {
@@ -440,9 +425,7 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
             icon_or_monitor: std::ptr::null_mut(),
             process: std::ptr::null_mut(),
         };
-        let shell_execute_ex = ShellExecuteExW(&mut info) != 0;
-        debug_log(&format!("pin ShellExecuteEx ok={shell_execute_ex}"));
-        if shell_execute_ex {
+        if ShellExecuteExW(&mut info) != 0 {
             return 1;
         }
         let result = ShellExecuteW(
@@ -453,9 +436,7 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
             std::ptr::null(),
             SW_HIDE,
         );
-        let ok = result > 32;
-        debug_log(&format!("pin ShellExecuteW ok={ok}"));
-        isize::from(ok)
+        isize::from(result > 32)
     }
 }
 
@@ -592,10 +573,11 @@ unsafe fn ensure_icon_window() -> Hwnd {
     // loads a fresh DLL copy, and each one owns its own overlay; destroy any
     // stale overlay windows left behind by earlier or crashed instances so
     // they can never stack on top of the new glyph.
-    loop {
+    let mut after: Hwnd = std::ptr::null_mut();
+    for _ in 0..64 {
         let stale = FindWindowExW(
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            after,
             STATIC_CLASS.as_ptr(),
             ICON_WINDOW_TITLE.as_ptr(),
         );
@@ -607,7 +589,9 @@ unsafe fn ensure_icon_window() -> Hwnd {
         if !bitmap.is_null() {
             let _ = DeleteObject(bitmap);
         }
-        let _ = DestroyWindow(stale);
+        if DestroyWindow(stale) == 0 {
+            after = stale;
+        }
     }
     let window = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -664,6 +648,9 @@ unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
         0,
     );
     if bitmap.is_null() || bits.is_null() {
+        if !bitmap.is_null() {
+            let _ = DeleteObject(bitmap);
+        }
         let _ = DeleteDC(memory);
         let _ = ReleaseDC(std::ptr::null_mut(), screen);
         return None;
@@ -854,12 +841,8 @@ unsafe fn refresh_icon_window() -> isize {
     let background = match cached {
         Some(background) => Some(background),
         None => {
-            // DWM recomposes asynchronously: a capture taken immediately
-            // after the hide can still contain the previous frame with the
-            // old glyph at its old position, which then bleeds into the
-            // composited frame as a ghost. Give composition a frame to
-            // settle before reading the screen.
-            unsafe { Sleep(50) };
+            // Wait one vsync frame after hiding so DWM drops the previous glyph before capture.
+            unsafe { Sleep(16) };
             capture_background(rect)
         }
     };
@@ -1035,8 +1018,7 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                     message.message = WM_NULL;
                 }
                 CONTROL_START_ICON_REFRESH => {
-                    let result = refresh_icon_window();
-                    let _ = notify_observer(message_id, EVENT_START_ICON_REFRESHED, result);
+                    let _ = refresh_icon_window();
                     message.message = WM_NULL;
                 }
                 CONTROL_START_ICON_SHUTDOWN => {
@@ -1086,7 +1068,6 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                     let target = message.lparam as Hwnd;
                     let mut process_id = 0u32;
                     GetWindowThreadProcessId(target, &mut process_id);
-                    let mut granted = false;
                     // A request that arrives after the palette closed again
                     // must not activate the hidden window: it only grants.
                     if !target.is_null() && process_id != 0 && IsWindowVisible(target) == 0 {
@@ -1107,9 +1088,8 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                         );
                         let _ = AllowSetForegroundWindow(process_id);
-                        granted = SetForegroundWindow(target) != 0;
+                        let _ = SetForegroundWindow(target);
                     }
-                    let _ = notify_observer(message_id, EVENT_FOREGROUND_RESULT, granted as isize);
                     message.message = WM_NULL;
                 }
                 _ => {}
@@ -1131,7 +1111,6 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
             // release the hotkey for the window that owns it, and give the
             // press to Prism. Explorer keeps it if Prism cannot take it.
             let _ = UnregisterHotKey(message.hwnd, message.wparam as i32);
-            debug_log("start hotkey came back; released again");
             if notify_observer_of_open(message_id, EVENT_SHELL_START_COMMAND) {
                 message.message = WM_NULL;
             }
@@ -1143,8 +1122,11 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
             );
         } else if message.message == WM_SETTINGCHANGE && has_active_icon() {
             // Wallpaper, theme, or layout changes behind the Start button
-            // invalidate the cached capture. Re-render so the glyph never
-            // sits on a stale background. Only when a custom icon is active.
+            // invalidate the cached capture. Clear it before re-rendering so
+            // the glyph never sits on a stale background.
+            if let Ok(mut cached) = ICON_BACKGROUND.lock() {
+                *cached = None;
+            }
             let _ = refresh_icon_window();
         }
     }

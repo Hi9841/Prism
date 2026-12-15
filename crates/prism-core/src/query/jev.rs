@@ -1,16 +1,14 @@
-//! Offline Jev distillation: a static phrase table plus a local SQLite cache
-//! of accepted (query, action) pairs. Lookups stay in-process.
+//! Offline intent phrase matching: a static phrase table plus a local JSON
+//! cache (`intent-cache.json`) of accepted (query, action) pairs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::params;
+const MAX_CACHED_INTENTS: usize = 500;
 
-/// Distilled natural-language phrases -> catalog action ids.
-/// Direct titles ("bluetooth") stay in the typed catalog; this table is for
-/// phrasing a person would type that does not look like a settings page.
+/// Distilled natural-language phrases mapped to catalog action ids.
 const PHRASES: &[(&str, &str)] = &[
     ("my eyes hurt", "settings.nightlight"),
     ("eyes hurt", "settings.nightlight"),
@@ -56,21 +54,14 @@ struct IntentInner {
     loaded: bool,
 }
 
+#[derive(Default)]
 pub struct IntentStore {
     inner: Mutex<IntentInner>,
 }
 
-impl Default for IntentStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl IntentStore {
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(IntentInner::default()),
-        }
+        Self::default()
     }
 
     pub fn set_path(&self, path: PathBuf) {
@@ -100,9 +91,15 @@ impl IntentStore {
         }
         let mut inner = self.inner.lock().map_err(|error| error.to_string())?;
         inner.ensure_loaded();
-        inner.map.insert(normalized.clone(), action_id.to_string());
-        if let Some(path) = inner.path.clone() {
-            persist_pair(&path, &normalized, action_id)?;
+        if inner.map.len() >= MAX_CACHED_INTENTS && !inner.map.contains_key(&normalized) {
+            if let Some(evict) = inner.map.keys().next().cloned() {
+                inner.map.remove(&evict);
+            }
+        }
+        inner.map.insert(normalized, action_id.to_string());
+        if let Some(path) = &inner.path {
+            let json = serde_json::to_vec(&inner.map).map_err(|error| error.to_string())?;
+            crate::win32::write_atomic(path, &json).map_err(String::from)?;
         }
         Ok(())
     }
@@ -114,11 +111,8 @@ impl IntentInner {
             return;
         }
         self.loaded = true;
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        if let Ok(map) = load_pairs(&path) {
-            self.map = map;
+        if let Some(path) = &self.path {
+            self.map = load_pairs(path);
         }
     }
 }
@@ -129,9 +123,8 @@ pub fn resolve(query: &str, store: &IntentStore) -> Option<&'static str> {
         return None;
     }
     if let Some(id) = store.lookup(&normalized) {
-        if super::catalog::get(&id).is_some() {
-            // Cache holds owned strings; map back to the static catalog id.
-            return super::catalog::get(&id).map(|action| action.id);
+        if let Some(action) = super::catalog::get(&id) {
+            return Some(action.id);
         }
     }
     map_static(&normalized)
@@ -153,10 +146,7 @@ pub fn map_static(normalized: &str) -> Option<&'static str> {
         if phrase_tokens.len() < 2 || tokens.len() < phrase_tokens.len() {
             continue;
         }
-        let hit = tokens
-            .windows(phrase_tokens.len())
-            .any(|window| window == phrase_tokens.as_slice());
-        if hit {
+        if tokens.windows(phrase_tokens.len()).any(|window| window == phrase_tokens.as_slice()) {
             let rank = phrase_tokens.len();
             if best.is_none_or(|(_, current)| rank > current) {
                 best = Some((*action_id, rank));
@@ -181,63 +171,52 @@ pub fn normalize_phrase(value: &str) -> String {
         .join(" ")
 }
 
-fn load_pairs(path: &PathBuf) -> Result<HashMap<String, String>, String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let conn = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS accepted_intents (
-            phrase TEXT PRIMARY KEY,
-            action_id TEXT NOT NULL,
-            hits INTEGER NOT NULL DEFAULT 1,
-            last_used INTEGER NOT NULL
-         );",
-    )
-    .map_err(|error| error.to_string())?;
-    let mut stmt = conn
-        .prepare("SELECT phrase, action_id FROM accepted_intents")
-        .map_err(|error| error.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut map = HashMap::new();
-    for row in rows {
-        let (phrase, action_id) = row.map_err(|error| error.to_string())?;
-        map.insert(phrase, action_id);
-    }
-    Ok(map)
+fn load_pairs(path: &Path) -> HashMap<String, String> {
+    let Ok(bytes) = fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn persist_pair(path: &PathBuf, phrase: &str, action_id: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/intent-store-tests");
+        fs::create_dir_all(&dir).expect("test folder");
+        let path = dir.join(format!("{name}.json"));
+        let _ = fs::remove_file(&path);
+        path
     }
-    let conn = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS accepted_intents (
-            phrase TEXT PRIMARY KEY,
-            action_id TEXT NOT NULL,
-            hits INTEGER NOT NULL DEFAULT 1,
-            last_used INTEGER NOT NULL
-         );",
-    )
-    .map_err(|error| error.to_string())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    conn.execute(
-        "INSERT INTO accepted_intents (phrase, action_id, hits, last_used)
-         VALUES (?1, ?2, 1, ?3)
-         ON CONFLICT(phrase) DO UPDATE SET
-            action_id = excluded.action_id,
-            hits = hits + 1,
-            last_used = excluded.last_used",
-        params![phrase, action_id, now],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
+
+    #[test]
+    fn resolves_static_phrases_and_subsequences() {
+        let store = IntentStore::new();
+        assert_eq!(resolve("My eyes hurt!", &store), Some("settings.nightlight"));
+        assert_eq!(resolve("please kill the audio now", &store), Some("audio.mute"));
+        assert_eq!(resolve("unrelated query", &store), None);
+    }
+
+    #[test]
+    fn remembered_intents_survive_restart() {
+        let path = temp_file("round-trip");
+        let first = IntentStore::new();
+        first.set_path(path.clone());
+        first.remember("dim display", "settings.nightlight").unwrap();
+        assert!(first.remember("dim display", "does.not.exist").is_err());
+
+        let second = IntentStore::new();
+        second.set_path(path);
+        assert_eq!(resolve("Dim Display!", &second), Some("settings.nightlight"));
+    }
+
+    #[test]
+    fn corrupt_file_falls_back_to_empty() {
+        let path = temp_file("corrupt");
+        fs::write(&path, b"not json").unwrap();
+        let store = IntentStore::new();
+        store.set_path(path);
+        assert_eq!(store.lookup("anything"), None);
+    }
 }

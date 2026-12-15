@@ -41,6 +41,7 @@ default = [
     "x11",
     "windows-manifest",
 ]
+http-client = ["dep:http_client"]
 inspector = ["gpui_macros/inspector"]
 leak-detection = ["backtrace"]
 macos-blade = [
@@ -57,8 +58,8 @@ test-support = [
     "leak-detection",
     "collections/test-support",
     "rand",
-    "util/test-support",
-    "http_client/test-support",
+    "http-client",
+    "http_client?/test-support",
     "wayland",
     "x11",
 ]
@@ -277,9 +278,19 @@ package = "gpui-macros"
 [dependencies.http_client]
 version = "0.2.2"
 package = "gpui_http_client"
+optional = true
 
 [dependencies.image]
 version = "0.25.1"
+default-features = false
+features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+]
 
 [dependencies.inventory]
 version = "0.3.19"
@@ -332,11 +343,6 @@ package = "gpui_refineable"
 
 [dependencies.resvg]
 version = "0.45.0"
-features = [
-    "text",
-    "system-fonts",
-    "memmap-fonts",
-]
 default-features = false
 
 [dependencies.schemars]
@@ -395,10 +401,6 @@ version = "2.0.12"
 version = "0.45.0"
 default-features = false
 
-[dependencies.util]
-version = "0.2.2"
-package = "gpui_util"
-
 [dependencies.util_macros]
 version = "0.2.2"
 package = "gpui_util_macros"
@@ -444,11 +446,6 @@ version = "0.9"
 
 [dev-dependencies.unicode-segmentation]
 version = "1.10"
-
-[dev-dependencies.util]
-version = "0.2.2"
-features = ["test-support"]
-package = "gpui_util"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.as-raw-xcb-connection]
 version = "1"

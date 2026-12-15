@@ -14,9 +14,8 @@ use crate::components::ui::{IconButtonProps, icon_button};
 use crate::state::app::theme;
 use crate::gfx::{Tween, r, reduced_motion, scale_from};
 use crate::lib::bridge::{self, BackendEvent};
-use crate::lib::launcher_motion::POPOVER_MOTION_MS;
 use crate::state::app::{AppEvent, AppState, ToastKind, app_state};
-use crate::theme::motion;
+use crate::theme::motion::{self, POPOVER_EXIT_MS, POPOVER_MOTION_MS};
 
 const ACTIONS: [(&str, &str, &str); 4] = [
     ("lock", "Lock", "lock"),
@@ -43,9 +42,12 @@ pub struct PowerMenu {
     _subscriptions: Vec<gpui::Subscription>,
 }
 
-/// The `.power-menu` transition: 110 ms ease-out-soft; reduced motion: 100 ms.
-fn presence_ms() -> u64 {
-    if reduced_motion() { 100 } else { POPOVER_MOTION_MS }
+fn enter_ms() -> u64 {
+    if reduced_motion() { 80 } else { POPOVER_MOTION_MS }
+}
+
+fn exit_ms() -> u64 {
+    if reduced_motion() { 60 } else { POPOVER_EXIT_MS }
 }
 
 impl PowerMenu {
@@ -85,7 +87,7 @@ impl PowerMenu {
         self.close_task = None;
         self.closing = false;
         self.open = true;
-        self.presence.toggle(1.0, presence_ms(), motion::ease_out_soft);
+        self.presence.toggle(1.0, enter_ms(), motion::ease_out_soft);
         self.focused_index = focus_index;
         self.menu_bounds.set(None);
         window.focus(&self.focus);
@@ -107,9 +109,10 @@ impl PowerMenu {
             return;
         }
         self.closing = true;
-        self.presence.toggle(0.0, presence_ms(), motion::ease_out_soft);
+        let ms = exit_ms();
+        self.presence.toggle(0.0, ms, motion::ease_out_soft);
         self.close_task = Some(cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(POPOVER_MOTION_MS)).await;
+            Timer::after(Duration::from_millis(ms)).await;
             let _ = this.update(cx, |this, cx| {
                 this.closing = false;
                 this.open = false;
@@ -185,13 +188,13 @@ impl Render for PowerMenu {
             "power-trigger",
             IconButtonProps {
                 label: "Power options",
+                icon_name: "power",
+                icon_size: 14.,
                 active: open,
                 disabled: false,
                 focus: Some(self.trigger_focus.clone()),
             },
             &t,
-            "power",
-            14.,
             {
                 let this = cx.entity().downgrade();
                 move |window, cx| {
@@ -212,7 +215,7 @@ impl Render for PowerMenu {
         let reduced = reduced_motion();
         let eased = if open { self.presence.animate(window) } else { 0.0 };
         let lift = if reduced { 0.0 } else { 4.0 * (1.0 - eased) };
-        let scale = if reduced { 1.0 } else { 0.98 + 0.02 * eased };
+        let scale = if reduced { 1.0 } else { 0.96 + 0.04 * eased };
         let focus_visible = self.focus.is_focused(window);
         let busy = self.busy.is_some();
         div()
@@ -256,7 +259,13 @@ impl Render for PowerMenu {
                             let highlighted = focus_visible && index == self.focused_index;
                             // Lock stands apart from the actions that end the session.
                             let separator = (index == 1).then(|| menu::separator(&t).into_any_element());
-                            let row = menu::item(("power-action", index), glyph, label, tone, highlighted, busy, &t, window, cx)
+                            let row = menu::item(
+                                ("power-action", index),
+                                menu::MenuItemProps { glyph, label, tone, highlighted, disabled: busy },
+                                &t,
+                                window,
+                                cx,
+                            )
                                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                     if *hovered && this.focused_index != index {
                                         this.focused_index = index;

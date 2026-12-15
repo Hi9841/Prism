@@ -141,24 +141,23 @@ struct IconSettings {
     selected_custom_icon: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CustomStartIcon {
-    id: String,
-    /// Base64 PNG preview. Serialized as a string so a dozen previews cost
-    /// kilobytes of IPC instead of megabytes of JSON number arrays.
-    preview: String,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomStartIcon {
+    pub id: String,
+    /// Base64 PNG preview (96 x 96).
+    pub preview: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct TaskbarSettings {
-    thickness: &'static str,
-    auto_hide: bool,
-    combine_buttons: &'static str,
-    start_icon: &'static str,
-    selected_custom_icon: Option<String>,
-    custom_start_icons: Vec<CustomStartIcon>,
+    pub thickness: String,
+    pub auto_hide: bool,
+    pub combine_buttons: String,
+    pub start_icon: String,
+    pub selected_custom_icon: Option<String>,
+    pub custom_start_icons: Vec<CustomStartIcon>,
 }
 
 pub fn init() {
@@ -181,10 +180,11 @@ pub fn settings() -> Result<TaskbarSettings, String> {
             read_advanced(TASKBAR_SIZE_VALUE, 1),
             read_advanced(ICON_SIZE_PREFERENCE_VALUE, 1),
         )
-        .name(),
+        .name()
+        .to_owned(),
         auto_hide: taskbar_auto_hide(),
-        combine_buttons: combine_name(read_advanced(COMBINE_VALUE, 0)),
-        start_icon: icon_settings.start_icon.name(),
+        combine_buttons: combine_name(read_advanced(COMBINE_VALUE, 0)).to_owned(),
+        start_icon: icon_settings.start_icon.name().to_owned(),
         selected_custom_icon: selected_custom_id(&icon_settings),
         custom_start_icons: custom_start_icons()?,
     })

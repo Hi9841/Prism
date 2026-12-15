@@ -62,7 +62,6 @@ static START_RECT_ACK: Ack = Ack::new();
 static SEARCH_RECT_ACK: Ack = Ack::new();
 static ICON_SHUTDOWN_ACK: Ack = Ack::new();
 static PIN_ACK: Ack = Ack::new();
-static FOREGROUND_ACK: Ack = Ack::new();
 
 /// Explorer's answer to one request: none yet, or success or failure.
 struct Ack {
@@ -103,11 +102,23 @@ impl Ack {
         }
         let mut msg = MSG::default();
         while started.elapsed() < timeout {
+            let mut saw_stop = false;
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.hwnd.0.is_null() && msg.message == WM_APP {
+                        // Preserve `win_key`'s thread stop message so `run_pump` exits cleanly.
+                        saw_stop = true;
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
                 }
+            }
+            if saw_stop {
+                unsafe {
+                    let _ = PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0));
+                }
+                return self.get();
             }
             if let Some(answer) = self.get() {
                 return Some(answer);
@@ -164,9 +175,7 @@ pub(crate) fn handle_event(code: usize, detail: isize) -> BridgeEvent {
         EVENT_START_RECT_CONFIGURED => START_RECT_ACK.set(detail != 0),
         EVENT_SEARCH_RECT_CONFIGURED => SEARCH_RECT_ACK.set(detail != 0),
         EVENT_START_ICON_SHUTDOWN => ICON_SHUTDOWN_ACK.set(detail != 0),
-        EVENT_START_ICON_REFRESHED => crate::logs::debug_trace(&format!("start-icon-refresh {detail}")),
         EVENT_TASKBAR_PIN_COMPLETED => PIN_ACK.set(detail != 0),
-        EVENT_FOREGROUND_RESULT => FOREGROUND_ACK.set(detail != 0),
         EVENT_SHELL_START_COMMAND => return BridgeEvent::StartCommand,
         EVENT_SHELL_SEARCH_COMMAND => return BridgeEvent::SearchCommand,
         EVENT_TASKBAR_POINTER => return BridgeEvent::TaskbarPointer,
@@ -265,33 +274,25 @@ pub fn taskbar_pin(path: &Path, pinned: bool) -> Result<(), String> {
 /// permission that a medium-integrity Prism process cannot claim directly.
 /// This is the closest cheap analogue to Open-Shell hosting its Start menu as
 /// an Explorer-owned window.
-pub fn request_foreground(hwnd: isize) -> bool {
+pub fn request_foreground(hwnd: isize) {
     if !ACTIVE.load(Ordering::Acquire) || hwnd == 0 {
-        return false;
+        return;
     }
     let Ok(message) = message_id() else {
-        return false;
+        return;
     };
     let taskbar_thread = TASKBAR_THREAD.load(Ordering::Acquire);
     if taskbar_thread == 0 {
-        return false;
+        return;
     }
-    FOREGROUND_ACK.reset();
     unsafe {
-        PostThreadMessageW(
+        let _ = PostThreadMessageW(
             taskbar_thread,
             message,
             WPARAM(CONTROL_FOREGROUND_WINDOW),
             LPARAM(hwnd),
-        )
-        .is_ok()
+        );
     }
-}
-
-/// Explorer's answer to the last [`request_foreground`]: `None` until it
-/// replies, then whether its `SetForegroundWindow` succeeded.
-pub fn foreground_ack() -> Option<bool> {
-    FOREGROUND_ACK.get()
 }
 
 type ShellHookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;

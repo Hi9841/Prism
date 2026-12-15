@@ -1,13 +1,258 @@
 use crate::{BackgroundExecutor, Task};
 use std::{
+    borrow::Cow,
+    fmt::Debug,
     future::Future,
+    ops::Deref,
+    panic::Location,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
     task,
     time::Duration,
 };
 
-pub use util::*;
+/// Logs an error on `Result` and converts it into `Option<T>`.
+pub trait ResultExt<E> {
+    type Ok;
+
+    #[track_caller]
+    fn log_err(self) -> Option<Self::Ok>;
+
+    #[track_caller]
+    fn log_with_level(self, level: log::Level) -> Option<Self::Ok>;
+}
+
+impl<T, E: Debug> ResultExt<E> for Result<T, E> {
+    type Ok = T;
+
+    #[track_caller]
+    fn log_err(self) -> Option<T> {
+        self.log_with_level(log::Level::Error)
+    }
+
+    #[track_caller]
+    fn log_with_level(self, level: log::Level) -> Option<T> {
+        match self {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let loc = Location::caller();
+                log::log!(level, "{}:{}: {:?}", loc.file(), loc.line(), error);
+                None
+            }
+        }
+    }
+}
+
+/// Logs an error returned by a fallible future.
+pub trait TryFutureExt {
+    fn log_tracked_err(self, location: Location<'static>) -> impl Future<Output = ()>
+    where
+        Self: Sized;
+}
+
+impl<F, T, E> TryFutureExt for F
+where
+    F: Future<Output = Result<T, E>>,
+    E: Debug,
+{
+    fn log_tracked_err(self, location: Location<'static>) -> impl Future<Output = ()> {
+        async move {
+            if let Err(error) = self.await {
+                log::error!("{}:{}: {:?}", location.file(), location.line(), error);
+            }
+        }
+    }
+}
+
+/// Panics in debug builds and logs an error in release builds.
+#[macro_export]
+macro_rules! debug_panic {
+    ($($arg:tt)*) => {
+        if cfg!(debug_assertions) {
+            panic!($($arg)*);
+        } else {
+            log::error!($($arg)*);
+        }
+    };
+}
+#[allow(unused_imports)]
+pub use crate::debug_panic;
+
+/// Evaluates a block returning `Option<T>` or `Result<T, E>`.
+#[macro_export]
+macro_rules! maybe {
+    ($block:block) => {
+        (|| $block)()
+    };
+}
+#[allow(unused_imports)]
+pub use crate::maybe;
+
+/// Post-increment helper matching `value++`.
+#[inline]
+pub fn post_inc<T: Copy + From<u8> + std::ops::AddAssign>(value: &mut T) -> T {
+    let prev = *value;
+    *value += T::from(1u8);
+    prev
+}
+
+/// Runs `f` and logs its duration when trace logging is enabled.
+#[inline]
+pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    if log::log_enabled!(log::Level::Trace) {
+        let start = std::time::Instant::now();
+        let result = f();
+        log::trace!("{label}: {:?}", start.elapsed());
+        result
+    } else {
+        f()
+    }
+}
+
+/// Executes a closure when dropped unless explicitly aborted.
+pub struct Deferred<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Deferred<F> {
+    pub fn abort(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Deferred<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+pub fn defer<F: FnOnce()>(f: F) -> Deferred<F> {
+    Deferred(Some(f))
+}
+
+/// Borrowed or `Arc`-owned slice/str, matching `gpui_util::arc_cow::ArcCow`.
+pub mod arc_cow {
+    use super::*;
+
+    /// Borrowed or `Arc`-owned value.
+    #[derive(Eq, PartialEq, PartialOrd, Ord, Hash)]
+    pub enum ArcCow<'a, T: ?Sized + 'a> {
+        /// Borrowed reference.
+        Borrowed(&'a T),
+        /// Reference-counted owned value.
+        Owned(Arc<T>),
+    }
+
+    impl<T: ?Sized> Clone for ArcCow<'_, T> {
+        fn clone(&self) -> Self {
+            match self {
+                Self::Borrowed(b) => Self::Borrowed(b),
+                Self::Owned(o) => Self::Owned(Arc::clone(o)),
+            }
+        }
+    }
+
+    impl<T: ?Sized> Deref for ArcCow<'_, T> {
+        type Target = T;
+
+        fn deref(&self) -> &Self::Target {
+            match self {
+                Self::Borrowed(b) => b,
+                Self::Owned(o) => o,
+            }
+        }
+    }
+
+    impl<T: ?Sized> AsRef<T> for ArcCow<'_, T> {
+        fn as_ref(&self) -> &T {
+            self
+        }
+    }
+
+    impl<T: ?Sized + Debug> Debug for ArcCow<'_, T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            (**self).fmt(f)
+        }
+    }
+
+    impl<T: ?Sized + std::fmt::Display> std::fmt::Display for ArcCow<'_, T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            (**self).fmt(f)
+        }
+    }
+
+    impl<'a> From<&'a str> for ArcCow<'a, str> {
+        fn from(value: &'a str) -> Self {
+            Self::Borrowed(value)
+        }
+    }
+
+    impl From<String> for ArcCow<'static, str> {
+        fn from(value: String) -> Self {
+            Self::Owned(Arc::from(value))
+        }
+    }
+
+    impl From<Arc<str>> for ArcCow<'static, str> {
+        fn from(value: Arc<str>) -> Self {
+            Self::Owned(value)
+        }
+    }
+
+    impl From<Cow<'static, str>> for ArcCow<'static, str> {
+        fn from(value: Cow<'static, str>) -> Self {
+            match value {
+                Cow::Borrowed(b) => Self::Borrowed(b),
+                Cow::Owned(o) => Self::Owned(Arc::from(o)),
+            }
+        }
+    }
+}
+
+/// Strips Windows verbatim `\\?\` prefixes for Shell APIs.
+pub mod paths {
+    use super::*;
+
+    pub struct SanitizedPath(PathBuf);
+
+    impl SanitizedPath {
+        pub fn new(path: &Path) -> Self {
+            let s = path.to_string_lossy();
+            let cleaned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{unc}"))
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                path.to_path_buf()
+            };
+            Self(cleaned)
+        }
+    }
+
+    impl std::fmt::Display for SanitizedPath {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0.display())
+        }
+    }
+}
+
+pub mod command {
+    pub fn new_std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        #[allow(clippy::disallowed_methods)]
+        let mut cmd = std::process::Command::new(program);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+}
 
 /// A helper trait for building complex objects with imperative conditionals in a fluent style.
 pub trait FluentBuilder {

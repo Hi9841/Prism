@@ -74,20 +74,19 @@ CASES = ["tap", "win+e", "win-up-first-0ms", "win-up-first-5ms", "win-up-first-1
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--build", action="append", default=[])
+    parser.add_argument("--build", action="append", required=True, metavar="NAME=EXE")
     parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument("--out", type=Path, help="archive this run in a new directory")
     args = parser.parse_args()
     kinds = []
     for spec in args.build:
         name, exe = spec.split("=", 1)
         apps.register_build(name, Path(exe))
         kinds.append(name)
-    out = Path(__file__).resolve().parents[1] / "results" / "raw" / f"{time.strftime('%Y%m%d-%H%M%S')}-winchord"
-    out.mkdir(parents=True, exist_ok=True)
+    out = apps.report_dir("winchord", args.out)
     results: dict[str, dict[str, list[str]]] = {}
     for kind in kinds:
-        with apps.Session(kind, out, kind) as app:
-            app.find_type_target()
+        with apps.Session(kind) as app:
             bench.wait_ready(app)
             for case in CASES:
                 for rep in range(args.reps):

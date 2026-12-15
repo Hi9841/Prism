@@ -1,116 +1,92 @@
-//! In-memory file store: the truth of the file index while Prism runs.
+//! File store: the truth of the file index while Prism runs.
 //!
-//! One `Segment` per volume. A segment holds the entries of one volume in
-//! parallel arrays (parent, name, flags, sequence number, name chain)
-//! and the names in two pools: each distinct lowercase name once (the text the
-//! search scans), and each distinct exact-case name that differs from its
-//! lowercase form once (a case variant). A name equal to its lowercase form
-//! (most names) has no second copy: the entry points to the lowercase name.
-//! No path text is stored: a result's path comes from the parent chain.
-//!
-//! The ranking code (`NameQuery`, `top_hits`, `compare`, the typo pass) is
-//! the code of the old `NameIndex` (SQLite catalog, removed) and ranks the
-//! same names in the same order.
+//! One `Segment` per volume, split into an immutable `Base` and a tiny mutable
+//! `Delta` overlay:
+//! - On startup (or right after a build saves), `Base` maps `file-index.bin`
+//!   directly with `memmap2` so all name pools, character masks, entry arrays,
+//!   and sparse sorted MFT record tables live in file-backed pages with ~0 MiB
+//!   of private heap RAM.
+//! - Interning hash tables exist only transiently while `SegmentBuilder` builds
+//!   or compacts a volume and are dropped immediately afterward.
+//! - Live USN journal events write into the small in-memory `Delta` overlay;
+//!   compaction or periodic save folds `Delta` back into a clean `Base`.
+//! - No path text is stored: a result's path comes from the parent chain.
 //!
 //! Rules:
 //! - An entry is reachable only through live ancestors. A removed folder is
-//!   marked dead; its descendants stay in the arrays but search and path
-//!   building drop them (dead by ancestry). Compaction frees them.
-//! - A folder rename or move changes one entry; its children keep their
-//!   parent index. The children's penalty stays as it was until compaction
-//!   recomputes it. Their places (depth and path length, a tie break) come
-//!   from the parent chain when a search needs them, so they are always
-//!   current.
+//!   marked dead; its descendants stay until compaction drops them.
+//! - A folder rename or move changes one entry; its children keep their parent
+//!   index. Their places (depth and path length) come from the parent chain
+//!   on demand, and compaction recomputes their penalties.
 //! - An excluded folder is stored (the journal reader needs to find it) but
 //!   never shown and never gets children.
-//! - A segment is replaced as a whole by `replace_volume`: the new arrays are
-//!   built beside the live ones and swapped in. Changes that `apply` made to
-//!   the old entries during the build are not carried over: the caller replays
-//!   its journal from before the build.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::Path;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use memmap2::Mmap;
 use neo_frizbee::{Config, Matcher, Pattern, PatternConfig, SortStrategy, SIMD_CHUNK_BYTES};
+use rayon::prelude::*;
 
-use super::search::{is_strong_match, name_score, path_depth, path_penalty};
+use super::search::{is_strong_match, name_score, path_depth, path_penalty, DIRECTORY_BONUS};
 use super::types::CandidateEntry;
 
-/// Entries (or names) that `compact` copies under one read lock. Between two
-/// slices the lock is free, so a writer that waits never holds the searches
-/// back for long.
+/// Entries that `compact` copies under one read lock.
 const COMPACT_SLICE: usize = 1 << 18;
 const MAX_SCAN_THREADS: usize = 8;
 const MIN_ROWS_PER_THREAD: usize = 100_000;
 const CANCEL_CHECK_INTERVAL: usize = 16_384;
-/// Entries selected per result slot. The surplus covers entries that the
-/// caller rejects after a disk check.
+/// Entries selected per result slot to cover entries rejected after disk checks.
 const CANDIDATES_PER_RESULT: usize = 15;
 const MIN_CANDIDATES: usize = 150;
-/// Tombstones that start a compaction: 1/`COMPACT_SHARE` of the entries, at
-/// least `MIN_COMPACT_TOMBSTONES`. A dead entry costs memory and scan time, so
-/// the store compacts when 1/8 of the entries are dead.
+/// Tombstones that start a compaction: 1/`COMPACT_SHARE` of entries, at least
+/// `MIN_COMPACT_TOMBSTONES`.
 const COMPACT_SHARE: usize = 8;
 const MIN_COMPACT_TOMBSTONES: usize = 10_000;
-/// The SQL subsequence stage probed only the first four tokens.
+/// Compacts automatically when live journal overrides grow large.
+const MAX_DELTA_OVERRIDES: usize = 16_384;
+/// Subsequence stage probes only the first four tokens.
 const PROBE_TOKENS: usize = 4;
 
-/// Every location penalty in `search::path_penalty` is a multiple of this, so
-/// the penalty fits in the low byte of the entry flags.
+/// Every location penalty in `search::path_penalty` is a multiple of this.
 const PENALTY_STEP: i32 = 50;
 const FLAG_DIRECTORY: u16 = 1 << 15;
 const FLAG_DEAD: u16 = 1 << 14;
 const FLAG_EXCLUDED: u16 = 1 << 13;
-/// The entry of a volume root: always entry 0 of its segment.
+/// Volume root entry: always entry 0 of its segment.
 const FLAG_ROOT: u16 = 1 << 12;
 const FLAG_PENALTY_MASK: u16 = 0xff;
-/// A hit's places are not computed yet. No real value is this large: a chain
-/// has at most `MAX_DEPTH` links.
+/// A hit's places are not computed yet.
 const NO_PLACES: u32 = u32::MAX;
-/// "No entry" and "no name".
-const NONE: u32 = u32::MAX;
-/// The high bit of `Segment::display`. Set: the low 31 bits number a case
-/// variant. Clear: the value is the lowercase name number, and the exact name
-/// equals the lowercase name. `NONE` (the root entry) has the bit set: test
-/// for `NONE` first.
-const VARIANT_TAG: u32 = 1 << 31;
+/// Sentinel for "no entry" and "no name".
+pub(super) const NONE: u32 = u32::MAX;
+/// High bit of `display`. Set: low 31 bits index a case variant. Clear: value
+/// is a lowercase name index equal to the exact-case name.
+pub(super) const VARIANT_TAG: u32 = 1 << 31;
+/// Length-bucket offset table size: exact byte lengths `0..=255` plus `>= 256`.
+pub(super) const LEN_BUCKETS: usize = 257;
 const ROOT_ENTRY: u32 = 0;
-/// Record numbers from this value on are not indexed: `by_record` holds one
-/// slot per record number, so a stray huge number must not grow it.
+/// Record numbers from this value on are ignored (all indexed records fit in `u32`).
 const MAX_RECORD: u64 = 1 << 27;
-/// Longest parent chain a walk follows. A longer chain is a cycle.
+/// Longest parent chain followed before assuming a cycle.
 const MAX_DEPTH: usize = 4096;
-/// The name tables grow when more than this share of their slots is in use.
+/// Hash table load factor limit (5/8) for transient build/compact tables.
 const TABLE_LOAD_NUMERATOR: usize = 5;
 const TABLE_LOAD_DENOMINATOR: usize = 8;
 const MIN_TABLE_SLOTS: usize = 1 << 10;
-/// Headroom of each array, as a share of its length.
-const GROWTH_SHARE: usize = 32;
-const MIN_GROWTH: usize = 1024;
 
-/// Typo pass (FFF's frizbee matcher), for queries with this many letters or
-/// digits. It runs only when no name is a strong match (see
-/// `search::is_strong_match`), so a query with a strong match keeps exactly
-/// the results it had.
+/// Typo pass (FFF's frizbee matcher) threshold.
 const MIN_TYPO_QUERY_CHARS: usize = 3;
-/// Chunk pointers per name: 768 bytes. An NTFS name is at most 255 UTF-16
-/// units, so at most 765 UTF-8 bytes.
+/// Chunk pointers per name: 768 bytes (NTFS names are <= 765 UTF-8 bytes).
 const TYPO_MAX_CHUNKS: usize = 48;
-/// The typo pass keeps only close names: their start is at most one edit from
-/// the query, two from eight characters. Close names (typo hits and scattered
-/// subsequence matches alike) rank like `name_score` does: `CLOSE_TYPO_SCORE`
-/// per token, plus `CLOSE_EDIT_STEP` per edit saved, plus the folder bonus,
-/// minus the name length and the location penalty.
 const CLOSE_TYPO_SCORE: i32 = 1_500;
 const CLOSE_EDIT_STEP: i32 = 1_000;
-/// Typo hits per query: near-identical neighbours ("file-0043" for
-/// "fle-0042") would otherwise fill the list.
 const MAX_TYPO_HITS: usize = 5;
-/// Prefix edit distances from this value up count the same.
 const TYPO_FAR: usize = 3;
 
 pub type VolumeSlot = u16;
@@ -131,18 +107,12 @@ pub fn make_frn(record: u64, seq: u16) -> u64 {
 /// One file or folder as a source reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsNode {
-    /// MFT record number (FRN low 48 bits), or a number that a walk gave.
     pub record: u64,
-    /// NTFS sequence number (FRN high 16 bits). It tells a reused record.
     pub seq: u16,
     pub parent_record: u64,
-    /// Exact-case name.
     pub name: String,
     pub is_dir: bool,
-    /// An excluded folder is stored but never shown and never descended.
     pub excluded: bool,
-    /// A junction, symlink or mount point folder that is not a cloud
-    /// placeholder. It is a leaf: a walk does not enter it. Not stored.
     pub link: bool,
 }
 
@@ -167,72 +137,60 @@ pub struct VolumeMeta {
     pub backend: VolumeBackend,
     pub journal_id: u64,
     pub next_usn: i64,
-    /// Fingerprint of the exclusion list that built the entries. A changed
-    /// list needs a new walk.
     pub exclusions: u64,
 }
 
 /// What `FileStore::compact` did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Compaction {
-    /// Entries the new arrays do not hold (tombstones and entries below a
-    /// dead or excluded folder).
     pub dropped: usize,
-    /// Entries of the new arrays.
     pub kept: usize,
-    /// Time to build the new arrays (searches run meanwhile).
     pub build: Duration,
-    /// Time the swap held the write lock.
     pub locked: Duration,
 }
 
 /// What the store found for a query.
 #[derive(Default)]
 pub struct IndexCandidates {
-    /// Names the admission rules accept, for the caller's scorer.
     pub entries: Vec<CandidateEntry>,
-    /// Typo-tolerant fuzzy matches the rules reject, with their final rank
-    /// (below every strong match).
     pub typos: Vec<(CandidateEntry, i32)>,
 }
 
-/// A query parsed once per search: the scorer inputs plus the admission rules
-/// of the candidate stages.
+/// A query parsed once per search.
 pub struct NameQuery<'a> {
     full: &'a str,
+    full_chars: usize,
     tokens: &'a [&'a str],
     mask: u32,
-    /// The substring and subsequence stages ran only for 3+ characters.
     long: bool,
-    /// Substring stage: every 3+ character token is a substring.
+    min_name_bytes: usize,
     substring_tokens: Vec<&'a str>,
-    /// Subsequence stage: the name starts with a token's first character and
-    /// holds the rest of that token in order (`LIKE 'r%p%t%'`).
     probe_tokens: &'a [&'a str],
 }
 
 #[derive(Clone, Copy)]
 struct Hit {
     score: i32,
-    /// Entry number in its segment.
     index: u32,
-    /// Lowercase name number in its segment.
     name: u32,
-    /// Slot of the segment.
     seg: VolumeSlot,
-    /// Found by the typo pass: `score` is its final rank.
     typo: bool,
-    /// The entry's places once a tie needed them, else `NO_PLACES`.
     places: u32,
 }
 
 impl<'a> NameQuery<'a> {
     pub fn new(full: &'a str, tokens: &'a [&'a str]) -> Self {
+        let full_chars = full.chars().count();
+        let long = full_chars >= 3;
+        let max_token_bytes = tokens.iter().map(|t| t.len()).max().unwrap_or(0);
+        let min_name_bytes = if long { max_token_bytes } else { full.len() };
         Self {
             full,
+            full_chars,
             tokens,
             mask: tokens.iter().fold(0, |mask, token| mask | char_mask(token)),
-            long: full.chars().count() >= 3,
+            long,
+            min_name_bytes,
             substring_tokens: tokens
                 .iter()
                 .copied()
@@ -246,8 +204,6 @@ impl<'a> NameQuery<'a> {
         self.full.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_TYPO_QUERY_CHARS
     }
 
-    /// Typos a token may have: none up to three characters, one up to seven,
-    /// then two.
     fn token_typos(token: &str) -> u16 {
         match token.chars().count() {
             0..=3 => 0,
@@ -256,15 +212,10 @@ impl<'a> NameQuery<'a> {
         }
     }
 
-    /// Typos the whole query may have.
     fn typo_budget(&self) -> u32 {
-        self.tokens
-            .iter()
-            .map(|token| u32::from(Self::token_typos(token)))
-            .sum()
+        self.tokens.iter().map(|token| u32::from(Self::token_typos(token))).sum()
     }
 
-    /// One frizbee pattern per token, with its `token_typos`.
     fn typo_matcher(&self) -> Matcher {
         let patterns = self
             .tokens
@@ -274,17 +225,11 @@ impl<'a> NameQuery<'a> {
                 Pattern::new(token, PatternConfig::default().max_typos(Some(typos)))
             })
             .collect::<Vec<_>>();
-        // The caller ranks the matches itself.
-        let config = Config {
-            sort: SortStrategy::Unsorted,
-            ..Config::default()
-        };
+        let config = Config { sort: SortStrategy::Unsorted, ..Config::default() };
         Matcher::from_patterns(&patterns, &config)
     }
 
-    /// True when one of the stages (exact, prefix, substring, or subsequence
-    /// probe) accepts this name.
-    fn admits(&self, name: &str) -> bool {
+    pub(super) fn admits(&self, name: &str) -> bool {
         if name.starts_with(self.full) {
             return true;
         }
@@ -292,21 +237,27 @@ impl<'a> NameQuery<'a> {
             return false;
         }
         if !self.substring_tokens.is_empty()
-            && self
-                .substring_tokens
-                .iter()
-                .all(|token| name.contains(token))
+            && self.substring_tokens.iter().all(|token| name.contains(token))
         {
             return true;
         }
-        self.probe_tokens
-            .iter()
-            .any(|token| starts_with_subsequence(name, token))
+        self.probe_tokens.iter().any(|token| starts_with_subsequence(name, token))
+    }
+
+    #[inline]
+    fn base_score(&self, name: &str) -> Option<i32> {
+        if self.admits(name) {
+            name_score(name, false, self.tokens, self.full)
+        } else {
+            None
+        }
     }
 }
 
-/// `LIKE 'a%b%c%'` over characters: the name starts with the token's first
-/// character and contains the remaining characters in order.
+fn scan_threads() -> usize {
+    rayon::current_num_threads().clamp(1, MAX_SCAN_THREADS)
+}
+
 fn starts_with_subsequence(name: &str, token: &str) -> bool {
     let mut wanted = token.chars();
     let Some(first) = wanted.next() else {
@@ -327,49 +278,424 @@ fn starts_with_subsequence(name: &str, token: &str) -> bool {
     next.is_none()
 }
 
-/// Each distinct lowercase name once, back to back, with the head of its
-/// entry chain.
+// ---------------------------------------------------------------------------
+// Zero-copy backing buffers (Owned Vec or Mapped Mmap slice)
+// ---------------------------------------------------------------------------
+
+/// Contiguous read-only slice backed either by an owned `Vec<T>` or an aligned
+/// region of a memory-mapped snapshot file.
+pub(super) enum Buf<T: Copy> {
+    Owned(Vec<T>),
+    Mapped {
+        mmap: Arc<Mmap>,
+        offset: usize,
+        len: usize,
+        _marker: PhantomData<T>,
+    },
+}
+
+impl<T: Copy> Default for Buf<T> {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl<T: Copy> Buf<T> {
+    pub(super) fn owned(mut data: Vec<T>) -> Self {
+        data.shrink_to_fit();
+        Self::Owned(data)
+    }
+
+    pub(super) fn mapped(mmap: Arc<Mmap>, offset: usize, len: usize) -> Result<Self, String> {
+        let byte_len = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or("a mapped section overflows usize")?;
+        let end = offset.checked_add(byte_len).ok_or("a mapped section overflows usize")?;
+        if end > mmap.len() {
+            return Err("a mapped section extends past the file".into());
+        }
+        if len > 0 {
+            let addr = mmap.as_ptr() as usize + offset;
+            if !addr.is_multiple_of(std::mem::align_of::<T>()) {
+                return Err("a mapped section is not aligned".into());
+            }
+        }
+        Ok(Self::Mapped { mmap, offset, len, _marker: PhantomData })
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped { mmap, offset, len, .. } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `mapped()` verified bounds and alignment, target is
+                    // little-endian, and `T` is a plain integer (`u8`/`u16`/`u32`).
+                    unsafe { std::slice::from_raw_parts(mmap.as_ptr().add(*offset).cast::<T>(), *len) }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity() * std::mem::size_of::<T>(),
+            Self::Mapped { .. } => 0,
+        }
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Owned(_) => 0,
+            Self::Mapped { len, .. } => len * std::mem::size_of::<T>(),
+        }
+    }
+}
+
+/// UTF-8 buffer backed by either owned bytes or an `Mmap` region.
+///
+/// In `load_fast` mode `utf8_verified` starts `false` so zero payload pages
+/// are faulted at startup; `slice` validates only the tiny fraction of strings
+/// accessed before the background integrity scrub flips `utf8_verified` to `true`.
+pub(super) struct TextBuf {
+    buf: Buf<u8>,
+    utf8_verified: AtomicBool,
+}
+
+impl Default for TextBuf {
+    fn default() -> Self {
+        Self {
+            buf: Buf::default(),
+            utf8_verified: AtomicBool::new(true),
+        }
+    }
+}
+
+impl TextBuf {
+    fn from_string(mut s: String) -> Self {
+        s.shrink_to_fit();
+        Self {
+            buf: Buf::Owned(s.into_bytes()),
+            utf8_verified: AtomicBool::new(true),
+        }
+    }
+
+    pub(super) fn from_buf_trusted(buf: Buf<u8>) -> Self {
+        Self {
+            buf,
+            utf8_verified: AtomicBool::new(true),
+        }
+    }
+
+    pub(super) fn from_buf_unverified(buf: Buf<u8>) -> Self {
+        Self {
+            buf,
+            utf8_verified: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn validate_utf8(&self) -> Result<(), String> {
+        std::str::from_utf8(self.buf.as_slice())
+            .map_err(|_| "a text section is not UTF-8".to_string())?;
+        self.utf8_verified.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn mark_verified(&self) {
+        self.utf8_verified.store(true, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    pub(super) fn is_verified(&self) -> bool {
+        self.utf8_verified.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        if self.utf8_verified.load(AtomicOrdering::Acquire) {
+            // SAFETY: validated UTF-8.
+            unsafe { std::str::from_utf8_unchecked(self.buf.as_slice()) }
+        } else {
+            std::str::from_utf8(self.buf.as_slice()).unwrap_or("")
+        }
+    }
+
+    #[inline]
+    pub(super) fn slice(&self, start: usize, end: usize) -> &str {
+        let Some(bytes) = self.buf.as_slice().get(start..end) else {
+            return "";
+        };
+        if self.utf8_verified.load(AtomicOrdering::Acquire) {
+            // SAFETY: entire buffer validated as UTF-8 and ends validated as char boundaries.
+            unsafe { std::str::from_utf8_unchecked(bytes) }
+        } else {
+            std::str::from_utf8(bytes).unwrap_or("")
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.buf.heap_bytes()
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.buf.mapped_bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Base + small mutable Delta
+// ---------------------------------------------------------------------------
+
+/// Immutable base arrays of a segment (mapped from snapshot or built in memory).
+/// Unique lowercase names are sorted strictly ascending by `(byte_len, lex)`.
+pub(super) struct Base {
+    /// Start index in `names_*` of names with byte length `>= L` (for `L` in `0..=256`).
+    pub(super) len_offsets: [u32; LEN_BUCKETS],
+    pub(super) names_text: TextBuf,
+    pub(super) names_ends: Buf<u32>,
+    pub(super) names_masks: Buf<u32>,
+    pub(super) names_heads: Buf<u32>,
+    pub(super) variants_text: TextBuf,
+    pub(super) variants_ends: Buf<u32>,
+    pub(super) variants_lower: Buf<u32>,
+    pub(super) parent: Buf<u32>,
+    pub(super) display: Buf<u32>,
+    pub(super) flags: Buf<u16>,
+    pub(super) seq: Buf<u16>,
+    pub(super) next: Buf<u32>,
+    /// Sorted ascending MFT record numbers.
+    pub(super) record_keys: Buf<u32>,
+    /// Entry index corresponding to each key in `record_keys`.
+    pub(super) record_vals: Buf<u32>,
+}
+
+impl Base {
+    fn heap_bytes(&self) -> usize {
+        self.names_text.heap_bytes()
+            + self.names_ends.heap_bytes()
+            + self.names_masks.heap_bytes()
+            + self.names_heads.heap_bytes()
+            + self.variants_text.heap_bytes()
+            + self.variants_ends.heap_bytes()
+            + self.variants_lower.heap_bytes()
+            + self.parent.heap_bytes()
+            + self.display.heap_bytes()
+            + self.flags.heap_bytes()
+            + self.seq.heap_bytes()
+            + self.next.heap_bytes()
+            + self.record_keys.heap_bytes()
+            + self.record_vals.heap_bytes()
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.names_text.mapped_bytes()
+            + self.names_ends.mapped_bytes()
+            + self.names_masks.mapped_bytes()
+            + self.names_heads.mapped_bytes()
+            + self.variants_text.mapped_bytes()
+            + self.variants_ends.mapped_bytes()
+            + self.variants_lower.mapped_bytes()
+            + self.parent.mapped_bytes()
+            + self.display.mapped_bytes()
+            + self.flags.mapped_bytes()
+            + self.seq.mapped_bytes()
+            + self.next.mapped_bytes()
+            + self.record_keys.mapped_bytes()
+            + self.record_vals.mapped_bytes()
+    }
+
+    #[inline]
+    pub(super) fn name_str(&self, name: usize) -> &str {
+        let ends = self.names_ends.as_slice();
+        let start = if name == 0 { 0 } else { ends[name - 1] as usize };
+        self.names_text.slice(start, ends[name] as usize)
+    }
+
+    #[inline]
+    pub(super) fn name_len(&self, name: usize) -> usize {
+        let ends = self.names_ends.as_slice();
+        let start = if name == 0 { 0 } else { ends[name - 1] as usize };
+        (ends[name] as usize).saturating_sub(start)
+    }
+
+    #[inline]
+    fn variant_str(&self, variant: usize) -> &str {
+        let ends = self.variants_ends.as_slice();
+        let start = if variant == 0 { 0 } else { ends[variant - 1] as usize };
+        self.variants_text.slice(start, ends[variant] as usize)
+    }
+
+    /// Binary search for an exact lowercase name in the sorted `Base` pool.
+    fn find_name(&self, lower: &str) -> Option<u32> {
+        let len = lower.len();
+        let mut lo = self.len_offsets[len.min(256)] as usize;
+        let mut hi = if len < 256 {
+            self.len_offsets[len + 1] as usize
+        } else {
+            self.names_ends.len()
+        };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_str = self.name_str(mid);
+            let ord = if len < 256 {
+                mid_str.cmp(lower)
+            } else {
+                mid_str.len().cmp(&len).then_with(|| mid_str.cmp(lower))
+            };
+            match ord {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(mid as u32),
+            }
+        }
+        None
+    }
+}
+
+/// Small in-memory delta overlay for USN journal mutations on top of an
+/// immutable `Base`. Allocates zero bytes until the first live mutation.
 #[derive(Default)]
-pub(super) struct Names {
-    pub(super) text: String,
-    /// End offset of each distinct name in `text`.
-    pub(super) ends: Vec<u32>,
-    /// Characters present in each distinct name (see `char_mask`).
-    pub(super) masks: Vec<u32>,
-    /// Newest entry of each distinct name. The older entries with that name
-    /// follow `Segment::next`.
-    pub(super) heads: Vec<u32>,
-    /// Open-addressing hash table over the distinct names: name number + 1,
-    /// or 0 for a free slot. Its length is a power of two.
+pub(super) struct Delta {
+    pub(super) names_text: String,
+    pub(super) names_ends: Vec<u32>,
+    pub(super) names_masks: Vec<u32>,
+    pub(super) names_heads: Vec<u32>,
+    names_map: HashMap<String, u32>,
+
+    pub(super) variants_text: String,
+    pub(super) variants_ends: Vec<u32>,
+    pub(super) variants_lower: Vec<u32>,
+    variants_map: HashMap<String, u32>,
+
+    parent: Vec<u32>,
+    display: Vec<u32>,
+    flags: Vec<u16>,
+    seq: Vec<u16>,
+    next: Vec<u32>,
+
+    head_overrides: HashMap<u32, u32>,
+    parent_overrides: HashMap<u32, u32>,
+    display_overrides: HashMap<u32, u32>,
+    flags_overrides: HashMap<u32, u16>,
+    next_overrides: HashMap<u32, u32>,
+    record_overrides: HashMap<u32, u32>,
+}
+
+impl Delta {
+    fn is_empty(&self) -> bool {
+        self.parent.is_empty()
+            && self.names_ends.is_empty()
+            && self.variants_ends.is_empty()
+            && self.head_overrides.is_empty()
+            && self.parent_overrides.is_empty()
+            && self.display_overrides.is_empty()
+            && self.flags_overrides.is_empty()
+            && self.next_overrides.is_empty()
+            && self.record_overrides.is_empty()
+    }
+
+    fn override_count(&self) -> usize {
+        self.head_overrides.len()
+            + self.parent_overrides.len()
+            + self.display_overrides.len()
+            + self.flags_overrides.len()
+            + self.next_overrides.len()
+            + self.record_overrides.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        fn of<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        fn map_of<K, V>(m: &HashMap<K, V>) -> usize {
+            m.capacity() * (std::mem::size_of::<K>() + std::mem::size_of::<V>() + 1)
+        }
+        self.names_text.capacity()
+            + of(&self.names_ends)
+            + of(&self.names_masks)
+            + of(&self.names_heads)
+            + map_of(&self.names_map)
+            + self.variants_text.capacity()
+            + of(&self.variants_ends)
+            + of(&self.variants_lower)
+            + map_of(&self.variants_map)
+            + of(&self.parent)
+            + of(&self.display)
+            + of(&self.flags)
+            + of(&self.seq)
+            + of(&self.next)
+            + map_of(&self.head_overrides)
+            + map_of(&self.parent_overrides)
+            + map_of(&self.display_overrides)
+            + map_of(&self.flags_overrides)
+            + map_of(&self.next_overrides)
+            + map_of(&self.record_overrides)
+    }
+
+    #[inline]
+    pub(super) fn name_str(&self, local: usize) -> &str {
+        let start = if local == 0 { 0 } else { self.names_ends[local - 1] as usize };
+        &self.names_text[start..self.names_ends[local] as usize]
+    }
+
+    #[inline]
+    pub(super) fn name_len(&self, local: usize) -> usize {
+        let start = if local == 0 { 0 } else { self.names_ends[local - 1] as usize };
+        self.names_ends[local] as usize - start
+    }
+
+    #[inline]
+    fn variant_str(&self, local: usize) -> &str {
+        let start = if local == 0 { 0 } else { self.variants_ends[local - 1] as usize };
+        &self.variants_text[start..self.variants_ends[local] as usize]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transient builder (used only during `build` and `compact_build`)
+// ---------------------------------------------------------------------------
+
+/// Transient open-addressing string table used only while building or
+/// compacting a segment. Dropped immediately once `SegmentBuilder::finish` runs.
+#[derive(Default)]
+struct NamesBuilder {
+    text: String,
+    ends: Vec<u32>,
+    masks: Vec<u32>,
+    heads: Vec<u32>,
     table: Vec<u32>,
 }
 
-impl Names {
-    pub(super) fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    /// The text of name number `name`.
-    fn len_of(&self, name: usize) -> usize {
+impl NamesBuilder {
+    fn name(&self, name: usize) -> &str {
         let start = if name == 0 { 0 } else { self.ends[name - 1] as usize };
-        self.ends[name] as usize - start
-    }
-
-    pub(super) fn name(&self, name: usize) -> &str {
-        let start = if name == 0 {
-            0
-        } else {
-            self.ends[name - 1] as usize
-        };
         &self.text[start..self.ends[name] as usize]
     }
 
-    /// The name number of `name` (whose `name_hash` is `hash`), added when it
-    /// is new. `None` when the text would pass 4 GiB.
     fn intern(&mut self, name: &str, hash: u64) -> Option<u32> {
-        if (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > self.table.len() * TABLE_LOAD_NUMERATOR
-        {
-            self.place_names((self.table.len() * 2).max(MIN_TABLE_SLOTS));
+        if (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > self.table.len() * TABLE_LOAD_NUMERATOR {
+            self.rehash((self.table.len() * 2).max(MIN_TABLE_SLOTS));
         }
         let mask = self.table.len() - 1;
         let mut slot = slot_of(hash, mask);
@@ -390,9 +716,7 @@ impl Names {
         Some(number)
     }
 
-    /// Fills a new hash table of `slots` slots (a power of two). The text
-    /// holds the names, so the hashes are computed again instead of stored.
-    fn place_names(&mut self, slots: usize) {
+    fn rehash(&mut self, slots: usize) {
         let mut table = vec![0u32; slots];
         let mask = slots - 1;
         for number in 0..self.ends.len() {
@@ -404,58 +728,25 @@ impl Names {
         }
         self.table = table;
     }
-
-    /// Builds the hash table again (after a load).
-    pub(super) fn rebuild_table(&mut self) {
-        let mut slots = MIN_TABLE_SLOTS;
-        while (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > slots * TABLE_LOAD_NUMERATOR {
-            slots *= 2;
-        }
-        self.place_names(slots);
-    }
-
-    fn shrink(&mut self) {
-        self.text.shrink_to(self.text.len() + self.text.len() / GROWTH_SHARE);
-        fit(&mut self.ends);
-        fit(&mut self.masks);
-        fit(&mut self.heads);
-    }
 }
 
-/// The case variants: each distinct exact-case name that differs from its
-/// lowercase form, once. A name equal to its lowercase form is not here: its
-/// entry points to the lowercase name (see `VARIANT_TAG`).
 #[derive(Default)]
-pub(super) struct Variants {
-    /// The variant texts, back to back.
-    pub(super) text: String,
-    /// End offset of each variant in `text`.
-    pub(super) ends: Vec<u32>,
-    /// The lowercase name number of each variant.
-    pub(super) lower: Vec<u32>,
-    /// Hash table over the exact text: variant number + 1, or 0 for a free
-    /// slot. Its length is a power of two.
+struct VariantsBuilder {
+    text: String,
+    ends: Vec<u32>,
+    lower: Vec<u32>,
     table: Vec<u32>,
 }
 
-impl Variants {
-    /// The text of variant `variant`.
+impl VariantsBuilder {
     fn text_of(&self, variant: usize) -> &str {
-        let start = if variant == 0 {
-            0
-        } else {
-            self.ends[variant - 1] as usize
-        };
+        let start = if variant == 0 { 0 } else { self.ends[variant - 1] as usize };
         &self.text[start..self.ends[variant] as usize]
     }
 
-    /// The variant number of `name` (whose `name_hash` is `hash`; its
-    /// lowercase form is name number `lower`), added when it is new. `None`
-    /// when the text would pass 4 GiB.
     fn intern(&mut self, name: &str, lower: u32, hash: u64) -> Option<u32> {
-        if (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > self.table.len() * TABLE_LOAD_NUMERATOR
-        {
-            self.place_variants((self.table.len() * 2).max(MIN_TABLE_SLOTS));
+        if (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > self.table.len() * TABLE_LOAD_NUMERATOR {
+            self.rehash((self.table.len() * 2).max(MIN_TABLE_SLOTS));
         }
         let mask = self.table.len() - 1;
         let mut slot = slot_of(hash, mask);
@@ -475,9 +766,7 @@ impl Variants {
         Some(number)
     }
 
-    /// Fills a new hash table of `slots` slots (a power of two). The text
-    /// holds the names, so the hashes are computed again instead of stored.
-    fn place_variants(&mut self, slots: usize) {
+    fn rehash(&mut self, slots: usize) {
         let mut table = vec![0u32; slots];
         let mask = slots - 1;
         for number in 0..self.ends.len() {
@@ -489,346 +778,59 @@ impl Variants {
         }
         self.table = table;
     }
-
-    /// Builds the hash table again (after a load).
-    pub(super) fn rebuild_table(&mut self) {
-        let mut slots = MIN_TABLE_SLOTS;
-        while (self.ends.len() + 1) * TABLE_LOAD_DENOMINATOR > slots * TABLE_LOAD_NUMERATOR {
-            slots *= 2;
-        }
-        self.place_variants(slots);
-    }
-
-    /// Converts the display names of snapshot versions 2 and 3 (one per
-    /// exact-case name, an empty range for a name equal to its lowercase form)
-    /// to case variants. Returns the variants and, for each old display
-    /// number, the `Segment::display` value that replaces it. `name_count` is
-    /// the number of lowercase names.
-    pub(super) fn from_legacy(
-        text: &str,
-        ends: &[u32],
-        lower: &[u32],
-        name_count: usize,
-    ) -> Result<(Self, Vec<u32>), String> {
-        if lower.len() != ends.len() {
-            return Err("the display names differ in length".into());
-        }
-        if ends.last().map_or(0, |&end| end as usize) != text.len() {
-            return Err("the display text has a tail".into());
-        }
-        // The old text holds only the non-empty names: the arrays get their
-        // exact size.
-        let starts = std::iter::once(&0).chain(ends);
-        let count = ends.iter().zip(starts).filter(|(end, start)| end != start).count();
-        let mut variants = Self {
-            text: String::with_capacity(text.len()),
-            ends: Vec::with_capacity(count),
-            lower: Vec::with_capacity(count),
-            table: Vec::new(),
-        };
-        let mut map = Vec::with_capacity(ends.len());
-        let mut start = 0usize;
-        for (&end, &lower) in ends.iter().zip(lower) {
-            let end = end as usize;
-            if end < start || end > text.len() || !text.is_char_boundary(end) {
-                return Err("a name range is wrong".into());
-            }
-            if lower as usize >= name_count || lower >= VARIANT_TAG {
-                return Err("a display name points outside its array".into());
-            }
-            if start == end {
-                map.push(lower);
-            } else {
-                map.push(VARIANT_TAG | variants.ends.len() as u32);
-                variants.text.push_str(&text[start..end]);
-                variants.ends.push(variants.text.len() as u32);
-                variants.lower.push(lower);
-            }
-            start = end;
-        }
-        Ok((variants, map))
-    }
-
-    fn shrink(&mut self) {
-        self.text.shrink_to(self.text.len() + self.text.len() / GROWTH_SHARE);
-        fit(&mut self.ends);
-        fit(&mut self.lower);
-    }
 }
 
-fn fit<T>(buffer: &mut Vec<T>) {
-    buffer.shrink_to(buffer.len() + buffer.len() / GROWTH_SHARE);
-}
-
-/// Makes room for one more element with a small headroom instead of doubling.
-fn room<T>(buffer: &mut Vec<T>) {
-    if buffer.len() == buffer.capacity() {
-        buffer.reserve_exact((buffer.len() / GROWTH_SHARE).max(MIN_GROWTH));
-    }
-}
-
-/// The entries of one volume.
-pub(super) struct Segment {
-    /// Unique among the segments of a store (a rebuilt segment gets a new
-    /// one): a compaction swaps only the segment it started from.
-    pub(super) id: u64,
-    pub(super) slot: VolumeSlot,
-    pub(super) meta: VolumeMeta,
-    /// The mount path without its trailing backslash: the path of the root
-    /// entry. A child's path is this, a backslash, and its name.
+struct SegmentBuilder {
+    id: u64,
+    meta: VolumeMeta,
     root_path: String,
-    /// The places of the root entry (see `places_of`).
-    root_places: u32,
-    pub(super) names: Names,
-    pub(super) variants: Variants,
-    /// Parent entry. `NONE` only for the root entry, and for an entry that
-    /// waits for its parent after a compaction (it is hidden meanwhile).
-    pub(super) parent: Vec<u32>,
-    /// The exact-case name: the lowercase name number when the name equals
-    /// its lowercase form, else `VARIANT_TAG` | the case variant number.
-    /// `NONE` for the root entry.
-    pub(super) display: Vec<u32>,
-    /// Directory, dead, excluded and root flags; penalty / `PENALTY_STEP` in
-    /// the low byte.
-    pub(super) flags: Vec<u16>,
-    /// NTFS sequence number of the record.
-    pub(super) seq: Vec<u16>,
-    /// Next older entry with the same lowercase name, or `NONE`.
-    pub(super) next: Vec<u32>,
-    /// Entry of each record number, or `NONE`.
-    pub(super) by_record: Vec<u32>,
-    /// Entries with the dead flag.
-    pub(super) deleted: usize,
-    /// Entries that searches found below a dead or excluded folder. They
-    /// count toward the tombstones.
-    hidden_seen: AtomicUsize,
-    /// `Some` while a compaction builds new arrays: the changes applied
-    /// meanwhile, for the swap to replay.
-    log: Option<Vec<FsChange>>,
+    names: NamesBuilder,
+    variants: VariantsBuilder,
+    parent: Vec<u32>,
+    display: Vec<u32>,
+    flags: Vec<u16>,
+    seq: Vec<u16>,
+    next: Vec<u32>,
+    records: HashMap<u32, u32>,
+    deleted: usize,
 }
 
-/// The places of a volume's root entry: the depth and the length of its path.
-fn root_places_of(root_path: &str) -> u32 {
-    let depth = path_depth(root_path).min(0xffff) as u32;
-    let length = root_path.len().min(0xffff) as u32;
-    depth << 16 | length
-}
-
-impl Segment {
-    /// An empty segment with its root entry.
+impl SegmentBuilder {
     fn new(id: u64, meta: VolumeMeta) -> Self {
         let root_path = meta.mount_path.trim_end_matches('\\').to_string();
-        let root_places = root_places_of(&root_path);
-        let mut segment = Self {
+        let mut builder = Self {
             id,
-            slot: 0,
             root_path,
-            root_places,
-            names: Names::default(),
-            variants: Variants::default(),
+            names: NamesBuilder::default(),
+            variants: VariantsBuilder::default(),
             parent: vec![NONE],
             display: vec![NONE],
             flags: vec![FLAG_ROOT | FLAG_DIRECTORY],
             seq: vec![0],
             next: vec![NONE],
-            by_record: Vec::new(),
+            records: HashMap::new(),
             deleted: 0,
-            hidden_seen: AtomicUsize::new(0),
-            log: None,
             meta,
         };
-        segment.set_record(segment.meta.root_record, ROOT_ENTRY);
-        segment
-    }
-
-    /// A segment from loaded arrays. Checks every index, so a search never
-    /// reads outside an array.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_parts(
-        id: u64,
-        meta: VolumeMeta,
-        mut names: Names,
-        mut variants: Variants,
-        parent: Vec<u32>,
-        display: Vec<u32>,
-        flags: Vec<u16>,
-        seq: Vec<u16>,
-        next: Vec<u32>,
-        by_record: Vec<u32>,
-    ) -> Result<Self, String> {
-        let entries = parent.len();
-        if entries == 0
-            || [display.len(), flags.len(), seq.len(), next.len()]
-                .iter()
-                .any(|&length| length != entries)
-        {
-            return Err("the entry arrays differ in length".into());
-        }
-        if entries >= NONE as usize {
-            return Err("too many entries".into());
-        }
-        // Names: ranges that end in order, on character boundaries.
-        let check_text = |text: &str, ends: &[u32]| -> Result<(), String> {
-            let mut previous = 0u32;
-            for &end in ends {
-                if end < previous || end as usize > text.len() || !text.is_char_boundary(end as usize)
-                {
-                    return Err("a name range is wrong".into());
-                }
-                previous = end;
-            }
-            Ok(())
-        };
-        check_text(&names.text, &names.ends)?;
-        if names.ends.last().map_or(0, |&end| end as usize) != names.text.len() {
-            return Err("the name text has a tail".into());
-        }
-        if names.heads.len() != names.ends.len() {
-            return Err("the name heads differ in length".into());
-        }
-        check_text(&variants.text, &variants.ends)?;
-        if variants.ends.last().map_or(0, |&end| end as usize) != variants.text.len() {
-            return Err("the variant text has a tail".into());
-        }
-        if variants.lower.len() != variants.ends.len() {
-            return Err("the variants differ in length".into());
-        }
-        let name_count = names.ends.len();
-        let variant_count = variants.ends.len();
-        let wrong = |what: &str| Err(format!("{what} points outside its array"));
-        if names.heads.iter().any(|&head| head != NONE && head as usize >= entries) {
-            return wrong("a name head");
-        }
-        if variants.lower.iter().any(|&lower| lower as usize >= name_count) {
-            return wrong("a case variant");
-        }
-        if parent.iter().any(|&p| p != NONE && p as usize >= entries) {
-            return wrong("a parent");
-        }
-        // The root entry has no name. Any other entry names a lowercase name
-        // or a case variant (`NONE` has the tag and no variant is that high).
-        let named = |d: u32| {
-            if d & VARIANT_TAG == 0 {
-                (d as usize) < name_count
-            } else {
-                ((d & !VARIANT_TAG) as usize) < variant_count
-            }
-        };
-        if display[0] != NONE || !display.iter().skip(1).all(|&d| named(d)) {
-            return wrong("an entry's name");
-        }
-        if next.iter().any(|&n| n != NONE && n as usize >= entries) {
-            return wrong("a chain link");
-        }
-        if by_record.iter().any(|&e| e != NONE && e as usize >= entries) {
-            return wrong("a record");
-        }
-        if flags[0] & FLAG_ROOT == 0 || flags[1..].iter().any(|&f| f & FLAG_ROOT != 0) {
-            return Err("the root entry is wrong".into());
-        }
-        if meta.root_record < MAX_RECORD
-            && by_record.get(meta.root_record as usize) != Some(&ROOT_ENTRY)
-        {
-            return Err("the root record does not point to the root entry".into());
-        }
-        names.masks = (0..name_count).map(|n| char_mask(names.name(n))).collect();
-        names.rebuild_table();
-        variants.rebuild_table();
-        let deleted = flags.iter().filter(|&&f| f & FLAG_DEAD != 0).count();
-        let root_path = meta.mount_path.trim_end_matches('\\').to_string();
-        let root_places = root_places_of(&root_path);
-        Ok(Self {
-            id,
-            slot: 0,
-            meta,
-            root_path,
-            root_places,
-            names,
-            variants,
-            parent,
-            display,
-            flags,
-            seq,
-            next,
-            by_record,
-            deleted,
-            hidden_seen: AtomicUsize::new(0),
-            log: None,
-        })
-    }
-
-    pub(super) fn entries(&self) -> usize {
-        self.parent.len()
-    }
-
-    fn memory_bytes(&self) -> usize {
-        fn of<T>(buffer: &Vec<T>) -> usize {
-            buffer.capacity() * std::mem::size_of::<T>()
-        }
-        self.names.text.capacity()
-            + of(&self.names.ends)
-            + of(&self.names.masks)
-            + of(&self.names.heads)
-            + of(&self.names.table)
-            + self.variants.text.capacity()
-            + of(&self.variants.ends)
-            + of(&self.variants.lower)
-            + of(&self.variants.table)
-            + of(&self.parent)
-            + of(&self.display)
-            + of(&self.flags)
-            + of(&self.seq)
-            + of(&self.next)
-            + of(&self.by_record)
-    }
-
-    /// Entries that a search can return (the root and the dead excluded).
-    pub(super) fn live(&self) -> u64 {
-        (self.parent.len() - 1).saturating_sub(self.deleted) as u64
-    }
-
-    /// True when the tombstones are many enough to compact.
-    fn has_many_tombstones(&self) -> bool {
-        self.deleted + self.hidden_seen.load(AtomicOrdering::Relaxed)
-            > (self.parent.len() / COMPACT_SHARE).max(MIN_COMPACT_TOMBSTONES)
-    }
-
-    fn shrink(&mut self) {
-        self.names.shrink();
-        self.variants.shrink();
-        fit(&mut self.parent);
-        fit(&mut self.display);
-        fit(&mut self.flags);
-        fit(&mut self.seq);
-        fit(&mut self.next);
-        fit(&mut self.by_record);
+        builder.set_record(builder.meta.root_record, ROOT_ENTRY);
+        builder
     }
 
     fn entry_of(&self, record: u64) -> Option<u32> {
-        let entry = *self.by_record.get(usize::try_from(record).ok()?)?;
-        (entry != NONE).then_some(entry)
+        if record >= MAX_RECORD {
+            return None;
+        }
+        self.records.get(&(record as u32)).copied()
     }
 
     fn set_record(&mut self, record: u64, entry: u32) {
-        if record >= MAX_RECORD {
-            return;
+        if record < MAX_RECORD && entry != NONE {
+            self.records.insert(record as u32, entry);
         }
-        let record = record as usize;
-        if record >= self.by_record.len() {
-            let wanted = record + 1;
-            if wanted > self.by_record.capacity() {
-                let extra = (wanted - self.by_record.len()).max(self.by_record.len() / GROWTH_SHARE);
-                self.by_record.reserve_exact(extra);
-            }
-            self.by_record.resize(wanted, NONE);
-        }
-        self.by_record[record] = entry;
     }
 
-    /// The exact-case name of an entry. Not for the root entry.
     fn display_name(&self, entry: usize) -> &str {
         let display = self.display[entry];
-        debug_assert!(display != NONE, "the root entry has no name");
         if display & VARIANT_TAG == 0 {
             self.names.name(display as usize)
         } else {
@@ -836,26 +838,7 @@ impl Segment {
         }
     }
 
-    /// The byte length of the exact-case name of an entry. Not for the root
-    /// entry.
-    fn display_len(&self, entry: usize) -> usize {
-        let display = self.display[entry];
-        debug_assert!(display != NONE, "the root entry has no name");
-        if display & VARIANT_TAG == 0 {
-            self.names.len_of(display as usize)
-        } else {
-            self.variants.text_of((display & !VARIANT_TAG) as usize).len()
-        }
-    }
-
-    /// The lowercase name number of an entry. Not for the root entry.
-    fn lower_of(&self, entry: usize) -> u32 {
-        self.lower_of_display(self.display[entry])
-    }
-
-    /// The lowercase name number that a `display` value stands for.
     fn lower_of_display(&self, display: u32) -> u32 {
-        debug_assert!(display != NONE, "the root entry has no name");
         if display & VARIANT_TAG == 0 {
             display
         } else {
@@ -863,52 +846,6 @@ impl Segment {
         }
     }
 
-    /// True when the entry and every ancestor up to the root is live and not
-    /// excluded.
-    fn chain_alive(&self, mut entry: u32) -> bool {
-        for _ in 0..MAX_DEPTH {
-            let flags = self.flags[entry as usize];
-            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
-                return false;
-            }
-            if flags & FLAG_ROOT != 0 {
-                return true;
-            }
-            entry = self.parent[entry as usize];
-            if entry == NONE {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// True when `entry` is a live, shown entry: its ancestors are all live
-    /// and not excluded.
-    fn parent_alive(&self, entry: usize) -> bool {
-        let parent = self.parent[entry];
-        parent != NONE && self.chain_alive(parent)
-    }
-
-    /// True when the entry can have children.
-    fn accepts(&self, entry: u32) -> bool {
-        self.flags[entry as usize] & FLAG_DIRECTORY != 0 && self.chain_alive(entry)
-    }
-
-    /// True when `ancestor` is `from` or one of its ancestors.
-    fn descends_from(&self, mut from: u32, ancestor: u32) -> bool {
-        for _ in 0..MAX_DEPTH {
-            if from == ancestor {
-                return true;
-            }
-            from = self.parent[from as usize];
-            if from == NONE {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// The display path of an entry, built from the parent chain.
     fn path_of(&self, entry: u32) -> String {
         let mut chain: Vec<u32> = Vec::with_capacity(16);
         let mut current = entry;
@@ -920,10 +857,7 @@ impl Segment {
             current = self.parent[current as usize];
         }
         let length = self.root_path.len()
-            + chain
-                .iter()
-                .map(|&e| 1 + self.display_name(e as usize).len())
-                .sum::<usize>();
+            + chain.iter().map(|&e| 1 + self.display_name(e as usize).len()).sum::<usize>();
         let mut path = String::with_capacity(length);
         path.push_str(&self.root_path);
         for &e in chain.iter().rev() {
@@ -933,66 +867,18 @@ impl Segment {
         path
     }
 
-    /// The location penalty / `PENALTY_STEP` of everything below the root.
     fn root_below(&self) -> u8 {
         let mut path = self.root_path.clone();
         path.push('\\');
         (path_penalty(&path, "") / PENALTY_STEP) as u8
     }
 
-    /// The location penalty / `PENALTY_STEP` of everything below folder
-    /// `dir`: `path_penalty` sees a needle only when a separator closes it.
     fn below_of(&self, dir: u32) -> u8 {
         let mut path = self.path_of(dir);
         path.push('\\');
         (path_penalty(&path, "") / PENALTY_STEP) as u8
     }
 
-    /// The flags (penalty, kind) of an entry below a folder whose
-    /// below-penalty is `parent_below`. The penalty equals `path_penalty`.
-    fn entry_flags(parent_below: u8, node: &FsNode, lower: &str) -> u16 {
-        let penalty = (i32::from(parent_below) * PENALTY_STEP).max(path_penalty("", lower));
-        let mut flags = (penalty / PENALTY_STEP) as u16 & FLAG_PENALTY_MASK;
-        if node.is_dir {
-            flags |= FLAG_DIRECTORY;
-            if node.excluded {
-                flags |= FLAG_EXCLUDED;
-            }
-        }
-        flags
-    }
-
-    /// The places of an entry: path depth (high 16 bits) and path byte length
-    /// (low 16 bits), each at most 0xffff. They are the final sort's tie
-    /// breaks after the name, and equal `path_depth` and the length of the
-    /// display path. Computed from the parent chain, so they are always
-    /// current. An entry whose chain does not reach the root (a parent still
-    /// missing, or a cycle) counts from zero.
-    pub(super) fn places_of(&self, entry: u32) -> u32 {
-        let mut depth = 0u32;
-        let mut length = 0u32;
-        let mut current = entry;
-        let mut base = 0;
-        for _ in 0..MAX_DEPTH {
-            if current == NONE {
-                break;
-            }
-            if self.flags[current as usize] & FLAG_ROOT != 0 {
-                base = self.root_places;
-                break;
-            }
-            depth += 1;
-            length += 1 + self.display_len(current as usize) as u32;
-            current = self.parent[current as usize];
-        }
-        let depth = ((base >> 16) + depth).min(0xffff);
-        let length = ((base & 0xffff) + length).min(0xffff);
-        depth << 16 | length
-    }
-
-    /// The `display` value and the lowercase name number of `name`. A name
-    /// equal to its lowercase form gets the lowercase number as its display
-    /// value; any other name gets a case variant.
     fn intern_name(&mut self, name: &str, lower: &str) -> Option<(u32, u32)> {
         let lower_number = self.names.intern(lower, name_hash(lower))?;
         if lower == name {
@@ -1002,17 +888,17 @@ impl Segment {
         Some((VARIANT_TAG | variant, lower_number))
     }
 
-    /// Adds a new entry below `parent`. Returns its number.
+    fn link(&mut self, name: u32, entry: u32) {
+        let head = self.names.heads[name as usize];
+        self.next[entry as usize] = head;
+        self.names.heads[name as usize] = entry;
+    }
+
     fn push_entry(&mut self, node: &FsNode, parent: u32, parent_below: u8) -> Option<u32> {
         let index = u32::try_from(self.parent.len()).ok().filter(|&i| i != NONE)?;
         let lower = node.name.to_lowercase();
         let (display, lower_number) = self.intern_name(&node.name, &lower)?;
-        let flags = Self::entry_flags(parent_below, node, &lower);
-        room(&mut self.parent);
-        room(&mut self.display);
-        room(&mut self.flags);
-        room(&mut self.seq);
-        room(&mut self.next);
+        let flags = Segment::entry_flags(parent_below, node, &lower);
         self.parent.push(parent);
         self.display.push(display);
         self.flags.push(flags);
@@ -1023,178 +909,6 @@ impl Segment {
         Some(index)
     }
 
-    /// Puts `entry` at the head of the chain of name `name`.
-    fn link(&mut self, name: u32, entry: u32) {
-        let head = self.names.heads[name as usize];
-        self.next[entry as usize] = head;
-        self.names.heads[name as usize] = entry;
-    }
-
-    /// Takes `entry` out of the chain of name `name`.
-    fn unlink(&mut self, name: u32, entry: u32) {
-        let head = self.names.heads[name as usize];
-        if head == entry {
-            self.names.heads[name as usize] = self.next[entry as usize];
-            return;
-        }
-        let mut current = head;
-        while current != NONE {
-            let following = self.next[current as usize];
-            if following == entry {
-                self.next[current as usize] = self.next[entry as usize];
-                return;
-            }
-            current = following;
-        }
-    }
-
-    /// Marks an entry dead. The root never dies. Returns true when the entry
-    /// was alive.
-    fn kill(&mut self, entry: u32) -> bool {
-        let flags = &mut self.flags[entry as usize];
-        if *flags & (FLAG_DEAD | FLAG_ROOT) == 0 {
-            *flags |= FLAG_DEAD;
-            self.deleted += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Applies one change. Returns true when it changed an entry.
-    fn apply_one(&mut self, change: &FsChange) -> bool {
-        match change {
-            FsChange::Upsert(node) => self.upsert(node),
-            FsChange::Remove { record, seq } => match self.entry_of(*record) {
-                Some(entry) if self.seq[entry as usize] == *seq => self.kill(entry),
-                _ => false,
-            },
-        }
-    }
-
-    fn upsert(&mut self, node: &FsNode) -> bool {
-        if node.record >= MAX_RECORD || node.record == self.meta.root_record {
-            return false;
-        }
-        let existing = self.entry_of(node.record);
-        let parent = self
-            .entry_of(node.parent_record)
-            .filter(|&parent| node.parent_record != node.record && self.accepts(parent));
-        // A folder that is moved to an unknown, dead or excluded place (the
-        // recycle bin, an excluded folder, another volume) is gone.
-        let Some(parent) = parent else {
-            return existing.is_some_and(|entry| self.kill(entry));
-        };
-        match existing {
-            Some(entry)
-                if self.seq[entry as usize] == node.seq
-                    && (self.flags[entry as usize] & FLAG_DIRECTORY != 0) == node.is_dir =>
-            {
-                self.update_in_place(entry, node, parent)
-            }
-            // The record belongs to another file now.
-            Some(entry) => {
-                self.kill(entry);
-                self.insert(node, parent);
-                true
-            }
-            None => {
-                self.insert(node, parent);
-                true
-            }
-        }
-    }
-
-    fn insert(&mut self, node: &FsNode, parent: u32) {
-        let below = self.below_of(parent);
-        self.push_entry(node, parent, below);
-    }
-
-    /// A rename or a move of an existing entry (or its return after a remove).
-    /// Its children keep their parent number. Returns true when the entry
-    /// changed.
-    fn update_in_place(&mut self, entry: u32, node: &FsNode, parent: u32) -> bool {
-        let index = entry as usize;
-        let was_dead = self.flags[index] & FLAG_DEAD != 0;
-        let lower = node.name.to_lowercase();
-        let Some((display, lower_number)) = self.intern_name(&node.name, &lower) else {
-            self.kill(entry);
-            return true;
-        };
-        let excluded = node.is_dir && node.excluded;
-        if !was_dead
-            && self.display[index] == display
-            && self.parent[index] == parent
-            && (self.flags[index] & FLAG_EXCLUDED != 0) == excluded
-        {
-            return false;
-        }
-        // A folder cannot move under itself.
-        if node.is_dir && self.parent[index] != parent && self.descends_from(parent, entry) {
-            return self.kill(entry);
-        }
-        let old_lower = self.lower_of(index);
-        if old_lower != lower_number {
-            self.unlink(old_lower, entry);
-            self.link(lower_number, entry);
-        }
-        let below = self.below_of(parent);
-        let flags = Self::entry_flags(below, node, &lower);
-        self.display[index] = display;
-        self.parent[index] = parent;
-        self.flags[index] = flags;
-        if was_dead {
-            self.deleted -= 1;
-        }
-        true
-    }
-
-    /// A segment of `nodes`. They may come in any order.
-    fn build(id: u64, meta: VolumeMeta, nodes: impl IntoIterator<Item = FsNode>) -> Self {
-        let mut segment = Self::new(id, meta);
-        // The below-penalty of each entry: the files of a folder take it from
-        // the folder, so it is computed once per folder.
-        let mut below = vec![segment.root_below()];
-        // Nodes whose parent has not come yet, by the record they wait for.
-        let mut waiting: HashMap<u64, Vec<FsNode>> = HashMap::new();
-        let mut work = Vec::new();
-        for node in nodes {
-            work.push(node);
-            while let Some(node) = work.pop() {
-                if node.record >= MAX_RECORD
-                    || node.record == segment.meta.root_record
-                    || segment.entry_of(node.record).is_some()
-                {
-                    continue;
-                }
-                let Some(parent) = segment.entry_of(node.parent_record) else {
-                    waiting.entry(node.parent_record).or_default().push(node);
-                    continue;
-                };
-                if segment.flags[parent as usize] & (FLAG_DIRECTORY | FLAG_EXCLUDED)
-                    != FLAG_DIRECTORY
-                {
-                    continue;
-                }
-                let Some(index) = segment.push_entry(&node, parent, below[parent as usize]) else {
-                    continue;
-                };
-                below.push(if node.is_dir && !node.excluded {
-                    segment.below_of(index)
-                } else {
-                    0
-                });
-                if let Some(children) = waiting.remove(&node.record) {
-                    work.extend(children);
-                }
-            }
-        }
-        segment.shrink();
-        segment
-    }
-
-    /// Computes the penalty of every entry again, from the chains. Parents
-    /// may come after their children in the arrays.
     fn recompute_penalties(&mut self) {
         let count = self.parent.len();
         let mut done = vec![false; count];
@@ -1208,7 +922,6 @@ impl Segment {
             }
             stack.clear();
             let mut current = start;
-            // Climb to a finished entry (or to a missing parent, or a cycle).
             let mut base_missing = false;
             loop {
                 stack.push(current);
@@ -1226,7 +939,7 @@ impl Segment {
                 let top = position + 1 == stack.len();
                 let parent = self.parent[entry];
                 let parent_below = if top && base_missing { 0 } else { below[parent as usize] };
-                let lower = self.names.name(self.lower_of(entry) as usize);
+                let lower = self.names.name(self.lower_of_display(self.display[entry]) as usize);
                 let penalty = (i32::from(parent_below) * PENALTY_STEP).max(path_penalty("", lower));
                 let flags = self.flags[entry];
                 self.flags[entry] = (flags & !FLAG_PENALTY_MASK)
@@ -1238,12 +951,1030 @@ impl Segment {
             }
         }
     }
+
+    /// Freezes the built arrays into a compact `Segment`, sorting unique
+    /// lowercase names by `(byte_len, lex)` so searches get O(1) length skips,
+    /// O(1) name tie-breaking, and exact `(score, name)` cutoff pruning.
+    fn finish(mut self) -> Segment {
+        let name_count = self.names.ends.len();
+        let mut counts = [0u32; LEN_BUCKETS];
+        for idx in 0..name_count {
+            let start = if idx == 0 { 0 } else { self.names.ends[idx - 1] as usize };
+            let len = self.names.ends[idx] as usize - start;
+            counts[len.min(256)] += 1;
+        }
+        let mut len_offsets = [0u32; LEN_BUCKETS];
+        let mut acc = 0u32;
+        for l in 0..LEN_BUCKETS {
+            len_offsets[l] = acc;
+            acc += counts[l];
+        }
+
+        let mut cursor = len_offsets;
+        let mut buckets: Vec<u32> = vec![0; name_count];
+        for idx in 0..name_count {
+            let b = self.names.name(idx).len().min(256);
+            let pos = cursor[b] as usize;
+            cursor[b] += 1;
+            buckets[pos] = idx as u32;
+        }
+
+        let old_text = &self.names.text;
+        let old_ends = &self.names.ends;
+        let old_slice = |idx: u32| -> &str {
+            let i = idx as usize;
+            let start = if i == 0 { 0 } else { old_ends[i - 1] as usize };
+            &old_text[start..old_ends[i] as usize]
+        };
+
+        for l in 0..LEN_BUCKETS {
+            let b_start = len_offsets[l] as usize;
+            let b_end = if l < 256 {
+                len_offsets[l + 1] as usize
+            } else {
+                name_count
+            };
+            if b_end.saturating_sub(b_start) <= 1 {
+                continue;
+            }
+            if l < 256 {
+                buckets[b_start..b_end].sort_unstable_by(|&a, &b| old_slice(a).cmp(old_slice(b)));
+            } else {
+                buckets[b_start..b_end].sort_unstable_by(|&a, &b| {
+                    let (sa, sb) = (old_slice(a), old_slice(b));
+                    sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb))
+                });
+            }
+        }
+
+        let mut new_text = String::with_capacity(self.names.text.len());
+        let mut new_ends = Vec::with_capacity(name_count);
+        let mut new_masks = Vec::with_capacity(name_count);
+        let mut new_heads = Vec::with_capacity(name_count);
+        let mut remap = vec![0u32; name_count];
+        for (new_idx, &old_idx) in buckets.iter().enumerate() {
+            let oi = old_idx as usize;
+            let s = old_slice(old_idx);
+            new_text.push_str(s);
+            new_ends.push(new_text.len() as u32);
+            new_masks.push(self.names.masks[oi]);
+            new_heads.push(self.names.heads[oi]);
+            remap[oi] = new_idx as u32;
+        }
+        drop(buckets);
+        drop(self.names);
+
+        for lower in &mut self.variants.lower {
+            *lower = remap[*lower as usize];
+        }
+        for display in self.display.iter_mut().skip(1) {
+            if *display != NONE && *display & VARIANT_TAG == 0 {
+                *display = remap[*display as usize];
+            }
+        }
+        drop(remap);
+
+        let mut pairs: Vec<(u32, u32)> = self.records.into_iter().collect();
+        pairs.sort_unstable_by_key(|&(rec, _)| rec);
+        let mut record_keys = Vec::with_capacity(pairs.len());
+        let mut record_vals = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            record_keys.push(k);
+            record_vals.push(v);
+        }
+        let all_ancestors_live = self.deleted == 0
+            && (1..self.parent.len()).all(|entry| {
+                let p = self.parent[entry];
+                (p as usize) < entry && self.flags[p as usize] & (FLAG_DEAD | FLAG_EXCLUDED) == 0
+            });
+        let base = Base {
+            len_offsets,
+            names_text: TextBuf::from_string(new_text),
+            names_ends: Buf::owned(new_ends),
+            names_masks: Buf::owned(new_masks),
+            names_heads: Buf::owned(new_heads),
+            variants_text: TextBuf::from_string(self.variants.text),
+            variants_ends: Buf::owned(self.variants.ends),
+            variants_lower: Buf::owned(self.variants.lower),
+            parent: Buf::owned(self.parent),
+            display: Buf::owned(self.display),
+            flags: Buf::owned(self.flags),
+            seq: Buf::owned(self.seq),
+            next: Buf::owned(self.next),
+            record_keys: Buf::owned(record_keys),
+            record_vals: Buf::owned(record_vals),
+        };
+        let root_places = root_places_of(&self.root_path);
+        Segment {
+            id: self.id,
+            slot: 0,
+            meta: self.meta,
+            root_path: self.root_path,
+            root_places,
+            base,
+            delta: Delta::default(),
+            deleted: self.deleted,
+            all_ancestors_live,
+            hidden_seen: AtomicUsize::new(0),
+            log: None,
+        }
+    }
 }
 
-/// The segments of a store, by slot.
+// ---------------------------------------------------------------------------
+// Segment
+// ---------------------------------------------------------------------------
+
+/// The entries of one volume: immutable `Base` (mapped or owned) + tiny `Delta`.
+pub(super) struct Segment {
+    pub(super) id: u64,
+    pub(super) slot: VolumeSlot,
+    pub(super) meta: VolumeMeta,
+    root_path: String,
+    root_places: u32,
+    base: Base,
+    delta: Delta,
+    pub(super) deleted: usize,
+    /// True when every entry in `1..entries` is mathematically guaranteed to
+    /// have a live, non-excluded, acyclic ancestor chain to root (proven by
+    /// `parent[e] < e` and live non-excluded parents, cleared on any delete or
+    /// in-place exclusion/reparenting).
+    pub(super) all_ancestors_live: bool,
+    hidden_seen: AtomicUsize,
+    log: Option<Vec<FsChange>>,
+}
+
+fn root_places_of(root_path: &str) -> u32 {
+    let depth = path_depth(root_path).min(0xffff) as u32;
+    let length = root_path.len().min(0xffff) as u32;
+    depth << 16 | length
+}
+
+impl Segment {
+    pub(super) fn base_ref(&self) -> &Base {
+        &self.base
+    }
+
+    pub(super) fn delta_ref(&self) -> &Delta {
+        &self.delta
+    }
+
+    pub(super) fn delta_is_empty(&self) -> bool {
+        self.delta.is_empty()
+    }
+
+    /// Creates a segment from a validated (or fast/trusted mapped) `Base`.
+    pub(super) fn from_base(
+        id: u64,
+        meta: VolumeMeta,
+        base: Base,
+        verify: bool,
+    ) -> Result<Self, String> {
+        let entries = base.parent.len();
+        // O(1) structural invariants run in every mode (including `load_fast`).
+        if entries == 0
+            || [base.display.len(), base.flags.len(), base.seq.len(), base.next.len()]
+                .iter()
+                .any(|&length| length != entries)
+        {
+            return Err("the entry arrays differ in length".into());
+        }
+        if entries >= NONE as usize {
+            return Err("too many entries".into());
+        }
+        let name_count = base.names_ends.len();
+        if base.names_masks.len() != name_count {
+            return Err("the name masks differ in length".into());
+        }
+        if base.names_heads.len() != name_count {
+            return Err("the name heads differ in length".into());
+        }
+        let variant_count = base.variants_ends.len();
+        if base.variants_lower.len() != variant_count {
+            return Err("the variants differ in length".into());
+        }
+        if base.record_keys.len() != base.record_vals.len() {
+            return Err("the record arrays differ in length".into());
+        }
+        if base.len_offsets[0] != 0
+            || base.len_offsets.windows(2).any(|w| w[0] > w[1])
+            || base.len_offsets[LEN_BUCKETS - 1] as usize > name_count
+        {
+            return Err("the length offset table is invalid".into());
+        }
+        if verify {
+            let check_text = |text: &str, ends: &[u32]| -> Result<(), String> {
+                let mut previous = 0u32;
+                for &end in ends {
+                    if end < previous
+                        || end as usize > text.len()
+                        || !text.is_char_boundary(end as usize)
+                    {
+                        return Err("a name range is wrong".into());
+                    }
+                    previous = end;
+                }
+                Ok(())
+            };
+            let names_ends = base.names_ends.as_slice();
+            let names_text = base.names_text.as_str();
+            check_text(names_text, names_ends)?;
+            if names_ends.last().map_or(0, |&end| end as usize) != base.names_text.len() {
+                return Err("the name text has a tail".into());
+            }
+            // Verify strict `(len, lex)` ordering and exact `len_offsets` buckets.
+            let mut prev_str: Option<&str> = None;
+            for l in 0..LEN_BUCKETS {
+                let start = base.len_offsets[l] as usize;
+                let end = if l < 256 {
+                    base.len_offsets[l + 1] as usize
+                } else {
+                    name_count
+                };
+                for idx in start..end {
+                    let s_start = if idx == 0 { 0 } else { names_ends[idx - 1] as usize };
+                    let s = &names_text[s_start..names_ends[idx] as usize];
+                    let ok_len = if l < 256 { s.len() == l } else { s.len() >= 256 };
+                    if !ok_len {
+                        return Err("the length offset table does not match name lengths".into());
+                    }
+                    if let Some(prev) = prev_str {
+                        if prev.len().cmp(&s.len()).then_with(|| prev.cmp(s)) != Ordering::Less {
+                            return Err("the name pool is not sorted".into());
+                        }
+                    }
+                    prev_str = Some(s);
+                }
+            }
+            let variants_ends = base.variants_ends.as_slice();
+            check_text(base.variants_text.as_str(), variants_ends)?;
+            if variants_ends.last().map_or(0, |&end| end as usize) != base.variants_text.len() {
+                return Err("the variant text has a tail".into());
+            }
+            let wrong = |what: &str| Err(format!("{what} points outside its array"));
+            if base.names_heads.as_slice().iter().any(|&h| h != NONE && h as usize >= entries) {
+                return wrong("a name head");
+            }
+            if base.variants_lower.as_slice().iter().any(|&l| l as usize >= name_count) {
+                return wrong("a case variant");
+            }
+            if base.parent.as_slice().iter().any(|&p| p != NONE && p as usize >= entries) {
+                return wrong("a parent");
+            }
+            let named = |d: u32| {
+                if d & VARIANT_TAG == 0 {
+                    (d as usize) < name_count
+                } else {
+                    ((d & !VARIANT_TAG) as usize) < variant_count
+                }
+            };
+            let display = base.display.as_slice();
+            if display[0] != NONE || !display.iter().skip(1).all(|&d| named(d)) {
+                return wrong("an entry's name");
+            }
+            if base.next.as_slice().iter().any(|&n| n != NONE && n as usize >= entries) {
+                return wrong("a chain link");
+            }
+            let keys = base.record_keys.as_slice();
+            let vals = base.record_vals.as_slice();
+            let mut prev_key: Option<u32> = None;
+            for (&k, &v) in keys.iter().zip(vals.iter()) {
+                if u64::from(k) >= MAX_RECORD || prev_key.is_some_and(|p| k <= p) {
+                    return Err("the record keys are invalid".into());
+                }
+                if v as usize >= entries {
+                    return wrong("a record");
+                }
+                prev_key = Some(k);
+            }
+            let flags = base.flags.as_slice();
+            if flags[0] & FLAG_ROOT == 0 || flags[1..].iter().any(|&f| f & FLAG_ROOT != 0) {
+                return Err("the root entry is wrong".into());
+            }
+            if meta.root_record < MAX_RECORD {
+                let root_ok = keys
+                    .binary_search(&(meta.root_record as u32))
+                    .ok()
+                    .is_some_and(|pos| vals[pos] == ROOT_ENTRY);
+                if !root_ok {
+                    return Err("the root record does not point to the root entry".into());
+                }
+            }
+        }
+        let deleted = if verify {
+            base.flags.as_slice().iter().filter(|&&f| f & FLAG_DEAD != 0).count()
+        } else {
+            0
+        };
+        let all_ancestors_live = if verify {
+            let parents = base.parent.as_slice();
+            let flags = base.flags.as_slice();
+            deleted == 0
+                && (1..entries).all(|entry| {
+                    let p = parents[entry];
+                    (p as usize) < entry && flags[p as usize] & (FLAG_DEAD | FLAG_EXCLUDED) == 0
+                })
+        } else {
+            false
+        };
+        let root_path = meta.mount_path.trim_end_matches('\\').to_string();
+        let root_places = root_places_of(&root_path);
+        Ok(Self {
+            id,
+            slot: 0,
+            meta,
+            root_path,
+            root_places,
+            base,
+            delta: Delta::default(),
+            deleted,
+            all_ancestors_live,
+            hidden_seen: AtomicUsize::new(0),
+            log: None,
+        })
+    }
+
+    #[inline]
+    pub(super) fn entries(&self) -> usize {
+        self.base.parent.len() + self.delta.parent.len()
+    }
+
+    #[inline]
+    pub(super) fn name_count(&self) -> usize {
+        self.base.names_ends.len() + self.delta.names_ends.len()
+    }
+
+    #[inline]
+    pub(super) fn variant_count(&self) -> usize {
+        self.base.variants_ends.len() + self.delta.variants_ends.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.base.heap_bytes() + self.delta.heap_bytes()
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.base.mapped_bytes()
+    }
+
+    pub(super) fn live(&self) -> u64 {
+        (self.entries() - 1).saturating_sub(self.deleted) as u64
+    }
+
+    fn has_many_tombstones(&self) -> bool {
+        self.deleted + self.hidden_seen.load(AtomicOrdering::Relaxed)
+            > (self.entries() / COMPACT_SHARE).max(MIN_COMPACT_TOMBSTONES)
+            || self.delta.override_count() > MAX_DELTA_OVERRIDES
+    }
+
+    // --- Accessors bridging Base and Delta ---
+
+    #[inline]
+    pub(super) fn name_str(&self, name: usize) -> &str {
+        let base_n = self.base.names_ends.len();
+        if name < base_n {
+            self.base.name_str(name)
+        } else {
+            self.delta.name_str(name - base_n)
+        }
+    }
+
+    #[inline]
+    fn name_len(&self, name: usize) -> usize {
+        let base_n = self.base.names_ends.len();
+        if name < base_n {
+            self.base.name_len(name)
+        } else {
+            self.delta.name_len(name - base_n)
+        }
+    }
+
+    #[inline]
+    pub(super) fn name_mask(&self, name: usize) -> u32 {
+        let base_n = self.base.names_ends.len();
+        if name < base_n {
+            self.base.names_masks.as_slice()[name]
+        } else {
+            self.delta.names_masks[name - base_n]
+        }
+    }
+
+    #[inline]
+    pub(super) fn name_head(&self, name: usize) -> u32 {
+        let base_n = self.base.names_ends.len();
+        if name < base_n {
+            if !self.delta.head_overrides.is_empty() {
+                if let Some(&head) = self.delta.head_overrides.get(&(name as u32)) {
+                    return head;
+                }
+            }
+            self.base.names_heads.as_slice()[name]
+        } else {
+            self.delta.names_heads[name - base_n]
+        }
+    }
+
+    #[inline]
+    fn set_name_head(&mut self, name: usize, head: u32) {
+        let base_n = self.base.names_ends.len();
+        if name < base_n {
+            self.delta.head_overrides.insert(name as u32, head);
+        } else {
+            self.delta.names_heads[name - base_n] = head;
+        }
+    }
+
+    #[inline]
+    fn variant_str(&self, variant: usize) -> &str {
+        let base_v = self.base.variants_ends.len();
+        if variant < base_v {
+            self.base.variant_str(variant)
+        } else {
+            self.delta.variant_str(variant - base_v)
+        }
+    }
+
+    #[inline]
+    fn variant_lower(&self, variant: usize) -> u32 {
+        let base_v = self.base.variants_ends.len();
+        if variant < base_v {
+            self.base.variants_lower.as_slice()[variant]
+        } else {
+            self.delta.variants_lower[variant - base_v]
+        }
+    }
+
+    #[inline]
+    pub(super) fn parent_of(&self, entry: usize) -> u32 {
+        let base_e = self.base.parent.len();
+        if entry < base_e {
+            if !self.delta.parent_overrides.is_empty() {
+                if let Some(&v) = self.delta.parent_overrides.get(&(entry as u32)) {
+                    return v;
+                }
+            }
+            self.base.parent.as_slice()[entry]
+        } else {
+            self.delta.parent[entry - base_e]
+        }
+    }
+
+    #[inline]
+    fn set_parent(&mut self, entry: usize, value: u32) {
+        let base_e = self.base.parent.len();
+        if entry < base_e {
+            self.delta.parent_overrides.insert(entry as u32, value);
+        } else {
+            self.delta.parent[entry - base_e] = value;
+        }
+    }
+
+    #[inline]
+    pub(super) fn display_of(&self, entry: usize) -> u32 {
+        let base_e = self.base.display.len();
+        if entry < base_e {
+            if !self.delta.display_overrides.is_empty() {
+                if let Some(&v) = self.delta.display_overrides.get(&(entry as u32)) {
+                    return v;
+                }
+            }
+            self.base.display.as_slice()[entry]
+        } else {
+            self.delta.display[entry - base_e]
+        }
+    }
+
+    #[inline]
+    fn set_display(&mut self, entry: usize, value: u32) {
+        let base_e = self.base.display.len();
+        if entry < base_e {
+            self.delta.display_overrides.insert(entry as u32, value);
+        } else {
+            self.delta.display[entry - base_e] = value;
+        }
+    }
+
+    #[inline]
+    pub(super) fn flags_of(&self, entry: usize) -> u16 {
+        let base_e = self.base.flags.len();
+        if entry < base_e {
+            if !self.delta.flags_overrides.is_empty() {
+                if let Some(&v) = self.delta.flags_overrides.get(&(entry as u32)) {
+                    return v;
+                }
+            }
+            self.base.flags.as_slice()[entry]
+        } else {
+            self.delta.flags[entry - base_e]
+        }
+    }
+
+    #[inline]
+    fn set_flags(&mut self, entry: usize, value: u16) {
+        let base_e = self.base.flags.len();
+        if entry < base_e {
+            self.delta.flags_overrides.insert(entry as u32, value);
+        } else {
+            self.delta.flags[entry - base_e] = value;
+        }
+    }
+
+    #[inline]
+    pub(super) fn seq_of(&self, entry: usize) -> u16 {
+        let base_e = self.base.seq.len();
+        if entry < base_e {
+            self.base.seq.as_slice()[entry]
+        } else {
+            self.delta.seq[entry - base_e]
+        }
+    }
+
+    #[inline]
+    pub(super) fn next_of(&self, entry: usize) -> u32 {
+        let base_e = self.base.next.len();
+        if entry < base_e {
+            if !self.delta.next_overrides.is_empty() {
+                if let Some(&v) = self.delta.next_overrides.get(&(entry as u32)) {
+                    return v;
+                }
+            }
+            self.base.next.as_slice()[entry]
+        } else {
+            self.delta.next[entry - base_e]
+        }
+    }
+
+    #[inline]
+    fn set_next(&mut self, entry: usize, value: u32) {
+        let base_e = self.base.next.len();
+        if entry < base_e {
+            self.delta.next_overrides.insert(entry as u32, value);
+        } else {
+            self.delta.next[entry - base_e] = value;
+        }
+    }
+
+    fn entry_of(&self, record: u64) -> Option<u32> {
+        if record >= MAX_RECORD {
+            return None;
+        }
+        let key = record as u32;
+        if !self.delta.record_overrides.is_empty() {
+            if let Some(&entry) = self.delta.record_overrides.get(&key) {
+                return (entry != NONE).then_some(entry);
+            }
+        }
+        let pos = self.base.record_keys.as_slice().binary_search(&key).ok()?;
+        let entry = self.base.record_vals.as_slice()[pos];
+        (entry != NONE).then_some(entry)
+    }
+
+    fn set_record(&mut self, record: u64, entry: u32) {
+        if record < MAX_RECORD {
+            self.delta.record_overrides.insert(record as u32, entry);
+        }
+    }
+
+    /// Merges sorted base records with `delta.record_overrides` for streaming snapshot writes.
+    pub(super) fn merged_records(&self) -> (Vec<u32>, Vec<u32>) {
+        let base_keys = self.base.record_keys.as_slice();
+        let base_vals = self.base.record_vals.as_slice();
+        let mut overrides: Vec<(u32, u32)> = self
+            .delta
+            .record_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        overrides.sort_unstable_by_key(|&(k, _)| k);
+        let cap = base_keys.len() + overrides.len();
+        let mut keys = Vec::with_capacity(cap);
+        let mut vals = Vec::with_capacity(cap);
+        let (mut bi, mut oi) = (0usize, 0usize);
+        while bi < base_keys.len() && oi < overrides.len() {
+            let bk = base_keys[bi];
+            let (ok, ov) = overrides[oi];
+            match bk.cmp(&ok) {
+                Ordering::Less => {
+                    if base_vals[bi] != NONE {
+                        keys.push(bk);
+                        vals.push(base_vals[bi]);
+                    }
+                    bi += 1;
+                }
+                Ordering::Equal => {
+                    if ov != NONE {
+                        keys.push(ok);
+                        vals.push(ov);
+                    }
+                    bi += 1;
+                    oi += 1;
+                }
+                Ordering::Greater => {
+                    if ov != NONE {
+                        keys.push(ok);
+                        vals.push(ov);
+                    }
+                    oi += 1;
+                }
+            }
+        }
+        while bi < base_keys.len() {
+            if base_vals[bi] != NONE {
+                keys.push(base_keys[bi]);
+                vals.push(base_vals[bi]);
+            }
+            bi += 1;
+        }
+        while oi < overrides.len() {
+            let (ok, ov) = overrides[oi];
+            if ov != NONE {
+                keys.push(ok);
+                vals.push(ov);
+            }
+            oi += 1;
+        }
+        (keys, vals)
+    }
+
+    fn display_name(&self, entry: usize) -> &str {
+        let display = self.display_of(entry);
+        debug_assert!(display != NONE, "the root entry has no name");
+        if display & VARIANT_TAG == 0 {
+            self.name_str(display as usize)
+        } else {
+            self.variant_str((display & !VARIANT_TAG) as usize)
+        }
+    }
+
+    fn display_len(&self, entry: usize) -> usize {
+        let display = self.display_of(entry);
+        debug_assert!(display != NONE, "the root entry has no name");
+        if display & VARIANT_TAG == 0 {
+            self.name_len(display as usize)
+        } else {
+            self.variant_str((display & !VARIANT_TAG) as usize).len()
+        }
+    }
+
+    fn lower_of(&self, entry: usize) -> u32 {
+        self.lower_of_display(self.display_of(entry))
+    }
+
+    fn lower_of_display(&self, display: u32) -> u32 {
+        debug_assert!(display != NONE, "the root entry has no name");
+        if display & VARIANT_TAG == 0 {
+            display
+        } else {
+            self.variant_lower((display & !VARIANT_TAG) as usize)
+        }
+    }
+
+    fn chain_alive(&self, mut entry: u32) -> bool {
+        let total = self.entries();
+        for _ in 0..MAX_DEPTH {
+            if entry as usize >= total {
+                return false;
+            }
+            let flags = self.flags_of(entry as usize);
+            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+                return false;
+            }
+            if flags & FLAG_ROOT != 0 {
+                return true;
+            }
+            entry = self.parent_of(entry as usize);
+            if entry == NONE {
+                return false;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn parent_alive(&self, entry: usize) -> bool {
+        if self.all_ancestors_live {
+            return true;
+        }
+        let parent = self.parent_of(entry);
+        parent != NONE && self.chain_alive(parent)
+    }
+
+    fn accepts(&self, entry: u32) -> bool {
+        self.flags_of(entry as usize) & FLAG_DIRECTORY != 0 && self.chain_alive(entry)
+    }
+
+    fn descends_from(&self, mut from: u32, ancestor: u32) -> bool {
+        for _ in 0..MAX_DEPTH {
+            if from == ancestor {
+                return true;
+            }
+            from = self.parent_of(from as usize);
+            if from == NONE {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn path_of(&self, entry: u32) -> String {
+        let mut chain: Vec<u32> = Vec::with_capacity(16);
+        let mut current = entry;
+        while current != NONE && chain.len() < MAX_DEPTH {
+            if self.flags_of(current as usize) & FLAG_ROOT != 0 {
+                break;
+            }
+            chain.push(current);
+            current = self.parent_of(current as usize);
+        }
+        let length = self.root_path.len()
+            + chain.iter().map(|&e| 1 + self.display_name(e as usize).len()).sum::<usize>();
+        let mut path = String::with_capacity(length);
+        path.push_str(&self.root_path);
+        for &e in chain.iter().rev() {
+            path.push('\\');
+            path.push_str(self.display_name(e as usize));
+        }
+        path
+    }
+
+    fn below_of(&self, dir: u32) -> u8 {
+        let mut path = self.path_of(dir);
+        path.push('\\');
+        (path_penalty(&path, "") / PENALTY_STEP) as u8
+    }
+
+    fn entry_flags(parent_below: u8, node: &FsNode, lower: &str) -> u16 {
+        let penalty = (i32::from(parent_below) * PENALTY_STEP).max(path_penalty("", lower));
+        let mut flags = (penalty / PENALTY_STEP) as u16 & FLAG_PENALTY_MASK;
+        if node.is_dir {
+            flags |= FLAG_DIRECTORY;
+            if node.excluded {
+                flags |= FLAG_EXCLUDED;
+            }
+        }
+        flags
+    }
+
+    pub(super) fn places_of(&self, entry: u32) -> u32 {
+        let mut depth = 0u32;
+        let mut length = 0u32;
+        let mut current = entry;
+        let mut base = 0;
+        for _ in 0..MAX_DEPTH {
+            if current == NONE {
+                break;
+            }
+            if self.flags_of(current as usize) & FLAG_ROOT != 0 {
+                base = self.root_places;
+                break;
+            }
+            depth += 1;
+            length += 1 + self.display_len(current as usize) as u32;
+            current = self.parent_of(current as usize);
+        }
+        let depth = ((base >> 16) + depth).min(0xffff);
+        let length = ((base & 0xffff) + length).min(0xffff);
+        depth << 16 | length
+    }
+
+    /// Interns a name into the sorted base (by binary search) or the small
+    /// delta pool (no resident base hash tables).
+    fn intern_delta_name(&mut self, name: &str, lower: &str) -> Option<(u32, u32)> {
+        let base_names = self.base.names_ends.len();
+        let lower_number = if let Some(existing) = self.base.find_name(lower) {
+            existing
+        } else if let Some(&existing) = self.delta.names_map.get(lower) {
+            existing
+        } else {
+            let end = u32::try_from(self.base.names_text.len() + self.delta.names_text.len() + lower.len()).ok()?;
+            let _ = end;
+            let local_end = u32::try_from(self.delta.names_text.len() + lower.len()).ok()?;
+            let number = u32::try_from(base_names + self.delta.names_ends.len())
+                .ok()
+                .filter(|&n| n < VARIANT_TAG)?;
+            self.delta.names_text.push_str(lower);
+            self.delta.names_ends.push(local_end);
+            self.delta.names_masks.push(char_mask(lower));
+            self.delta.names_heads.push(NONE);
+            self.delta.names_map.insert(lower.to_owned(), number);
+            number
+        };
+        if lower == name {
+            return Some((lower_number, lower_number));
+        }
+        let base_variants = self.base.variants_ends.len();
+        let variant = if let Some(&existing) = self.delta.variants_map.get(name) {
+            existing
+        } else {
+            let _ = u32::try_from(self.base.variants_text.len() + self.delta.variants_text.len() + name.len()).ok()?;
+            let local_end = u32::try_from(self.delta.variants_text.len() + name.len()).ok()?;
+            let number = u32::try_from(base_variants + self.delta.variants_ends.len())
+                .ok()
+                .filter(|&n| n < VARIANT_TAG)?;
+            self.delta.variants_text.push_str(name);
+            self.delta.variants_ends.push(local_end);
+            self.delta.variants_lower.push(lower_number);
+            self.delta.variants_map.insert(name.to_owned(), number);
+            number
+        };
+        Some((VARIANT_TAG | variant, lower_number))
+    }
+
+    fn push_entry(&mut self, node: &FsNode, parent: u32, parent_below: u8) -> Option<u32> {
+        let index = u32::try_from(self.entries()).ok().filter(|&i| i != NONE)?;
+        let lower = node.name.to_lowercase();
+        let (display, lower_number) = self.intern_delta_name(&node.name, &lower)?;
+        let flags = Self::entry_flags(parent_below, node, &lower);
+        self.delta.parent.push(parent);
+        self.delta.display.push(display);
+        self.delta.flags.push(flags);
+        self.delta.seq.push(node.seq);
+        self.delta.next.push(NONE);
+        self.link(lower_number, index);
+        self.set_record(node.record, index);
+        Some(index)
+    }
+
+    fn link(&mut self, name: u32, entry: u32) {
+        let head = self.name_head(name as usize);
+        self.set_next(entry as usize, head);
+        self.set_name_head(name as usize, entry);
+    }
+
+    fn unlink(&mut self, name: u32, entry: u32) {
+        let head = self.name_head(name as usize);
+        if head == entry {
+            let next = self.next_of(entry as usize);
+            self.set_name_head(name as usize, next);
+            return;
+        }
+        let mut current = head;
+        while current != NONE {
+            let following = self.next_of(current as usize);
+            if following == entry {
+                let after = self.next_of(entry as usize);
+                self.set_next(current as usize, after);
+                return;
+            }
+            current = following;
+        }
+    }
+
+    fn kill(&mut self, entry: u32) -> bool {
+        let flags = self.flags_of(entry as usize);
+        if flags & (FLAG_DEAD | FLAG_ROOT) == 0 {
+            self.set_flags(entry as usize, flags | FLAG_DEAD);
+            self.deleted += 1;
+            self.all_ancestors_live = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_one(&mut self, change: &FsChange) -> bool {
+        match change {
+            FsChange::Upsert(node) => self.upsert(node),
+            FsChange::Remove { record, seq } => match self.entry_of(*record) {
+                Some(entry) if self.seq_of(entry as usize) == *seq => self.kill(entry),
+                _ => false,
+            },
+        }
+    }
+
+    fn upsert(&mut self, node: &FsNode) -> bool {
+        if node.record >= MAX_RECORD || node.record == self.meta.root_record {
+            return false;
+        }
+        let existing = self.entry_of(node.record);
+        let parent = self
+            .entry_of(node.parent_record)
+            .filter(|&parent| node.parent_record != node.record && self.accepts(parent));
+        let Some(parent) = parent else {
+            return existing.is_some_and(|entry| self.kill(entry));
+        };
+        match existing {
+            Some(entry)
+                if self.seq_of(entry as usize) == node.seq
+                    && (self.flags_of(entry as usize) & FLAG_DIRECTORY != 0) == node.is_dir =>
+            {
+                self.update_in_place(entry, node, parent)
+            }
+            Some(entry) => {
+                self.kill(entry);
+                self.insert(node, parent);
+                true
+            }
+            None => {
+                self.insert(node, parent);
+                true
+            }
+        }
+    }
+
+    fn insert(&mut self, node: &FsNode, parent: u32) {
+        let below = self.below_of(parent);
+        self.push_entry(node, parent, below);
+    }
+
+    fn update_in_place(&mut self, entry: u32, node: &FsNode, parent: u32) -> bool {
+        let index = entry as usize;
+        let old_flags = self.flags_of(index);
+        let was_dead = old_flags & FLAG_DEAD != 0;
+        let excluded = node.is_dir && node.excluded;
+        let same_name = self.display_name(index) == node.name;
+        if !was_dead
+            && same_name
+            && self.parent_of(index) == parent
+            && (old_flags & FLAG_EXCLUDED != 0) == excluded
+        {
+            return false;
+        }
+        // A folder cannot move under itself.
+        if node.is_dir && self.parent_of(index) != parent && self.descends_from(parent, entry) {
+            return self.kill(entry);
+        }
+        let lower = node.name.to_lowercase();
+        let (display, lower_number) = if same_name {
+            let d = self.display_of(index);
+            (d, self.lower_of_display(d))
+        } else {
+            match self.intern_delta_name(&node.name, &lower) {
+                Some(pair) => pair,
+                None => {
+                    self.kill(entry);
+                    return true;
+                }
+            }
+        };
+        let old_lower = self.lower_of(index);
+        if old_lower != lower_number {
+            self.unlink(old_lower, entry);
+            self.link(lower_number, entry);
+        }
+        let below = self.below_of(parent);
+        let flags = Self::entry_flags(below, node, &lower);
+        self.set_display(index, display);
+        self.set_parent(index, parent);
+        self.set_flags(index, flags);
+        if excluded || parent as usize >= index {
+            self.all_ancestors_live = false;
+        }
+        if was_dead {
+            self.deleted -= 1;
+        }
+        true
+    }
+
+    fn build(id: u64, meta: VolumeMeta, nodes: impl IntoIterator<Item = FsNode>) -> Self {
+        let mut builder = SegmentBuilder::new(id, meta);
+        let mut below = vec![builder.root_below()];
+        let mut waiting: HashMap<u64, Vec<FsNode>> = HashMap::new();
+        let mut work = Vec::new();
+        for node in nodes {
+            work.push(node);
+            while let Some(node) = work.pop() {
+                if node.record >= MAX_RECORD
+                    || node.record == builder.meta.root_record
+                    || builder.entry_of(node.record).is_some()
+                {
+                    continue;
+                }
+                let Some(parent) = builder.entry_of(node.parent_record) else {
+                    waiting.entry(node.parent_record).or_default().push(node);
+                    continue;
+                };
+                if builder.flags[parent as usize] & (FLAG_DIRECTORY | FLAG_EXCLUDED)
+                    != FLAG_DIRECTORY
+                {
+                    continue;
+                }
+                let Some(index) = builder.push_entry(&node, parent, below[parent as usize]) else {
+                    continue;
+                };
+                below.push(if node.is_dir && !node.excluded {
+                    builder.below_of(index)
+                } else {
+                    0
+                });
+                if let Some(children) = waiting.remove(&node.record) {
+                    work.extend(children);
+                }
+            }
+        }
+        builder.finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileStore
+// ---------------------------------------------------------------------------
+
 #[derive(Default)]
 struct Inner {
     segs: Vec<Option<Segment>>,
+    /// Snapshot file currently memory-mapped by segments in this store, if any.
+    mapped_path: Option<PathBuf>,
 }
 
 impl Inner {
@@ -1259,19 +1990,17 @@ impl Inner {
         self.segs.iter().flatten()
     }
 
-    /// The segment of a hit: the hit came from it under the same lock.
     fn seg(&self, slot: VolumeSlot) -> &Segment {
         self.segment(slot).expect("a hit's segment is in the store")
     }
 }
 
-/// The in-memory file index (see the module comment). Share it as
-/// `Arc<FileStore>`.
 pub struct FileStore {
     inner: RwLock<Inner>,
     next_id: AtomicU64,
-    /// The store changed since the last `save`.
     dirty: AtomicBool,
+    /// Incremented on every mutation so streaming saves can detect concurrent writes.
+    mutation_seq: AtomicU64,
 }
 
 impl Default for FileStore {
@@ -1280,12 +2009,29 @@ impl Default for FileStore {
     }
 }
 
+fn replace_file_retry(temp: &Path, destination: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match crate::win32::replace_file(temp, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_err = error;
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 impl FileStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(Inner::default()),
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
+            mutation_seq: AtomicU64::new(0),
         }
     }
 
@@ -1301,6 +2047,10 @@ impl FileStore {
         self.next_id.fetch_add(1, AtomicOrdering::Relaxed)
     }
 
+    fn bump_mutation(&self) {
+        self.mutation_seq.fetch_add(1, AtomicOrdering::Release);
+    }
+
     pub fn volume_slot(&self, volume_id: &str) -> Option<VolumeSlot> {
         let inner = self.read();
         let slot = inner
@@ -1310,11 +2060,6 @@ impl FileStore {
         slot
     }
 
-    /// Builds a volume's entries in new arrays beside the live ones (searches
-    /// keep running) and swaps them in. Replaces any old entries of that
-    /// volume. `nodes` may come in any order: a node whose parent has not
-    /// come yet waits for it, and a node whose parent never comes is dropped.
-    /// A second node with the same record is dropped.
     pub fn replace_volume(
         &self,
         meta: VolumeMeta,
@@ -1324,10 +2069,6 @@ impl FileStore {
             .expect("a replace with no check always commits")
     }
 
-    /// `replace_volume`, with a check after the build: the new arrays are
-    /// swapped in only when `commit` returns true (for a walk that failed
-    /// while `nodes` was still being read, it returns false). Returns `None`
-    /// when the old entries stay.
     pub fn replace_volume_checked(
         &self,
         meta: VolumeMeta,
@@ -1355,9 +2096,9 @@ impl FileStore {
             let slot = VolumeSlot::try_from(slot).expect("fewer than 65536 volumes");
             segment.slot = slot;
             let old = inner.segs[usize::from(slot)].replace(segment);
+            self.bump_mutation();
             (slot, old)
         };
-        // The old arrays are large: free them outside the lock.
         drop(old);
         self.dirty.store(true, AtomicOrdering::Release);
         Some(slot)
@@ -1369,7 +2110,11 @@ impl FileStore {
             let slot = inner.segs.iter().position(|held| {
                 held.as_ref().is_some_and(|held| held.meta.volume_id == volume_id)
             });
-            slot.and_then(|slot| inner.segs[slot].take())
+            let removed = slot.and_then(|slot| inner.segs[slot].take());
+            if removed.is_some() {
+                self.bump_mutation();
+            }
+            removed
         };
         if old.is_some() {
             self.dirty.store(true, AtomicOrdering::Release);
@@ -1377,20 +2122,10 @@ impl FileStore {
         drop(old);
     }
 
-    /// Applies journal or walk changes in order. An upsert inserts, or moves
-    /// and renames in place (children keep their parent). An upsert whose
-    /// parent record is unknown, dead or excluded is a remove. A remove of a
-    /// folder marks it dead; its descendants are dead by ancestry. A remove
-    /// whose `seq` is not the stored one is stale and does nothing; an upsert
-    /// with another `seq` replaces the entry (the record was reused).
-    /// Returns true when an entry changed. A compaction that the changes
-    /// start does not count: it changes no entry that a search can return.
     pub fn apply(&self, slot: VolumeSlot, changes: &[FsChange]) -> bool {
         self.apply_inner(slot, changes, None)
     }
 
-    /// `apply`, and the journal checkpoint that the changes reach, in one
-    /// step: a `save` never sees one without the other.
     pub fn apply_and_checkpoint(
         &self,
         slot: VolumeSlot,
@@ -1418,10 +2153,11 @@ impl FileStore {
                 segment.meta.journal_id = journal_id;
                 segment.meta.next_usn = next_usn;
             }
+            if changed || checkpoint.is_some() {
+                self.bump_mutation();
+            }
             (segment.has_many_tombstones(), changed)
         };
-        // A batch with no effect (records of excluded folders) leaves the
-        // store clean: only the checkpoint moved.
         if changed {
             self.dirty.store(true, AtomicOrdering::Release);
         }
@@ -1431,9 +2167,6 @@ impl FileStore {
         changed
     }
 
-    /// True when `record` is a live, non-excluded folder, or the volume root.
-    /// The journal reader uses it to skip the records in excluded or unknown
-    /// folders before it opens any file.
     pub fn accepts_children(&self, slot: VolumeSlot, record: u64) -> bool {
         let inner = self.read();
         let Some(segment) = inner.segment(slot) else {
@@ -1442,16 +2175,13 @@ impl FileStore {
         segment.entry_of(record).is_some_and(|entry| segment.accepts(entry))
     }
 
-    /// Every entry that a search can return whose display path starts with
-    /// `prefix` (compare in lowercase), with its folder flag. A full scan:
-    /// for checks and probes, never for a search.
     pub fn paths_below(&self, prefix: &str) -> Vec<(String, bool)> {
         let prefix = prefix.to_lowercase();
         let inner = self.read();
         let mut paths = Vec::new();
         for segment in inner.segments() {
-            for entry in 1..segment.parent.len() {
-                let flags = segment.flags[entry];
+            for entry in 1..segment.entries() {
+                let flags = segment.flags_of(entry);
                 if flags & (FLAG_DEAD | FLAG_ROOT | FLAG_EXCLUDED) != 0 || !segment.parent_alive(entry) {
                     continue;
                 }
@@ -1464,7 +2194,6 @@ impl FileStore {
         paths
     }
 
-    /// The display path of a live, non-excluded folder, or `None`.
     pub fn folder_path(&self, slot: VolumeSlot, record: u64) -> Option<String> {
         let inner = self.read();
         let segment = inner.segment(slot)?;
@@ -1472,14 +2201,11 @@ impl FileStore {
         Some(segment.path_of(entry))
     }
 
-    /// Moves the journal checkpoint forward over records that changed
-    /// nothing (the read skips them). It does not make the store dirty: a
-    /// snapshot of unchanged entries is not worth a write, but the next
-    /// `save` keeps the newer checkpoint.
     pub fn advance_checkpoint(&self, slot: VolumeSlot, journal_id: u64, next_usn: i64) {
         if let Some(segment) = self.write().segment_mut(slot) {
             segment.meta.journal_id = journal_id;
             segment.meta.next_usn = next_usn;
+            self.bump_mutation();
         }
     }
 
@@ -1487,6 +2213,7 @@ impl FileStore {
         if let Some(segment) = self.write().segment_mut(slot) {
             segment.meta.journal_id = journal_id;
             segment.meta.next_usn = next_usn;
+            self.bump_mutation();
             self.dirty.store(true, AtomicOrdering::Release);
         }
     }
@@ -1495,46 +2222,197 @@ impl FileStore {
         self.read().segments().map(|segment| segment.meta.clone()).collect()
     }
 
-    /// Entries of the volume that a search can return, without the entries
-    /// below a removed folder that no search or compaction has found yet.
     pub fn live_count(&self, slot: VolumeSlot) -> u64 {
         self.read().segment(slot).map_or(0, Segment::live)
     }
 
-    /// Bytes the arrays, names and tables of every volume hold (their
-    /// capacity, not their length).
+    /// Private heap bytes held by the store (owned base buffers + live deltas).
+    /// Zero for a clean memory-mapped snapshot.
     pub fn memory_bytes(&self) -> usize {
-        self.read().segments().map(Segment::memory_bytes).sum()
+        self.read().segments().map(Segment::heap_bytes).sum()
     }
 
-    /// True when the store changed since the last `save`.
+    /// File-backed memory-mapped bytes held by the store.
+    pub fn mapped_bytes(&self) -> usize {
+        self.read().segments().map(Segment::mapped_bytes).sum()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(AtomicOrdering::Acquire)
     }
 
-    /// Writes the snapshot file (see `snapshot.rs`). Returns its size. The
-    /// read lock is held only while the bytes are made in memory: the disk
-    /// write runs with no lock, so a waiting writer does not block searches.
+    /// Streams the snapshot to `<path>.tmp` and atomically replaces `path`.
+    /// If this store already maps `path`, releases and re-maps it cleanly.
     pub fn save(&self, path: &Path) -> Result<u64, String> {
-        // A change during the write sets the flag again.
-        self.dirty.store(false, AtomicOrdering::Release);
-        let bytes = {
-            let inner = self.read();
-            let segments = inner.segments().collect::<Vec<_>>();
-            super::snapshot::serialize(&segments)
-        };
-        let result = bytes.and_then(|bytes| super::snapshot::write_file(path, &bytes));
-        if result.is_err() {
-            self.dirty.store(true, AtomicOrdering::Release);
-        }
-        result
+        self.save_inner(path, false)
     }
 
-    /// Reads a snapshot file. Any problem (a bad checksum, a truncated file,
-    /// an unknown version, an index out of range) is an error: the caller
-    /// builds the store again.
+    /// Streams the snapshot to `<path>.tmp`, atomically replaces `path`, and
+    /// switches all segments to zero-copy memory-mapped backing so private heap
+    /// RAM drops to ~0 MiB even immediately after an initial walk.
+    pub fn save_and_map(&self, path: &Path) -> Result<u64, String> {
+        self.save_inner(path, true)
+    }
+
+    fn save_inner(&self, path: &Path, remap: bool) -> Result<u64, String> {
+        self.dirty.store(false, AtomicOrdering::Release);
+        let temp = crate::win32::unique_temp_path(path);
+
+        for attempt in 0..3 {
+            let seq_before = self.mutation_seq.load(AtomicOrdering::Acquire);
+            let (written, mapped_same) = {
+                let inner = self.read();
+                let segments: Vec<&Segment> = inner.segments().collect();
+                let written = super::snapshot::write_stream(&temp, &segments);
+                let same = inner.mapped_path.as_deref() == Some(path);
+                (written, same)
+            };
+            let mut bytes = match written {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temp);
+                    self.dirty.store(true, AtomicOrdering::Release);
+                    return Err(error);
+                }
+            };
+
+            let need_swap = remap || mapped_same;
+            if !need_swap {
+                return match replace_file_retry(&temp, path) {
+                    Ok(()) => Ok(bytes),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp);
+                        self.dirty.store(true, AtomicOrdering::Release);
+                        Err(error)
+                    }
+                };
+            }
+
+            // Re-mapping or overwriting our own mapped file: briefly take the
+            // write lock so Windows releases the old mapping before MoveFileExW.
+            let mut inner = self.write();
+            if self.mutation_seq.load(AtomicOrdering::Acquire) != seq_before {
+                if attempt < 2 {
+                    drop(inner);
+                    continue;
+                }
+                // Final attempt under write lock so continuous USN traffic cannot starve a save.
+                let segments: Vec<&Segment> = inner.segments().collect();
+                bytes = match super::snapshot::write_stream(&temp, &segments) {
+                    Ok(written_bytes) => written_bytes,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp);
+                        self.dirty.store(true, AtomicOrdering::Release);
+                        return Err(error);
+                    }
+                };
+            }
+
+            let meta_slots: Vec<(VolumeSlot, usize, bool)> = inner
+                .segments()
+                .map(|seg| (seg.slot, seg.deleted, seg.all_ancestors_live))
+                .collect();
+            let old_segs = std::mem::take(&mut inner.segs);
+            let old_mapped_path = inner.mapped_path.take();
+            // Drop old Mmap handles so Windows allows replacing `path`.
+            drop(old_segs);
+
+            match replace_file_retry(&temp, path) {
+                Ok(()) => match super::snapshot::read_trusted(path) {
+                    Ok(fresh_segments) => {
+                        self.install_remapped(&mut inner, fresh_segments, &meta_slots, path.to_path_buf());
+                        return Ok(bytes);
+                    }
+                    Err(error) => {
+                        self.dirty.store(true, AtomicOrdering::Release);
+                        return Err(error);
+                    }
+                },
+                Err(error) => {
+                    // Restore segments from the valid unique temp file (or old path) so the
+                    // live store is never left empty if rename fails.
+                    let restored = match super::snapshot::read_trusted(&temp) {
+                        Ok(segs) => Ok((segs, temp)),
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&temp);
+                            match old_mapped_path {
+                                Some(old_path) => super::snapshot::read_trusted(&old_path)
+                                    .map(|segs| (segs, old_path)),
+                                None => Err("no backup".to_string()),
+                            }
+                        }
+                    };
+                    if let Ok((fresh_segments, restored_path)) = restored {
+                        self.install_remapped(&mut inner, fresh_segments, &meta_slots, restored_path);
+                    }
+                    self.dirty.store(true, AtomicOrdering::Release);
+                    return Err(error);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temp);
+        self.dirty.store(true, AtomicOrdering::Release);
+        Err("save interrupted by concurrent updates".into())
+    }
+
+    fn install_remapped(
+        &self,
+        inner: &mut Inner,
+        fresh_segments: Vec<Segment>,
+        meta_slots: &[(VolumeSlot, usize, bool)],
+        mapped_path: PathBuf,
+    ) {
+        let max_slot = meta_slots
+            .iter()
+            .map(|&(s, _, _)| usize::from(s) + 1)
+            .max()
+            .unwrap_or(0);
+        inner.segs.resize_with(max_slot, || None);
+        for (mut seg, &(slot, deleted, all_ancestors_live)) in
+            fresh_segments.into_iter().zip(meta_slots)
+        {
+            seg.slot = slot;
+            // Fresh id invalidates any concurrent compaction whose base arrays and `log` no longer match.
+            seg.id = self.new_id();
+            seg.deleted = deleted;
+            seg.all_ancestors_live = all_ancestors_live;
+            inner.segs[usize::from(slot)] = Some(seg);
+        }
+        inner.mapped_path = Some(mapped_path);
+        self.bump_mutation();
+    }
+
+    /// Maps and fully verifies a v6 snapshot file with zero heap copies of the base arrays.
     pub fn load(path: &Path) -> Result<FileStore, String> {
         let segments = super::snapshot::read(path)?;
+        Self::from_loaded_segments(path, segments)
+    }
+
+    /// Sub-millisecond cold startup load: validates header, volume count,
+    /// metadata, `len_offsets`, section alignment/bounds, and trailer without
+    /// faulting payload pages. Pair with asynchronous `verify_snapshot`.
+    pub fn load_fast(path: &Path) -> Result<FileStore, String> {
+        let segments = super::snapshot::read_fast(path)?;
+        Self::from_loaded_segments(path, segments)
+    }
+
+    /// Runs full parallel CRC32C, UTF-8, and structural verification on `path`
+    /// using a temporary mapping that is immediately unmapped on return.
+    pub fn verify_snapshot(path: &Path) -> Result<(), String> {
+        super::snapshot::verify_file(path)
+    }
+
+    /// Marks every currently mapped segment's text pools as UTF-8 verified
+    /// after an asynchronous `verify_snapshot` succeeds.
+    pub fn mark_verified(&self) {
+        let inner = self.read();
+        for segment in inner.segments() {
+            segment.base.names_text.mark_verified();
+            segment.base.variants_text.mark_verified();
+        }
+    }
+
+    fn from_loaded_segments(path: &Path, segments: Vec<Segment>) -> Result<FileStore, String> {
         let store = FileStore::new();
         {
             let mut inner = store.write();
@@ -1544,12 +2422,11 @@ impl FileStore {
                     .map_err(|_| "too many volumes".to_string())?;
                 inner.segs.push(Some(segment));
             }
+            inner.mapped_path = Some(path.to_path_buf());
         }
         Ok(store)
     }
 
-    /// Fallback candidates for a query, best first. `typos` is false when
-    /// another source has a strong match.
     pub fn candidates(
         &self,
         query: &NameQuery<'_>,
@@ -1560,12 +2437,11 @@ impl FileStore {
         let wanted = (limit * CANDIDATES_PER_RESULT).max(MIN_CANDIDATES);
         let inner = self.read();
         let mut hits = inner.top_hits(query, wanted, is_cancelled);
-        // No strong match: add typo matches, and rank every close name (typo
-        // or scattered subsequence) above the rest.
         if typos && query.wants_typos() && !inner.has_strong_hit(&hits, query) && !is_cancelled() {
             let mut closeness = Closeness::new(query);
             for hit in &mut hits {
-                if let Some(rank) = inner.close_name_rank(inner.seg(hit.seg), hit.name as usize, &mut closeness)
+                if let Some(rank) =
+                    inner.close_name_rank(inner.seg(hit.seg), hit.name as usize, &mut closeness)
                 {
                     *hit = Hit {
                         score: inner.close_entry_rank(rank, inner.seg(hit.seg), hit.index as usize),
@@ -1574,7 +2450,7 @@ impl FileStore {
                     };
                 }
             }
-            let typo_hits = inner.typo_hits(query, MAX_TYPO_HITS, &hits, &mut closeness);
+            let typo_hits = inner.typo_hits(query, MAX_TYPO_HITS, &hits, is_cancelled);
             hits.extend(typo_hits);
             inner.rank(&mut hits, wanted);
         }
@@ -1593,13 +2469,6 @@ impl FileStore {
         found
     }
 
-    /// Builds new arrays without the dead entries and without the entries
-    /// below a dead or excluded folder, recomputes their penalty
-    /// from the chains, and swaps them in. Searches run during the build (it
-    /// holds the read lock in slices). Compacts every volume that has
-    /// tombstones. Returns `None` when there was nothing to do.
-    ///
-    /// `apply` calls this itself when the tombstones pass `COMPACT_SHARE`.
     pub fn compact(&self) -> Option<Compaction> {
         let slots = self
             .read()
@@ -1627,18 +2496,18 @@ impl FileStore {
         let build = started.elapsed();
         let kept = fresh.entries() - 1;
         let (locked, old) = self.compact_finish(slot, begun.id, fresh)?;
-        // The old arrays are large: free them outside the lock.
         drop(old);
         self.dirty.store(true, AtomicOrdering::Release);
         Some(Compaction { dropped, kept, build, locked })
     }
 
-    /// Starts the log of the changes that come during the build.
     fn compact_begin(&self, slot: VolumeSlot) -> Option<CompactionStart> {
         let mut inner = self.write();
         let segment = inner.segment_mut(slot)?;
         if segment.log.is_some()
-            || (segment.deleted == 0 && segment.hidden_seen.load(AtomicOrdering::Relaxed) == 0)
+            || (segment.deleted == 0
+                && segment.hidden_seen.load(AtomicOrdering::Relaxed) == 0
+                && segment.delta.is_empty())
         {
             return None;
         }
@@ -1646,7 +2515,7 @@ impl FileStore {
         Some(CompactionStart {
             id: segment.id,
             entries: segment.entries(),
-            records: segment.by_record.len(),
+            base_records: segment.base.record_keys.len(),
         })
     }
 
@@ -1656,30 +2525,20 @@ impl FileStore {
         }
     }
 
-    /// Runs `read` on the segment under a read lock, or returns `None` when a
-    /// `replace_volume` or `remove_volume` replaced it.
     fn with_segment<R>(&self, slot: VolumeSlot, id: u64, read: impl FnOnce(&Segment) -> R) -> Option<R> {
         let inner = self.read();
         let segment = inner.segment(slot).filter(|s| s.id == id)?;
         Some(read(segment))
     }
 
-    /// The new arrays, and the number of entries they leave out. The build
-    /// copies slices of entries under one read lock each. What changes in
-    /// between is safe: the swap replays the logged changes on the new arrays
-    /// (each change is idempotent), and the entries that a change appended
-    /// lie above `start.entries`.
     fn compact_build(&self, slot: VolumeSlot, start: &CompactionStart) -> Option<(Segment, usize)> {
-        let (id, entries, records) = (start.id, start.entries, start.records);
+        let (id, entries, base_records) = (start.id, start.entries, start.base_records);
         let slices = |count: usize| {
             (0..count)
                 .step_by(COMPACT_SLICE)
                 .map(move |from| from..(from + COMPACT_SLICE).min(count))
         };
 
-        // The entries that stay: live, below live folders that are not
-        // excluded. A parent that came after the start is unknown: the
-        // entry stays and the log gives it its parent.
         let mut state = vec![0u8; entries];
         state[0] = 1;
         let mut stack = Vec::new();
@@ -1703,16 +2562,13 @@ impl FileStore {
         let kept = count as usize;
 
         let meta = self.with_segment(slot, id, |segment| segment.meta.clone())?;
-        let mut fresh = Segment::new(self.new_id(), meta);
+        let mut fresh = SegmentBuilder::new(self.new_id(), meta);
         fresh.parent.reserve_exact(kept);
         fresh.display.reserve_exact(kept);
         fresh.flags.reserve_exact(kept);
         fresh.seq.reserve_exact(kept);
         fresh.next.reserve_exact(kept);
-        // Names and case variants are copied once each, by text, into the new
-        // pools: only the ones that a kept entry uses. The maps go from an old
-        // lowercase name number and an old variant number to the new
-        // `display` value.
+
         let mut plain_map: Vec<u32> = Vec::new();
         let mut variant_map: Vec<u32> = Vec::new();
         for range in slices(entries) {
@@ -1721,7 +2577,7 @@ impl FileStore {
                     if entry == 0 || state[entry] != 1 {
                         continue;
                     }
-                    let old_display = segment.display[entry];
+                    let old_display = segment.display_of(entry);
                     let (map, number) = if old_display & VARIANT_TAG == 0 {
                         (&mut plain_map, old_display as usize)
                     } else {
@@ -1732,25 +2588,24 @@ impl FileStore {
                     }
                     if map[number] == NONE {
                         let exact = segment.display_name(entry);
-                        let lower = segment.names.name(segment.lower_of(entry) as usize);
+                        let lower = segment.name_str(segment.lower_of(entry) as usize);
                         map[number] = fresh.intern_name(exact, lower)?.0;
                     }
                     let display = map[number];
-                    let parent = segment.parent[entry];
+                    let parent = segment.parent_of(entry);
                     let parent = if parent == NONE || parent as usize >= entries {
                         NONE
                     } else {
                         new_index[parent as usize]
                     };
-                    let flags = segment.flags[entry];
+                    let flags = segment.flags_of(entry);
                     let index = fresh.parent.len() as u32;
                     fresh.parent.push(parent);
                     fresh.display.push(display);
                     fresh.flags.push(flags);
-                    fresh.seq.push(segment.seq[entry]);
+                    fresh.seq.push(segment.seq_of(entry));
                     fresh.next.push(NONE);
                     if flags & FLAG_DEAD != 0 {
-                        // Died after the decision: the log kills it too.
                         fresh.deleted += 1;
                     }
                     fresh.link(fresh.lower_of_display(display), index);
@@ -1758,25 +2613,42 @@ impl FileStore {
                 Some(())
             })??;
         }
-        fresh.by_record = vec![NONE; records];
-        for range in slices(records) {
+
+        // Preserve live record mappings from both base and delta overrides.
+        for range in slices(base_records) {
             self.with_segment(slot, id, |segment| {
-                for record in range {
-                    let old = segment.by_record.get(record).copied().unwrap_or(NONE);
+                let keys = segment.base.record_keys.as_slice();
+                let vals = segment.base.record_vals.as_slice();
+                for pos in range {
+                    let rec = keys[pos];
+                    if segment.delta.record_overrides.contains_key(&rec) {
+                        continue;
+                    }
+                    let old = vals[pos];
                     if old != NONE && (old as usize) < entries {
-                        fresh.by_record[record] = new_index[old as usize];
+                        let mapped = new_index[old as usize];
+                        if mapped != NONE {
+                            fresh.set_record(u64::from(rec), mapped);
+                        }
                     }
                 }
             })?;
         }
+        self.with_segment(slot, id, |segment| {
+            for (&rec, &old) in &segment.delta.record_overrides {
+                if old != NONE && (old as usize) < entries {
+                    let mapped = new_index[old as usize];
+                    if mapped != NONE {
+                        fresh.set_record(u64::from(rec), mapped);
+                    }
+                }
+            }
+        })?;
+
         fresh.recompute_penalties();
-        fresh.shrink();
-        Some((fresh, entries - kept))
+        Some((fresh.finish(), entries - kept))
     }
 
-    /// Swaps the new arrays in. The changes applied since the build began
-    /// are replayed on them. Returns how long the swap held the write lock,
-    /// and the old segment.
     fn compact_finish(
         &self,
         slot: VolumeSlot,
@@ -1787,27 +2659,23 @@ impl FileStore {
         let mut inner = self.write();
         let live = inner.segment_mut(slot).filter(|s| s.id == id)?;
         let log = live.log.take().unwrap_or_default();
-        // The checkpoint of the live segment is the newest.
         fresh.meta = live.meta.clone();
         fresh.slot = slot;
         for change in &log {
             fresh.apply_one(change);
         }
         let old = std::mem::replace(live, fresh);
+        self.bump_mutation();
         Some((locked_at.elapsed(), old))
     }
 }
 
-/// What a compaction needs to know about the live arrays when it starts.
 struct CompactionStart {
     id: u64,
     entries: usize,
-    records: usize,
+    base_records: usize,
 }
 
-/// Sets `state` (1 stays, 2 goes) of `start` and of the ancestors that it
-/// had to look at. An entry stays when it is live and its parent stays and is
-/// not excluded.
 fn decide_kept(
     segment: &Segment,
     start: usize,
@@ -1822,20 +2690,19 @@ fn decide_kept(
             0 => {}
             known => break known,
         }
-        if segment.flags[current] & FLAG_DEAD != 0 {
+        if segment.flags_of(current) & FLAG_DEAD != 0 {
             state[current] = 2;
             break 2;
         }
         stack.push(current);
-        let parent = segment.parent[current];
+        let parent = segment.parent_of(current);
         if parent == NONE || stack.len() > MAX_DEPTH {
             break 2;
         }
-        // A parent that came after the start: the log tells where it is.
         if parent as usize >= entries {
             break 1;
         }
-        if segment.flags[parent as usize] & FLAG_EXCLUDED != 0 {
+        if segment.flags_of(parent as usize) & FLAG_EXCLUDED != 0 {
             break 2;
         }
         current = parent as usize;
@@ -1846,49 +2713,50 @@ fn decide_kept(
 }
 
 impl Segment {
-    /// The result row of a hit.
     fn candidate(&self, hit: &Hit) -> CandidateEntry {
         let entry = hit.index as usize;
-        let is_directory = self.flags[entry] & FLAG_DIRECTORY != 0;
+        let is_directory = self.flags_of(entry) & FLAG_DIRECTORY != 0;
         CandidateEntry {
-            // The slot in the high half keeps the numbers of two volumes apart.
             id: i64::from(self.slot) << 32 | i64::from(hit.index),
             display_path: self.path_of(hit.index),
-            lower_name: self.names.name(hit.name as usize).to_string(),
+            lower_name: self.name_str(hit.name as usize).to_string(),
             is_directory,
         }
     }
 }
 
 impl Inner {
-    /// The final sort in `search::search_with_generation` (score, name
-    /// length, name, path depth, path length), with the entry number as the
-    /// last tie break so the selection is deterministic.
     fn compare(&self, left: &Hit, right: &Hit) -> Ordering {
         self.compare_names(left, right)
             .then_with(|| self.places(left).cmp(&self.places(right)))
             .then_with(|| (left.seg, left.index).cmp(&(right.seg, right.index)))
     }
 
-    /// `compare` without the places and the entry number: the order of the
-    /// score and the name.
     fn compare_names(&self, left: &Hit, right: &Hit) -> Ordering {
         right.score.cmp(&left.score).then_with(|| {
-            // One number per distinct name in a segment: equal numbers,
-            // equal names.
-            if left.seg == right.seg && left.name == right.name {
-                return Ordering::Equal;
+            if left.seg == right.seg {
+                if left.name == right.name {
+                    return Ordering::Equal;
+                }
+                let seg = self.seg(left.seg);
+                let base_n = seg.base.names_ends.len() as u32;
+                if left.name < base_n && right.name < base_n {
+                    // `Base` names are sorted strictly ascending by `(byte_len, lex)`.
+                    return left.name.cmp(&right.name);
+                }
+                let left_name = seg.name_str(left.name as usize);
+                let right_name = seg.name_str(right.name as usize);
+                return left_name
+                    .len()
+                    .cmp(&right_name.len())
+                    .then_with(|| left_name.cmp(right_name));
             }
-            let left_name = self.seg(left.seg).names.name(left.name as usize);
-            let right_name = self.seg(right.seg).names.name(right.name as usize);
-            left_name
-                .len()
-                .cmp(&right_name.len())
-                .then_with(|| left_name.cmp(right_name))
+            let left_name = self.seg(left.seg).name_str(left.name as usize);
+            let right_name = self.seg(right.seg).name_str(right.name as usize);
+            left_name.len().cmp(&right_name.len()).then_with(|| left_name.cmp(right_name))
         })
     }
 
-    /// The places of a hit: the kept value, or a walk of the parent chain.
     fn places(&self, hit: &Hit) -> u32 {
         if hit.places == NO_PLACES {
             self.seg(hit.seg).places_of(hit.index)
@@ -1897,16 +2765,12 @@ impl Inner {
         }
     }
 
-    /// Keeps the value of the places in the hit, so a hit that ties many
-    /// times walks its parent chain once.
     fn fill_places(&self, hit: &mut Hit) {
         if hit.places == NO_PLACES {
             hit.places = self.seg(hit.seg).places_of(hit.index);
         }
     }
 
-    /// Keeps the `wanted` best hits (not sorted). Only the hits that tie with
-    /// the last kept hit on score and name need their places.
     fn keep_best(&self, hits: &mut Vec<Hit>, wanted: usize) {
         if hits.len() <= wanted {
             return;
@@ -1926,8 +2790,6 @@ impl Inner {
         hits.truncate(wanted);
     }
 
-    /// Keeps the `wanted` best hits and sorts them. The places are computed
-    /// only for hits that tie with a neighbour on score and name.
     fn rank(&self, hits: &mut Vec<Hit>, wanted: usize) {
         self.keep_best(hits, wanted);
         hits.sort_unstable_by(|a, b| self.compare_names(a, b));
@@ -1948,30 +2810,35 @@ impl Inner {
     ) -> Vec<Hit> {
         let mut hits = Vec::new();
         for segment in self.segments() {
-            let total = segment.names.len();
-            let threads = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-                .min(MAX_SCAN_THREADS)
-                .min(total.div_ceil(MIN_ROWS_PER_THREAD))
+            let base_total = segment.base.names_ends.len();
+            let start = segment.base.len_offsets[query.min_name_bytes.min(256)] as usize;
+            let span = base_total.saturating_sub(start);
+            let shared_floor = AtomicU64::new(pack_floor(i32::MIN, u32::MAX));
+            let threads = scan_threads()
+                .min(span.div_ceil(MIN_ROWS_PER_THREAD))
                 .max(1);
-            let chunk = total.div_ceil(threads).max(1);
-            let mut found = if threads == 1 {
-                self.scan(segment, 0..total, query, wanted, is_cancelled)
+            let mut found = if span == 0 {
+                Vec::new()
+            } else if threads == 1 {
+                self.scan_base(segment, start..base_total, query, wanted, &shared_floor, is_cancelled)
             } else {
-                std::thread::scope(|scope| {
-                    let workers = (0..threads)
-                        .map(|thread| {
-                            let range = thread * chunk..((thread + 1) * chunk).min(total);
-                            scope.spawn(move || self.scan(segment, range, query, wanted, is_cancelled))
-                        })
-                        .collect::<Vec<_>>();
-                    workers
-                        .into_iter()
-                        .flat_map(|worker| worker.join().unwrap_or_default())
-                        .collect::<Vec<_>>()
-                })
+                let chunk = span.div_ceil(threads).max(1);
+                (0..threads)
+                    .into_par_iter()
+                    .flat_map_iter(|worker| {
+                        let lo = start + worker * chunk;
+                        let hi = (lo + chunk).min(base_total);
+                        if lo < hi {
+                            self.scan_base(segment, lo..hi, query, wanted, &shared_floor, is_cancelled)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
             };
+            if !segment.delta.names_ends.is_empty() && !is_cancelled() {
+                found.extend(self.scan_delta(segment, query, wanted, is_cancelled));
+            }
             self.keep_best(&mut found, wanted);
             hits.extend(found);
         }
@@ -1979,72 +2846,202 @@ impl Inner {
         hits
     }
 
-    /// Scans the names in `range` (name numbers) and expands each admitted
-    /// name to its live, shown entries.
-    fn scan(
+    /// Scans sorted immutable base slices with exact `(score, name)` cutoff
+    /// pruning shared across workers.
+    fn scan_base(
         &self,
         segment: &Segment,
         range: std::ops::Range<usize>,
         query: &NameQuery<'_>,
         wanted: usize,
+        shared_floor: &AtomicU64,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Hit> {
+        let masks = segment.base.names_masks.as_slice();
+        let ends = segment.base.names_ends.as_slice();
+        let names_text = &segment.base.names_text;
+        let query_mask = query.mask;
+
         let mut hits = Vec::new();
-        // The score of the worst hit that `keep_best` kept. `wanted` hits
-        // beat it, so an entry with a lower score cannot reach the top.
-        let mut floor = i32::MIN;
-        // Entries below a dead or excluded folder that this scan met.
+        let mut floor_score = i32::MIN;
+        let mut floor_name = u32::MAX;
         let mut hidden = 0usize;
-        for name in range {
-            if name % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
+        let mut cursor = range.start;
+
+        while cursor < range.end {
+            if is_cancelled() {
                 return Vec::new();
             }
-            // Every admission rule and scorer tier needs every query
-            // character in the name, so the mask test is a necessary
-            // condition that rejects most names in one instruction.
-            if segment.names.masks[name] & query.mask != query.mask {
+            let block_end = range.end.min(cursor + CANCEL_CHECK_INTERVAL);
+            let mut i = cursor;
+            while i < block_end {
+                let chunk_end = (i + 16).min(block_end);
+                if chunk_end - i == 16 {
+                    let mut any = false;
+                    for &m in &masks[i..i + 16] {
+                        any |= m & query_mask == query_mask;
+                    }
+                    if !any {
+                        i = chunk_end;
+                        continue;
+                    }
+                }
+                let global = shared_floor.load(AtomicOrdering::Relaxed);
+                if global != 0 {
+                    let (gs, gn) = unpack_floor(global);
+                    if gs > floor_score || (gs == floor_score && gn < floor_name) {
+                        floor_score = gs;
+                        floor_name = gn;
+                    }
+                }
+                for name in i..chunk_end {
+                    if masks[name] & query_mask != query_mask {
+                        continue;
+                    }
+                    let start = if name == 0 { 0 } else { ends[name - 1] as usize };
+                    let text = names_text.slice(start, ends[name] as usize);
+                    let Some(base_score) = query.base_score(text) else {
+                        continue;
+                    };
+                    let name_u32 = name as u32;
+                    if pruned_by_floor(base_score + DIRECTORY_BONUS, name_u32, floor_score, floor_name) {
+                        continue;
+                    }
+                    self.expand_base_name(
+                        segment,
+                        name,
+                        base_score,
+                        wanted,
+                        &mut hits,
+                        &mut floor_score,
+                        &mut floor_name,
+                        shared_floor,
+                        &mut hidden,
+                    );
+                }
+                i = chunk_end;
+            }
+            cursor = block_end;
+        }
+
+        if hidden > 0 {
+            segment.hidden_seen.fetch_add(hidden, AtomicOrdering::Relaxed);
+        }
+        hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_base_name(
+        &self,
+        segment: &Segment,
+        name: usize,
+        base_score: i32,
+        wanted: usize,
+        hits: &mut Vec<Hit>,
+        floor_score: &mut i32,
+        floor_name: &mut u32,
+        shared_floor: &AtomicU64,
+        hidden: &mut usize,
+    ) {
+        let name_u32 = name as u32;
+        let total_entries = segment.entries();
+        let mut entry = segment.name_head(name);
+        while entry != NONE {
+            let current = entry as usize;
+            if current >= total_entries {
+                break;
+            }
+            entry = segment.next_of(current);
+            let flags = segment.flags_of(current);
+            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
                 continue;
             }
-            let text = segment.names.name(name);
-            if !query.admits(text) {
+            let dir_bonus = if flags & FLAG_DIRECTORY != 0 { DIRECTORY_BONUS } else { 0 };
+            let score = base_score + dir_bonus - i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
+            if pruned_by_floor(score, name_u32, *floor_score, *floor_name) {
                 continue;
             }
-            // `name_score` per kind (file, directory), computed when the
-            // first live entry of that kind comes up.
-            let mut scores: [Option<Option<i32>>; 2] = [None, None];
-            let mut entry = segment.names.heads[name];
-            while entry != NONE {
-                let current = entry as usize;
-                entry = segment.next[current];
-                let flags = segment.flags[current];
-                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
-                    continue;
-                }
-                let directory = flags & FLAG_DIRECTORY != 0;
-                let score = *scores[usize::from(directory)]
-                    .get_or_insert_with(|| name_score(text, directory, query.tokens, query.full));
-                let Some(score) = score else { continue };
-                let score = score - i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
-                if score < floor {
-                    continue;
-                }
-                if !segment.parent_alive(current) {
-                    hidden += 1;
-                    continue;
-                }
-                hits.push(Hit {
-                    score,
-                    index: current as u32,
-                    name: name as u32,
-                    seg: segment.slot,
-                    typo: false,
-                    places: NO_PLACES,
-                });
-                if hits.len() >= wanted * 8 {
-                    self.keep_best(&mut hits, wanted);
-                    floor = hits.iter().map(|hit| hit.score).min().unwrap_or(i32::MIN);
-                }
+            if !segment.parent_alive(current) {
+                *hidden += 1;
+                continue;
             }
+            hits.push(Hit {
+                score,
+                index: current as u32,
+                name: name_u32,
+                seg: segment.slot,
+                typo: false,
+                places: NO_PLACES,
+            });
+            if hits.len() >= wanted * 2 {
+                self.tighten_base_floor(hits, wanted, floor_score, floor_name, shared_floor);
+            }
+        }
+        // As soon as this worker collects `wanted` hits for the first time,
+        // tighten and publish the floor immediately so remaining names prune early.
+        if *floor_score == i32::MIN && hits.len() >= wanted {
+            self.tighten_base_floor(hits, wanted, floor_score, floor_name, shared_floor);
+        }
+    }
+
+    fn tighten_base_floor(
+        &self,
+        hits: &mut Vec<Hit>,
+        wanted: usize,
+        floor_score: &mut i32,
+        floor_name: &mut u32,
+        shared_floor: &AtomicU64,
+    ) {
+        if hits.len() < wanted {
+            return;
+        }
+        if hits.len() > wanted {
+            self.keep_best(hits, wanted);
+        } else {
+            hits.select_nth_unstable_by(wanted - 1, |a, b| self.compare_names(a, b));
+        }
+        // After `keep_best` or `select_nth_unstable_by(wanted - 1, compare_names)`,
+        // `hits[wanted - 1]` holds the exact worst `(score, name)` in `hits`.
+        let edge = hits[wanted - 1];
+        let packed = pack_floor(edge.score, edge.name);
+        let prev = shared_floor.fetch_max(packed, AtomicOrdering::Relaxed);
+        let (fs, fnm) = unpack_floor(prev.max(packed));
+        *floor_score = fs;
+        *floor_name = fnm;
+    }
+
+    /// Scans the small delta name pool added by live USN journal events.
+    fn scan_delta(
+        &self,
+        segment: &Segment,
+        query: &NameQuery<'_>,
+        wanted: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Hit> {
+        let base_names = segment.base.names_ends.len();
+        let mut hits = Vec::new();
+        let mut floor = i32::MIN;
+        let mut hidden = 0usize;
+        for local in 0..segment.delta.names_ends.len() {
+            if local % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
+                return Vec::new();
+            }
+            if segment.delta.names_masks[local] & query.mask != query.mask {
+                continue;
+            }
+            let text = segment.delta.name_str(local);
+            let Some(base_score) = query.base_score(text) else {
+                continue;
+            };
+            self.expand_delta_name(
+                segment,
+                base_names + local,
+                base_score,
+                wanted,
+                &mut hits,
+                &mut floor,
+                &mut hidden,
+            );
         }
         if hidden > 0 {
             segment.hidden_seen.fetch_add(hidden, AtomicOrdering::Relaxed);
@@ -2052,14 +3049,59 @@ impl Inner {
         hits
     }
 
-    /// True when an admitted hit is a strong match (see
-    /// `search::is_strong_match`).
+    #[allow(clippy::too_many_arguments)]
+    fn expand_delta_name(
+        &self,
+        segment: &Segment,
+        name: usize,
+        base_score: i32,
+        wanted: usize,
+        hits: &mut Vec<Hit>,
+        floor: &mut i32,
+        hidden: &mut usize,
+    ) {
+        let total_entries = segment.entries();
+        let mut entry = segment.name_head(name);
+        while entry != NONE {
+            let current = entry as usize;
+            if current >= total_entries {
+                break;
+            }
+            entry = segment.next_of(current);
+            let flags = segment.flags_of(current);
+            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+                continue;
+            }
+            let dir_bonus = if flags & FLAG_DIRECTORY != 0 { DIRECTORY_BONUS } else { 0 };
+            let score = base_score + dir_bonus - i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
+            if score < *floor {
+                continue;
+            }
+            if !segment.parent_alive(current) {
+                *hidden += 1;
+                continue;
+            }
+            hits.push(Hit {
+                score,
+                index: current as u32,
+                name: name as u32,
+                seg: segment.slot,
+                typo: false,
+                places: NO_PLACES,
+            });
+            if hits.len() >= wanted * 8 {
+                self.keep_best(hits, wanted);
+                *floor = hits.iter().map(|hit| hit.score).min().unwrap_or(i32::MIN);
+            }
+        }
+    }
+
     fn has_strong_hit(&self, hits: &[Hit], query: &NameQuery<'_>) -> bool {
         hits.iter().any(|hit| {
             let segment = self.seg(hit.seg);
-            let directory = segment.flags[hit.index as usize] & FLAG_DIRECTORY != 0;
+            let directory = segment.flags_of(hit.index as usize) & FLAG_DIRECTORY != 0;
             is_strong_match(
-                segment.names.name(hit.name as usize),
+                segment.name_str(hit.name as usize),
                 directory,
                 query.tokens,
                 query.full,
@@ -2067,41 +3109,32 @@ impl Inner {
         })
     }
 
-    /// The rank of a close name (see `CLOSE_TYPO_SCORE`) before the entry's
-    /// folder bonus and location penalty (see `close_entry_rank`), or `None`
-    /// when the name is not close.
     fn close_name_rank(&self, segment: &Segment, name: usize, closeness: &mut Closeness) -> Option<i32> {
-        let text = segment.names.name(name);
+        let text = segment.name_str(name);
         let distance = closeness.distance(text)?;
-        Some(
-            closeness.base + (TYPO_FAR - distance) as i32 * CLOSE_EDIT_STEP
-                - text.len().min(80) as i32,
-        )
+        Some(closeness.base + (TYPO_FAR - distance) as i32 * CLOSE_EDIT_STEP - text.len().min(80) as i32)
     }
 
-    /// `close_name_rank` plus the entry's folder bonus, minus its location
-    /// penalty.
     fn close_entry_rank(&self, name_rank: i32, segment: &Segment, entry: usize) -> i32 {
-        let flags = segment.flags[entry];
-        let directory_bonus = if flags & FLAG_DIRECTORY != 0 { 20 } else { 0 };
+        let flags = segment.flags_of(entry);
+        let directory_bonus = if flags & FLAG_DIRECTORY != 0 { DIRECTORY_BONUS } else { 0 };
         let penalty = i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
         name_rank + directory_bonus - penalty
     }
 
-    /// Close typo-tolerant matches (FFF's frizbee matcher, SIMD Smith-Waterman)
-    /// over every distinct name, expanded to every live, shown entry except
-    /// the `admitted` hits. Best first; each hit's score is its final rank
-    /// (see `close_name_rank`).
     fn typo_hits(
         &self,
         query: &NameQuery<'_>,
         wanted: usize,
         admitted: &[Hit],
-        closeness: &mut Closeness,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Hit> {
         let mut hits = Vec::new();
         for segment in self.segments() {
-            hits.extend(self.typo_hits_in(segment, query, wanted, admitted, closeness));
+            if is_cancelled() {
+                return Vec::new();
+            }
+            hits.extend(self.typo_hits_in(segment, query, wanted, admitted, is_cancelled));
         }
         self.rank(&mut hits, wanted);
         hits
@@ -2113,98 +3146,239 @@ impl Inner {
         query: &NameQuery<'_>,
         wanted: usize,
         admitted: &[Hit],
-        closeness: &mut Closeness,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Hit> {
-        const CHUNK_SPAN: usize = TYPO_MAX_CHUNKS * SIMD_CHUNK_BYTES;
-        let names = &segment.names;
-        let text = names.text.as_bytes();
-        // The matcher reads every name in whole 16-byte chunks, so the last
-        // chunk runs up to 15 bytes past the name. Names in the last
-        // `CHUNK_SPAN` bytes read from a zero-padded copy, never past `text`.
-        let tail_start = text.len().saturating_sub(CHUNK_SPAN);
-        let mut tail = text[tail_start..].to_vec();
-        tail.resize(tail.len() + SIMD_CHUNK_BYTES, 0);
-        // Each character class of the query that a name lacks costs at least
-        // one typo: a mask test rejects most names before frizbee reads them.
-        // A name whose entries are all dead can match; it expands to no hit.
-        let budget = query.typo_budget();
-        let resolve = |name: u32, chunks: &mut [*const u8; TYPO_MAX_CHUNKS]| {
-            let name = name as usize;
-            if (query.mask & !names.masks[name]).count_ones() > budget {
-                return None;
-            }
-            let start = if name == 0 {
-                0
-            } else {
-                names.ends[name - 1] as usize
-            };
-            let length = names.ends[name] as usize - start;
-            let count = length.div_ceil(SIMD_CHUNK_BYTES);
-            if count == 0 || count > TYPO_MAX_CHUNKS {
-                return None;
-            }
-            // A name that starts before `tail_start` ends its last chunk at
-            // most `CHUNK_SPAN` bytes later, inside `text`.
-            let base = if start >= tail_start {
-                tail[start - tail_start..].as_ptr()
-            } else {
-                text[start..].as_ptr()
-            };
-            for (chunk, pointer) in chunks.iter_mut().take(count).enumerate() {
-                *pointer = base.wrapping_add(chunk * SIMD_CHUNK_BYTES);
-            }
-            Some((count, length as u16))
-        };
-        let threads = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(MAX_SCAN_THREADS);
-        let started = Instant::now();
-        let matches = query
-            .typo_matcher()
-            .match_range_parallel_resolved(names.len(), &resolve, threads);
-        let matched = started.elapsed();
-        let match_count = matches.len();
-
-        // Frizbee also accepts scattered matches ("chrmoe" in "chip-remove",
-        // "crome" in "cargo.toml"). A misspelled name is the name's start
-        // with a letter wrong: only those close names are kept.
-        let mut admitted = admitted
+        let mut admitted_ids = admitted
             .iter()
             .filter(|hit| hit.seg == segment.slot)
             .map(|hit| hit.index)
             .collect::<Vec<_>>();
-        admitted.sort_unstable();
+        admitted_ids.sort_unstable();
         let mut hits = Vec::new();
+        let min_typo_bytes = query.full_chars.saturating_sub(1);
+        let base_start = segment.base.len_offsets[min_typo_bytes.min(256)] as usize;
+        self.typo_hits_in_pool(
+            segment,
+            segment.base.names_text.as_bytes(),
+            segment.base.names_text.is_verified(),
+            segment.base.names_ends.as_slice(),
+            segment.base.names_masks.as_slice(),
+            base_start..segment.base.names_ends.len(),
+            0,
+            query,
+            wanted,
+            &admitted_ids,
+            is_cancelled,
+            &mut hits,
+        );
+        if !segment.delta.names_ends.is_empty() && !is_cancelled() {
+            self.typo_hits_in_pool(
+                segment,
+                segment.delta.names_text.as_bytes(),
+                true,
+                &segment.delta.names_ends,
+                &segment.delta.names_masks,
+                0..segment.delta.names_ends.len(),
+                segment.base.names_ends.len(),
+                query,
+                wanted,
+                &admitted_ids,
+                is_cancelled,
+                &mut hits,
+            );
+        }
+        self.rank(&mut hits, wanted);
+        hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn typo_hits_in_pool(
+        &self,
+        segment: &Segment,
+        text: &[u8],
+        text_verified: bool,
+        ends: &[u32],
+        masks: &[u32],
+        range: std::ops::Range<usize>,
+        name_offset: usize,
+        query: &NameQuery<'_>,
+        wanted: usize,
+        admitted: &[u32],
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        hits: &mut Vec<Hit>,
+    ) {
+        let span = range.end.saturating_sub(range.start);
+        if span == 0 || is_cancelled() {
+            return;
+        }
+        const MAX_TYPO_BYTES: usize = TYPO_MAX_CHUNKS * SIMD_CHUNK_BYTES;
+        let min_typo_bytes = query.full_chars.saturating_sub(1).max(1);
+        let budget = query.typo_budget();
+
+        let started = Instant::now();
+        // Stage 1: parallel exact pre-filter (char bitmask + `Closeness::distance`).
+        // Rejects >99.99% of names before invoking `neo_frizbee`.
+        let threads = if span < 4_096 {
+            1
+        } else {
+            scan_threads().min(span.div_ceil(32_768)).max(1)
+        };
+        let chunk = span.div_ceil(threads).max(1);
+
+        let filter_worker = |worker: usize| -> Vec<(u32, usize)> {
+            let lo = range.start + worker * chunk;
+            let hi = (lo + chunk).min(range.end);
+            if lo >= hi || is_cancelled() {
+                return Vec::new();
+            }
+            let mut closeness = Closeness::new(query);
+            let mut found = Vec::new();
+            for idx in lo..hi {
+                if (idx - lo).is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled() {
+                    return Vec::new();
+                }
+                if (query.mask & !masks[idx]).count_ones() > budget {
+                    continue;
+                }
+                let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
+                let end = ends[idx] as usize;
+                let length = end.saturating_sub(start);
+                if length < min_typo_bytes || length > MAX_TYPO_BYTES {
+                    continue;
+                }
+                let Some(slice) = text.get(start..end) else { continue };
+                let name_str = if text_verified {
+                    // SAFETY: validated UTF-8 text pool.
+                    unsafe { std::str::from_utf8_unchecked(slice) }
+                } else {
+                    match std::str::from_utf8(slice) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    }
+                };
+                if let Some(dist) = closeness.distance(name_str) {
+                    found.push((idx as u32, dist));
+                }
+            }
+            found
+        };
+
+        let surviving: Vec<(u32, usize)> = if threads == 1 {
+            filter_worker(0)
+        } else {
+            (0..threads).into_par_iter().flat_map_iter(filter_worker).collect()
+        };
+        if is_cancelled() || surviving.is_empty() {
+            return;
+        }
+
+        // Stage 2: verify the tiny surviving set against `neo_frizbee` (for exact
+        // multi-token typo budget parity) using a compact padded byte buffer.
+        let mut packed_text = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(surviving.len());
+        for &(local, _) in &surviving {
+            let idx = local as usize;
+            let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
+            let end = ends[idx] as usize;
+            let off = packed_text.len();
+            if let Some(slice) = text.get(start..end) {
+                packed_text.extend_from_slice(slice);
+                spans.push((off, slice.len()));
+            } else {
+                spans.push((off, 0));
+            }
+        }
+        packed_text.resize(packed_text.len() + SIMD_CHUNK_BYTES, 0);
+
+        let resolve = |pos: u32, chunks: &mut [*const u8; TYPO_MAX_CHUNKS]| {
+            let (off, length) = spans[pos as usize];
+            let count = length.div_ceil(SIMD_CHUNK_BYTES);
+            if count == 0 || count > TYPO_MAX_CHUNKS {
+                return None;
+            }
+            let base = packed_text[off..].as_ptr();
+            for (chunk_idx, pointer) in chunks.iter_mut().take(count).enumerate() {
+                *pointer = base.wrapping_add(chunk_idx * SIMD_CHUNK_BYTES);
+            }
+            Some((count, length as u16))
+        };
+        let mut matches = query
+            .typo_matcher()
+            .match_range_parallel_resolved(surviving.len(), &resolve, 1);
+        let matched = started.elapsed();
+        let match_count = matches.len();
+        matches.sort_unstable_by(|a, b| {
+            let (la, da) = surviving[a.index as usize];
+            let (lb, db) = surviving[b.index as usize];
+            da.cmp(&db).then_with(|| la.cmp(&lb))
+        });
+
+        let close_base = CLOSE_TYPO_SCORE * query.tokens.len() as i32;
+        let total_entries = segment.entries();
+        let is_base_pool = name_offset == 0;
+        let mut floor_score = i32::MIN;
+        let mut floor_name = u32::MAX;
+
         for found in matches {
-            let name = found.index as usize;
-            let Some(name_rank) = self.close_name_rank(segment, name, closeness) else {
+            let (local, distance) = surviving[found.index as usize];
+            let name = name_offset + local as usize;
+            let text_len = spans[found.index as usize].1;
+            let name_rank =
+                close_base + (TYPO_FAR - distance) as i32 * CLOSE_EDIT_STEP - text_len.min(80) as i32;
+            let max_score = name_rank + DIRECTORY_BONUS;
+            if (is_base_pool && pruned_by_floor(max_score, local, floor_score, floor_name))
+                || (!is_base_pool && max_score < floor_score)
+            {
                 continue;
-            };
-            let mut entry = names.heads[name];
+            }
+            let mut entry = segment.name_head(name);
             while entry != NONE {
                 let current = entry as usize;
-                entry = segment.next[current];
-                if segment.flags[current] & (FLAG_DEAD | FLAG_EXCLUDED) != 0
-                    || admitted.binary_search(&(current as u32)).is_ok()
+                if current >= total_entries {
+                    break;
+                }
+                entry = segment.next_of(current);
+                let flags = segment.flags_of(current);
+                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+                    continue;
+                }
+                let score = self.close_entry_rank(name_rank, segment, current);
+                if (is_base_pool && pruned_by_floor(score, local, floor_score, floor_name))
+                    || (!is_base_pool && score < floor_score)
+                {
+                    continue;
+                }
+                if admitted.binary_search(&(current as u32)).is_ok()
                     || !segment.parent_alive(current)
                 {
                     continue;
                 }
                 hits.push(Hit {
-                    score: self.close_entry_rank(name_rank, segment, current),
+                    score,
                     index: current as u32,
-                    name: found.index,
+                    name: name as u32,
                     seg: segment.slot,
                     typo: true,
                     places: NO_PLACES,
                 });
-                if hits.len() >= wanted * 8 {
-                    self.keep_best(&mut hits, wanted);
+                if hits.len() >= wanted * 2 {
+                    self.keep_best(hits, wanted);
+                    let edge = hits[wanted - 1];
+                    floor_score = edge.score;
+                    floor_name = edge.name;
                 }
             }
+            if floor_score == i32::MIN && hits.len() >= wanted {
+                if hits.len() > wanted {
+                    self.keep_best(hits, wanted);
+                } else {
+                    hits.select_nth_unstable_by(wanted - 1, |a, b| self.compare_names(a, b));
+                }
+                let edge = hits[wanted - 1];
+                floor_score = edge.score;
+                floor_name = edge.name;
+            }
         }
-        self.rank(&mut hits, wanted);
         if super::catalog_debug_enabled() {
             eprintln!(
                 "[catalog] typo pass matches={match_count} match_ms={} rank_ms={}",
@@ -2212,11 +3386,30 @@ impl Inner {
                 (started.elapsed() - matched).as_millis()
             );
         }
-        hits
     }
 }
 
-/// A multiplicative hash over eight bytes at a time, for the name tables.
+#[inline]
+fn pack_floor(score: i32, name: u32) -> u64 {
+    let s = (score as u32) ^ 0x8000_0000;
+    let n = !name;
+    (u64::from(s) << 32) | u64::from(n)
+}
+
+#[inline]
+fn unpack_floor(packed: u64) -> (i32, u32) {
+    let s = ((packed >> 32) as u32 ^ 0x8000_0000) as i32;
+    let n = !(packed as u32);
+    (s, n)
+}
+
+/// Exact 2-tuple cutoff for sorted `Base` names: returns `true` iff `(score, name)`
+/// strictly loses under `compare_names` to every hit in the current top-`wanted` set.
+#[inline]
+fn pruned_by_floor(score: i32, name: u32, floor_score: i32, floor_name: u32) -> bool {
+    score < floor_score || (score == floor_score && name > floor_name)
+}
+
 fn name_hash(name: &str) -> u64 {
     const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut hash = name.len() as u64;
@@ -2232,19 +3425,13 @@ fn name_hash(name: &str) -> u64 {
     (hash ^ (hash >> 29)).wrapping_mul(MULTIPLIER)
 }
 
-/// The first slot to probe for a `name_hash` in a table of `mask + 1` slots.
-/// It comes from the high bits, which every input bit reaches.
 fn slot_of(hash: u64, mask: usize) -> usize {
     (hash >> 32) as usize & mask
 }
 
-/// Measures how close a name's start is to the query, with reused buffers
-/// (it runs for every typo match).
 struct Closeness {
     query: Vec<char>,
-    /// `CLOSE_TYPO_SCORE` per query token.
     base: i32,
-    /// Edits a close name may have.
     edits: usize,
     name: Vec<char>,
     cells: Vec<usize>,
@@ -2255,19 +3442,12 @@ impl Closeness {
         Self {
             query: query.full.chars().collect(),
             base: CLOSE_TYPO_SCORE * query.tokens.len() as i32,
-            edits: if query.full.chars().count() >= 8 {
-                2
-            } else {
-                1
-            },
+            edits: if query.full.chars().count() >= 8 { 2 } else { 1 },
             name: Vec::new(),
             cells: Vec::new(),
         }
     }
 
-    /// `prefix_distance` when at most `edits`. A close name starts
-    /// with the query's first or second character, or has the first one
-    /// second: other names are skipped without the full computation.
     fn distance(&mut self, name: &str) -> Option<usize> {
         let mut start = name.chars();
         let (first, second) = (start.next()?, start.next());
@@ -2283,10 +3463,6 @@ impl Closeness {
     }
 }
 
-/// Edit distance from `query` to the closest start of `name` (insertions,
-/// deletions, substitutions, and swaps of two neighbours each cost one), up to
-/// `TYPO_FAR`. "chrmoe" is 1 from "chrome.exe", "chip-remove" is 3.
-/// `name_chars` and `cells` are scratch buffers.
 fn prefix_distance(
     query: &[char],
     name: &str,
@@ -2297,7 +3473,6 @@ fn prefix_distance(
     name_chars.extend(name.chars().take(query.len() + 1));
     let name = &name_chars[..];
     let width = name.len() + 1;
-    // Optimal string alignment over (query + 1) x (name + 1) cells.
     cells.clear();
     cells.resize((query.len() + 1) * width, 0);
     for (column, cell) in cells.iter_mut().take(width).enumerate() {
@@ -2318,7 +3493,6 @@ fn prefix_distance(
             cells[cell] = best;
         }
     }
-    // The name may be one character shorter or longer than the query.
     let last = query.len() * width;
     (query.len().saturating_sub(1)..=query.len() + 1)
         .filter(|&column| column < width)
@@ -2328,9 +3502,6 @@ fn prefix_distance(
         .min(TYPO_FAR)
 }
 
-/// One bit per lowercase letter, one for any digit, `.`, the common word
-/// separators, other ASCII, and non-ASCII. A name can only match a query whose
-/// mask is a subset of its own.
 fn char_mask(text: &str) -> u32 {
     text.bytes().fold(0, |mask, byte| {
         mask | match byte {

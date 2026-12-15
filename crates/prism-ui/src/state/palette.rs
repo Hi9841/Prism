@@ -1,9 +1,10 @@
 //! Palette state (`src/state/palette.tsx`): the query, the backend sources,
 //! the derived sections, the selection, and running results.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task, Timer};
@@ -14,14 +15,13 @@ use crate::features::palette::sections::{
     BuiltSections, PaletteSources, Section, build_sections, history_file_path, is_clipboard_kind,
     quick_access_palette_item,
 };
-use crate::js;
 use crate::lib::bridge::{self, BackendEvent, FileStamp, Thumbnail};
+use crate::lib::emoji::locale_compare;
 use crate::lib::launch_gate::LaunchGate;
-use crate::lib::query::{Phase1Response, PowerPlanHit};
 use crate::lib::search::dedupe_apps;
 use crate::lib::types::{
-    AppEntry, FileEntry, FileSearchError, FileSearchResponse, PaletteIcon, PaletteItem, QuickAccessEntry, RowAction,
-    VolumeCoverage,
+    AppEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, PaletteIcon, PaletteItem,
+    Phase1Response, PowerPlanHit, QuickAccessEntry, RowAction, VolumeCoverage, VolumeState,
 };
 use crate::state::app::{AppEvent, AppState, ToastKind, app_state};
 
@@ -42,70 +42,91 @@ const PHASE1_WAIT_MS: u64 = 150;
 /// The rows that get previews before the view reports the rows it shows.
 const ROWS_BEFORE_PAINT: Range<usize> = 0..12;
 
-/// Insertion-ordered thumbnail cache; a cached `None` marks a known-iconless file.
+struct ThumbEntry {
+    image: Option<Arc<str>>,
+    /// The file version that each entry was read from (`None`: unreadable).
+    stamp: Option<FileStamp>,
+    /// True when the file may have changed since it was cached: still shown,
+    /// and re-checked against its stamp when its row is visible.
+    stale: bool,
+    seq: u64,
+}
+
+/// LRU thumbnail cache backed by shared `Arc<str>` keys and data URLs;
+/// a cached `None` marks a known-iconless file.
 #[derive(Default)]
 struct ThumbnailCache {
-    map: HashMap<String, Option<String>>,
-    /// The file version that each entry was read from (`None`: unreadable).
-    stamps: HashMap<String, Option<FileStamp>>,
-    order: VecDeque<String>,
-    /// Entries that the file may have changed since: still shown, and
-    /// checked against the file's stamp when their row shows. Clearing them
-    /// instead made every visible image fall back to its tile icon on each
-    /// index update, a flash.
-    stale: HashSet<String>,
+    entries: HashMap<Arc<str>, ThumbEntry>,
+    next_seq: u64,
 }
 
 impl ThumbnailCache {
     /// Returns true when the cached value changed.
     fn remember(&mut self, path: &str, stamp: Option<FileStamp>, thumbnail: Option<String>) -> bool {
-        self.stale.remove(path);
-        // Refresh insertion order so recently shown images survive eviction.
-        let previous = self.map.remove(path);
-        if previous.is_some() {
-            self.order.retain(|p| p != path);
+        let image: Option<Arc<str>> = thumbnail.filter(|s| !s.is_empty()).map(Arc::from);
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if let Some(existing) = self.entries.get_mut(path) {
+            let changed = existing.image.as_deref() != image.as_deref();
+            existing.image = image;
+            existing.stamp = stamp;
+            existing.stale = false;
+            existing.seq = seq;
+            return changed;
         }
-        let changed = previous.as_ref() != Some(&thumbnail);
-        self.map.insert(path.to_owned(), thumbnail);
-        self.stamps.insert(path.to_owned(), stamp);
-        self.order.push_back(path.to_owned());
-        while self.map.len() > THUMBNAIL_CACHE_LIMIT {
-            let Some(oldest) = self.order.pop_front() else { break };
-            self.map.remove(&oldest);
-            self.stamps.remove(&oldest);
-            self.stale.remove(&oldest);
+        self.entries.insert(Arc::from(path), ThumbEntry { image, stamp, stale: false, seq });
+        if self.entries.len() > THUMBNAIL_CACHE_LIMIT {
+            // Evict the oldest 64 entries in one pass for O(1) amortized insertions.
+            let target_keep = THUMBNAIL_CACHE_LIMIT.saturating_sub(64);
+            let drop_count = self.entries.len().saturating_sub(target_keep);
+            if drop_count > 0 {
+                let mut seqs: Vec<u64> = self.entries.values().map(|e| e.seq).collect();
+                let (_, &mut cutoff, _) = seqs.select_nth_unstable(drop_count - 1);
+                self.entries.retain(|_, entry| entry.seq > cutoff);
+            }
         }
-        changed
+        true
     }
 
     /// The file still has `stamp`: the entry is current again. A stamp that
     /// is not the entry's any more (the entry was read again since the
     /// check was asked for) proves nothing.
     fn confirm(&mut self, path: &str, stamp: Option<FileStamp>) {
-        if self.stamps.get(path) == Some(&stamp) {
-            self.stale.remove(path);
+        if let Some(entry) = self.entries.get_mut(path)
+            && entry.stamp == stamp
+        {
+            entry.stale = false;
         }
     }
 
-    fn get(&self, path: &str) -> Option<&Option<String>> {
-        self.map.get(path)
+    fn get(&self, path: &str) -> Option<Arc<str>> {
+        self.entries.get(path).and_then(|e| e.image.clone())
     }
 
     fn has(&self, path: &str) -> bool {
-        self.map.contains_key(path)
+        self.entries.contains_key(path)
     }
 
     fn is_fresh(&self, path: &str) -> bool {
-        self.has(path) && !self.stale.contains(path)
+        self.entries.get(path).is_some_and(|e| !e.stale)
     }
 
     /// The stamp to send with a check of a cached entry.
     fn stamp(&self, path: &str) -> Option<FileStamp> {
-        self.stamps.get(path).copied().flatten()
+        self.entries.get(path).and_then(|e| e.stamp)
     }
 
     fn mark_stale(&mut self) {
-        self.stale.extend(self.map.keys().cloned());
+        for entry in self.entries.values_mut() {
+            entry.stale = true;
+        }
+    }
+
+    /// Drops transient search thumbnails when the palette hides, keeping only
+    /// paths referenced by recent history so idle memory stays low.
+    fn trim_to_paths(&mut self, keep: &HashSet<&str>) {
+        self.entries.retain(|path, _| keep.contains(path.as_ref()));
+        self.entries.shrink_to(keep.len().max(16));
     }
 }
 
@@ -149,6 +170,7 @@ pub struct PaletteState {
     list_wait: Option<Task<()>>,
     apps: Vec<AppEntry>,
     apps_revision: u64,
+    apps_request_id: u64,
     pub apps_loaded: bool,
     pub apps_error: bool,
     quick_access: Vec<QuickAccessEntry>,
@@ -158,7 +180,7 @@ pub struct PaletteState {
     /// The last reply filled its page: more matches may exist.
     file_more: bool,
     pub volumes: Vec<VolumeCoverage>,
-    pub total_indexed: f64,
+    pub total_indexed: u64,
     file_result_query: String,
     files_searching: bool,
     pub files_error: bool,
@@ -283,9 +305,14 @@ impl PaletteState {
             // The native index refreshes when a shortcut or install folder shows up
             // after the process started. Pull the new list and rerun the open query.
             BackendEvent::AppsUpdated => {
+                this.apps_request_id += 1;
+                let req = this.apps_request_id;
                 cx.spawn(async move |this, cx| {
                     let result = bridge::get_apps().await;
                     let _ = this.update(cx, |this, cx| {
+                        if this.apps_request_id != req {
+                            return;
+                        }
                         match result {
                             Ok(list) => {
                                 this.set_apps(list);
@@ -319,6 +346,12 @@ impl PaletteState {
                 this.apply_index_update(this.index_update_pending, cx);
                 this.revalidate_thumbnails(cx);
             }
+            BackendEvent::Toggle { open: false } => {
+                let app = this.app.read(cx);
+                let keep: HashSet<&str> =
+                    app.history.iter().filter_map(|entry| history_file_path(&entry.id)).collect();
+                this.thumbnails.trim_to_paths(&keep);
+            }
             BackendEvent::WindowFocused(true) => {
                 this.validate_history_paths(cx);
                 this.revalidate_thumbnails(cx);
@@ -332,6 +365,7 @@ impl PaletteState {
             list_wait: None,
             apps: Vec::new(),
             apps_revision: 0,
+            apps_request_id: 0,
             apps_loaded: false,
             apps_error: false,
             quick_access: Vec::new(),
@@ -339,7 +373,7 @@ impl PaletteState {
             file_limit: FILE_PAGE,
             file_more: false,
             volumes: Vec::new(),
-            total_indexed: 0.0,
+            total_indexed: 0,
             file_result_query: String::new(),
             files_searching: false,
             files_error: false,
@@ -381,9 +415,14 @@ impl PaletteState {
     }
 
     fn load_initial(&mut self, cx: &mut Context<Self>) {
+        self.apps_request_id += 1;
+        let req = self.apps_request_id;
         cx.spawn(async move |this, cx| {
             let result = bridge::get_apps().await;
             let _ = this.update(cx, |this, cx| {
+                if this.apps_request_id != req {
+                    return;
+                }
                 match result {
                     Ok(list) => {
                         this.set_apps(list);
@@ -413,7 +452,9 @@ impl PaletteState {
 
     fn set_apps(&mut self, list: Vec<AppEntry>) {
         self.apps = list;
-        self.visible_apps = dedupe_apps(&self.apps);
+        let mut visible = dedupe_apps(&self.apps);
+        visible.sort_by(|a, b| locale_compare(&a.name, &b.name));
+        self.visible_apps = visible;
     }
 
     /// Recomputes the memoized inputs that depend on settings.
@@ -429,7 +470,7 @@ impl PaletteState {
             .collect();
     }
 
-    pub fn apps(&self) -> &[AppEntry] {
+    pub fn visible_apps(&self) -> &[AppEntry] {
         &self.visible_apps
     }
 
@@ -461,7 +502,7 @@ impl PaletteState {
         // While the next file search runs, the rows of the last one stay, for
         // the same reason.
         let file_result_query = if self.files_searching {
-            js::trim(&self.query).to_lowercase()
+            self.query.trim().to_lowercase()
         } else {
             self.file_result_query.clone()
         };
@@ -471,9 +512,11 @@ impl PaletteState {
             self.visible_apps.iter().map(|entry| (entry.app_id.as_str(), entry)).collect();
         let pinned_apps: Vec<&AppEntry> =
             settings.pinned_apps.iter().filter_map(|id| apps_by_id.get(id.as_str()).copied()).collect();
+        let lookup_thumb = |path: &str| self.thumbnails.get(path);
         let sources = PaletteSources {
             query: &self.query,
             apps: &self.visible_apps,
+            apps_by_id: &apps_by_id,
             pinned_apps,
             quick_items: &self.quick_items,
             quick_access_collapsed: settings.quick_access_collapsed,
@@ -482,14 +525,14 @@ impl PaletteState {
             pinned_app_ids: &settings.pinned_apps,
             history: &app.history,
             existing_history_paths: &self.existing_history_paths,
-            file_thumbnails: &self.thumbnails.map,
+            file_thumbnail: &lookup_thumb,
             file_results: &self.file_results,
             file_result_query: &file_result_query,
             file_path_browse: self.file_path_browse,
             files_busy: self.files_busy(),
             files_error: self.files_error,
-            file_indexing: Some(self.file_indexing || self.volumes.iter().any(|v| v.state == "indexing")),
-            file_index_ready: Some(self.file_index_ready || self.volumes.iter().any(|v| v.state == "ready")),
+            file_indexing: Some(self.file_indexing || self.volumes.iter().any(|v| v.state == VolumeState::Indexing)),
+            file_index_ready: Some(self.file_index_ready || self.volumes.iter().any(|v| v.state == VolumeState::Ready)),
             phase1: self.phase1.as_ref(),
             power_plans: &self.power_plans,
         };
@@ -552,7 +595,7 @@ impl PaletteState {
     }
 
     fn query_phase1(&mut self, cx: &mut Context<Self>) {
-        let search_text = js::trim(&self.query).to_owned();
+        let search_text = self.query.trim().to_owned();
         if search_text.is_empty() {
             self.phase1_task = None;
             self.phase1 = None;
@@ -568,7 +611,7 @@ impl PaletteState {
     }
 
     fn query_power_plans(&mut self, cx: &mut Context<Self>) {
-        let search_text = js::trim(&self.query).to_owned();
+        let search_text = self.query.trim().to_owned();
         self.power_plans.clear();
         if search_text.is_empty() {
             self.power_task = None;
@@ -597,10 +640,12 @@ impl PaletteState {
             return Task::ready(Ok(()));
         }
         cx.spawn(async move |this, cx| {
-            let result = bridge::query_power_plans(search_text).await;
+            let result = bridge::query_power_plans(search_text.clone()).await;
             let _ = this.update(cx, |this, cx| {
-                this.power_plans = result.clone().unwrap_or_default();
-                this.rebuild(cx);
+                if this.query.trim() == search_text {
+                    this.power_plans = result.clone().unwrap_or_default();
+                    this.rebuild(cx);
+                }
             });
             result.map(|_| ())
         })
@@ -626,9 +671,9 @@ impl PaletteState {
     /// backend ranks a candidate pool that grows with the limit, so a larger
     /// reply can rank new rows above rows the user already scrolled past.
     fn run_file_search(&mut self, append: bool, cx: &mut Context<Self>) {
-        let search_text = js::trim(&self.query).to_owned();
+        let search_text = self.query.trim().to_owned();
         let normalized = search_text.to_lowercase();
-        if js::len(&normalized) < 2 {
+        if normalized.chars().count() < 2 {
             self.file_results.clear();
             self.file_more = false;
             self.file_result_query = normalized;
@@ -677,19 +722,7 @@ impl PaletteState {
                 match result {
                     Ok(response) => {
                         this.apply_file_status(&response);
-                        let items: Vec<FileEntry> = response
-                            .items
-                            .iter()
-                            .cloned()
-                            .map(|mut entry| {
-                                if let Some(Some(thumbnail)) = this.thumbnails.get(&entry.path)
-                                    && !thumbnail.is_empty()
-                                {
-                                    entry.thumbnail = Some(thumbnail.clone());
-                                }
-                                entry
-                            })
-                            .collect();
+                        let items = response.items;
                         this.file_more = items.len() >= limit;
                         let items = if append && this.file_result_query == normalized {
                             let shown: HashSet<String> =
@@ -717,8 +750,10 @@ impl PaletteState {
                         this.file_index_ready = false;
                         this.file_indexing = false;
                         this.file_path_browse = false;
-                        this.file_error =
-                            Some(FileSearchError { kind: "indexQuery".into(), message: error.to_string() });
+                        this.file_error = Some(FileSearchError {
+                            kind: FileSearchErrorKind::IndexQuery,
+                            message: error.to_string(),
+                        });
                         this.files_error = true;
                     }
                 }
@@ -800,23 +835,12 @@ impl PaletteState {
         }
         let Ok(replies) = result else { return true };
         let mut changed = false;
-        let mut by_path = HashMap::new();
         for ((path, sent), reply) in requests.iter().zip(replies) {
             match reply {
                 Thumbnail::Unchanged => self.thumbnails.confirm(path, *sent),
                 Thumbnail::Read { stamp, image } => {
-                    changed |= self.thumbnails.remember(path, stamp, image.clone());
-                    by_path.insert(path.as_str(), image.filter(|t| !t.is_empty()));
+                    changed |= self.thumbnails.remember(path, stamp, image);
                 }
-            }
-        }
-        // An unchanged image keeps its data URL, so its row does not change.
-        for entry in &mut self.file_results {
-            if let Some(thumbnail) = by_path.get(entry.path.as_str())
-                && entry.thumbnail != *thumbnail
-            {
-                entry.thumbnail = thumbnail.clone();
-                changed = true;
             }
         }
         if changed {
@@ -839,7 +863,7 @@ impl PaletteState {
             self.query_phase1(cx);
             self.query_power_plans(cx);
             self.search_files(cx);
-            if js::trim(next).is_empty() {
+            if next.trim().is_empty() {
                 // The idle list has no Phase 1 part: show it now.
                 self.list_wait = None;
             } else if self.list_wait.is_none() {
@@ -877,7 +901,7 @@ impl PaletteState {
     /// runs, after a reply that did not fill its page (no more matches), or at
     /// the cap. The current rows stay, and the reply adds rows after them.
     pub fn load_more_files(&mut self, cx: &mut Context<Self>) {
-        let query = js::trim(&self.query).to_lowercase();
+        let query = self.query.trim().to_lowercase();
         if self.files_searching
             || self.file_result_query != query
             || !self.file_more
@@ -910,7 +934,7 @@ impl PaletteState {
 
     pub fn run_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
         let Some(ticket) = self.launch_gate.try_begin() else { return };
-        let submitted_query = js::trim(&self.query).to_owned();
+        let submitted_query = self.query.trim().to_owned();
         let query = self.query.clone();
         let clipboard_item = is_clipboard_kind(&item.id);
         let app = self.app.clone();
@@ -930,7 +954,7 @@ impl PaletteState {
                     toast("Power plan not changed", error.to_string(), ToastKind::Error, cx);
                     return;
                 }
-                let current = this.update(cx, |this, _| js::trim(&this.query).to_owned()).unwrap_or_default();
+                let current = this.update(cx, |this, _| this.query.trim().to_owned()).unwrap_or_default();
                 if current != submitted_query {
                     toast("Power plan changed", item.title.clone(), ToastKind::Success, cx);
                     return;
@@ -943,7 +967,7 @@ impl PaletteState {
                 match refreshed {
                     Ok(()) => {
                         let _ = this.update(cx, |this, cx| {
-                            if js::trim(&this.query) == submitted_query {
+                            if this.query.trim() == submitted_query {
                                 this.selection_target = Some(item.id.clone());
                                 this.rebuild(cx);
                             }
@@ -969,7 +993,7 @@ impl PaletteState {
             // A fresh palette open resets the gate. Hide only the palette that this launch
             // still owns. The item is open: a failed hide is not a failed open.
             if result.is_ok() && !clipboard_item && ticket.is_current() {
-                let hidden = cx.update(|cx| bridge::shell(cx).hide_palette(false, cx));
+                let hidden = cx.update(|cx| bridge::shell(cx).hide_palette(cx));
                 if let Ok(Err(error)) = hidden {
                     eprintln!("Prism could not hide the palette after a launch: {}", error);
                 }
@@ -1005,17 +1029,19 @@ impl PaletteState {
         let Some(ticket) = self.launch_gate.try_begin() else { return };
         let app = self.app.clone();
         cx.spawn(async move |_, cx| {
-            let _ticket = ticket;
             // Same ordering as run_item: elevate while foreground, then hide.
             let result: Result<(), String> = async {
                 let run = cx.update(|cx| run_action(action, cx)).map_err(|e| e.to_string())?;
-                run.await?;
-                if _ticket.is_current() {
-                    cx.update(|cx| bridge::shell(cx).hide_palette(false, cx)).map_err(|e| e.to_string())??;
-                }
-                Ok(())
+                run.await
             }
             .await;
+            if result.is_ok() && ticket.is_current() {
+                let hidden = cx.update(|cx| bridge::shell(cx).hide_palette(cx));
+                if let Ok(Err(error)) = hidden {
+                    eprintln!("Prism could not hide the palette after running as administrator: {error}");
+                }
+            }
+            drop(ticket);
             let _ = app.update(cx, |app, cx| match result {
                 Ok(()) => app.push_history(&item.id, &item.history_title, cx),
                 Err(error) => app.show_toast(
@@ -1050,15 +1076,22 @@ impl PaletteState {
     }
 
     pub fn refresh_apps(&mut self, cx: &mut Context<Self>) {
+        self.apps_request_id += 1;
+        let req = self.apps_request_id;
         self.apps_loaded = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = bridge::refresh_apps().await;
             let _ = this.update(cx, |this, cx| {
+                if this.apps_request_id != req {
+                    return;
+                }
                 match result {
                     Ok(list) => {
                         this.set_apps(list);
                         this.apps_error = false;
+                        this.apps_revision += 1;
+                        this.query_phase1(cx);
                     }
                     Err(_) => this.apps_error = true,
                 }
@@ -1079,7 +1112,7 @@ impl PaletteState {
 }
 
 /// Runs a row action: the clipboard on the UI thread, backend calls through
-/// [`RowAction::execute`] on a background thread (A7).
+/// [`bridge::execute_row_action`] on a background thread.
 pub fn run_action(action: RowAction, cx: &mut App) -> Task<Result<(), String>> {
     match action {
         RowAction::None => Task::ready(Ok(())),
@@ -1087,7 +1120,7 @@ pub fn run_action(action: RowAction, cx: &mut App) -> Task<Result<(), String>> {
             bridge::copy_text(&text, cx);
             Task::ready(Ok(()))
         }
-        action => cx.background_spawn(async move { action.execute(&mut bridge::CoreInvoker) }),
+        action => cx.background_spawn(async move { bridge::execute_row_action(action) }),
     }
 }
 

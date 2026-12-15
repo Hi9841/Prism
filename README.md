@@ -73,7 +73,7 @@ When Prism finds an update, use the update control in the launcher footer to ins
 - Windows 10 or Windows 11, x64
 - Rust stable with the MSVC toolchain, Clippy, and rustfmt
 - Visual Studio Build Tools with the **Desktop development with C++** workload
-- [Bun](https://bun.sh/) 1.3.14 for the behavior judge and installer scripts
+- [Bun](https://bun.sh/) 1.3.14 for the installer signing scripts
 
 ### Build and run
 
@@ -84,12 +84,9 @@ cargo run -p prism-app
 ### Check the workspace and launcher behavior
 
 ```powershell
-cargo check --workspace --all-targets
-cargo build -p prism-judge
-bun migration/judge/judge.mjs
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
-
-`PRISM_ADAPTER_CMD=<exe>` runs the judge against a different adapter.
 
 ## Project structure
 
@@ -98,13 +95,28 @@ crates/
   prism-app/      prism.exe: window, global hotkey, tray, updater host
   prism-ui/       views and state
   prism-core/     backend: Windows integration, file index, search, taskbar, audio
-  prism-judge/    JSON adapter for the behavior judge
   prism-vocab/    shared settings values and app source names
 vendor/gpui/      GPUI 0.2.2 with Prism's patches (PRISM-PATCHES.md)
 packaging/        installer build, NSIS script, version check, release publisher
-migration/        behavior judge and rulebook
 oploop/           performance ledger, benchmarks, functional test of the real app
 ```
+
+- Start and focus: [`main.rs`](crates/prism-app/src/main.rs) receives host messages;
+  [`shell.rs`](crates/prism-app/src/shell.rs) owns the window lifecycle. [`win_key.rs`](crates/prism-core/src/win_key.rs)
+  and [`shell_bridge.rs`](crates/prism-core/src/shell_bridge.rs) handle the Windows input path.
+- Search: the [palette](crates/prism-ui/src/features/palette) requests results through
+  [`bridge.rs`](crates/prism-ui/src/lib/bridge.rs). The [backend](crates/prism-core/src/backend.rs)
+  serves Phase 1 from [`query/`](crates/prism-core/src/query) and file results from [`catalog/`](crates/prism-core/src/catalog).
+
+## Profiling
+
+`cargo build --locked --profile profiling -p prism-app` builds `target/profiling/prism.exe` with
+release optimizations and source line information. Run the same benchmark against a baseline and a
+candidate. Start with the [benchmark guide](oploop/bench/README.md) for offline and real desktop runs.
+
+Normal launcher runs do not write timing reports. For a short in-app trace, set `PRISM_PERF_LOG` to a fresh
+JSONL path for one process. The file stops at 2 MiB. End-to-end benchmarks replace their previous
+default report; use `--out` to keep a run.
 
 ## Release
 
