@@ -407,6 +407,98 @@ const NEEDLES_BY_LEAD: [u32; 128] = {
     table
 };
 
+/// `LOCATION_PENALTIES` needles whose final path segment starts with a given
+/// ASCII-lowercase byte: one bit per needle.
+const NEEDLES_BY_TAIL_LEAD: [u32; 128] = {
+    let mut table = [0u32; 128];
+    let mut index = 0;
+    while index < LOCATION_PENALTIES.len() {
+        let bytes = LOCATION_PENALTIES[index].0.as_bytes();
+        let mut pos = bytes.len() - 2;
+        while pos > 0 && bytes[pos] != b'\\' {
+            pos -= 1;
+        }
+        let lead = bytes[pos + 1].to_ascii_lowercase();
+        table[lead as usize] |= 1 << index;
+        index += 1;
+    }
+    table
+};
+
+/// Result of checking whether entering folder `lower_name` below a parent
+/// carrying `parent_penalty` can increase `path_penalty`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FolderPenalty {
+    /// No needle ends with `lower_name` with a higher penalty: inherit `parent_penalty`.
+    Unchanged,
+    /// A single-segment needle (`\<name>\`) applies and no higher multi-segment
+    /// needle ends with `lower_name`.
+    Exact(i32),
+    /// A multi-segment needle with penalty above `parent_penalty` ends with
+    /// `lower_name`; evaluate `path_penalty` on the full folder path.
+    NeedFullPath,
+}
+
+/// Fast-path filter for `SegmentBuilder`: skips materializing full folder paths
+/// for the >99% of directories whose name cannot match any `LOCATION_PENALTIES`
+/// tail above `parent_penalty`.
+#[inline]
+pub(super) fn folder_penalty_hint(lower_name: &str, parent_penalty: i32) -> FolderPenalty {
+    let bytes = lower_name.as_bytes();
+    let Some(&lead) = bytes.first().filter(|b| b.is_ascii()) else {
+        return FolderPenalty::Unchanged;
+    };
+    let mut candidates = NEEDLES_BY_TAIL_LEAD[lead as usize];
+    if candidates == 0 {
+        return FolderPenalty::Unchanged;
+    }
+    let mut best_single = parent_penalty;
+    let mut max_multi = parent_penalty;
+    while candidates != 0 {
+        let (needle, value) = LOCATION_PENALTIES[candidates.trailing_zeros() as usize];
+        candidates &= candidates - 1;
+        if value <= parent_penalty {
+            continue;
+        }
+        let inner = &needle[1..needle.len() - 1];
+        match inner.rsplit_once('\\') {
+            None => {
+                if inner == lower_name && value > best_single {
+                    best_single = value;
+                }
+            }
+            Some((_, tail)) => {
+                if tail == lower_name && value > max_multi {
+                    max_multi = value;
+                }
+            }
+        }
+    }
+    if max_multi > best_single {
+        FolderPenalty::NeedFullPath
+    } else if best_single > parent_penalty {
+        FolderPenalty::Exact(best_single)
+    } else {
+        FolderPenalty::Unchanged
+    }
+}
+
+/// Noise penalty that depends only on the entry's lowercase filename.
+#[inline]
+pub(super) fn file_name_penalty(lower_name: &str) -> i32 {
+    let Some(&first) = lower_name.as_bytes().first() else {
+        return 0;
+    };
+    if !matches!(first, b'd' | b't' | b'p' | b'h' | b's' | b'n') {
+        return 0;
+    }
+    if NOISE_FILE_NAMES.contains(&lower_name) || lower_name.starts_with("ntuser.dat") {
+        800
+    } else {
+        0
+    }
+}
+
 pub fn path_penalty(display_path: &str, lower_name: &str) -> i32 {
     // Every location needle starts with a separator, so a match can only
     // begin at a backslash. Testing the needles there, instead of sliding them
@@ -433,10 +525,7 @@ pub fn path_penalty(display_path: &str, lower_name: &str) -> i32 {
             }
         }
     }
-    if NOISE_FILE_NAMES.contains(&lower_name) || lower_name.starts_with("ntuser.dat") {
-        penalty = penalty.max(800);
-    }
-    penalty
+    penalty.max(file_name_penalty(lower_name))
 }
 
 pub fn target_score(query: &str, target: &str) -> Option<i32> {
@@ -693,5 +782,25 @@ mod tests {
         // appeared across two different code points.
         assert_eq!(target_score("é", "à©"), None);
         assert!(target_score("ün", "üxnx.txt").is_some());
+    }
+
+    #[test]
+    fn folder_penalty_hint_matches_path_penalty_for_every_needle() {
+        for &(needle, expected) in LOCATION_PENALTIES {
+            let path = format!("C:{needle}");
+            let inner = &needle[1..needle.len() - 1];
+            let tail = inner.rsplit('\\').next().unwrap();
+            let resolved = match folder_penalty_hint(tail, 0) {
+                FolderPenalty::Unchanged => 0,
+                FolderPenalty::Exact(value) => value,
+                FolderPenalty::NeedFullPath => path_penalty(&path, ""),
+            };
+            assert_eq!(resolved, expected, "needle {needle}");
+        }
+        assert_eq!(folder_penalty_hint("documents", 0), FolderPenalty::Unchanged);
+        assert_eq!(folder_penalty_hint("windows", 700), FolderPenalty::Unchanged);
+        assert_eq!(folder_penalty_hint("windows", 200), FolderPenalty::Exact(600));
+        assert_eq!(folder_penalty_hint("temp", 200), FolderPenalty::NeedFullPath);
+        assert_eq!(folder_penalty_hint("temp", 600), FolderPenalty::Unchanged);
     }
 }

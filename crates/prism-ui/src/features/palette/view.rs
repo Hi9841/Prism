@@ -95,7 +95,6 @@ struct ReorderDragState {
 struct FileDragState {
     item: PaletteItem,
     start: Point<Pixels>,
-    active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,12 +124,23 @@ struct CategoryGripProps<'a> {
     dragging: bool,
 }
 
-/// Which drag a pointer-down on a row icon started (the pointer captured by the row).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveDrag {
-    Reorder,
-    File,
-    Category,
+/// Mutually exclusive pointer drag state owned by the palette view.
+enum DragState {
+    Idle,
+    Reorder(ReorderDragState),
+    Category(CategoryDragState),
+    FilePending(FileDragState),
+    FileNative { item: PaletteItem, _task: Task<()> },
+}
+
+impl DragState {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_native(&self) -> bool {
+        matches!(self, Self::FileNative { .. })
+    }
 }
 
 fn reorder_item_id(item: &PaletteItem) -> Option<String> {
@@ -260,16 +270,12 @@ pub struct Palette {
     revealed: Option<FocusHandle>,
     wheel: Rc<RefCell<crate::gfx::WheelScroll>>,
     targets: Rc<RefCell<HitTargets>>,
-    reorder_drag: Option<ReorderDragState>,
-    category_drag: Option<CategoryDragState>,
-    file_drag: Option<FileDragState>,
-    active_drag: Option<ActiveDrag>,
+    drag: DragState,
     pending_point: Option<Point<Pixels>>,
     frame_scheduled: bool,
     suppress_click: bool,
     leaving_preview: Option<(ReorderDragState, Instant)>,
     leave_task: Option<Task<()>>,
-    file_drag_task: Option<Task<()>>,
     result_menu: Option<Entity<ResultContextMenu>>,
     result_menu_sub: Option<gpui::Subscription>,
     power_menu: Entity<PowerMenu>,
@@ -332,16 +338,12 @@ impl Palette {
             revealed: None,
             wheel: Rc::default(),
             targets: Rc::default(),
-            reorder_drag: None,
-            category_drag: None,
-            file_drag: None,
-            active_drag: None,
+            drag: DragState::Idle,
             pending_point: None,
             frame_scheduled: false,
             suppress_click: false,
             leaving_preview: None,
             leave_task: None,
-            file_drag_task: None,
             result_menu: None,
             result_menu_sub: None,
             power_menu,
@@ -400,7 +402,7 @@ impl Palette {
     fn on_search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let composing = self.input.read(cx).is_composing();
         // Escape also cancels a drag in progress (a window keydown listener).
-        if event.keystroke.key == "escape" && (self.reorder_drag.is_some() || self.category_drag.is_some() || self.file_drag.is_some()) {
+        if event.keystroke.key == "escape" && !self.drag.is_idle() {
             self.cancel_drags(cx);
         }
         // The search field's `onKeyDown`: a focused button gets no palette
@@ -661,27 +663,48 @@ impl Palette {
     /* ---------------- pointer drags (A6) ---------------- */
 
     fn start_reorder_drag(&mut self, item: PaletteItem, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.reorder_drag = Some(ReorderDragState { item, start: position, pos: position, active: false, picked_at: None, target_item_id: None });
-        self.active_drag = Some(ActiveDrag::Reorder);
+        if self.drag.is_native() {
+            return;
+        }
+        self.drag = DragState::Reorder(ReorderDragState {
+            item,
+            start: position,
+            pos: position,
+            active: false,
+            picked_at: None,
+            target_item_id: None,
+        });
         cx.notify();
     }
 
     fn start_file_drag(&mut self, item: PaletteItem, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.file_drag = Some(FileDragState { item, start: position, active: false });
-        self.active_drag = Some(ActiveDrag::File);
+        if self.drag.is_native() {
+            return;
+        }
+        self.drag = DragState::FilePending(FileDragState { item, start: position });
         cx.notify();
     }
 
     fn start_category_drag(&mut self, kind: CategoryKind, id: String, label: String, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.category_drag =
-            Some(CategoryDragState { kind, id, label, start: position, pos: position, active: false, picked_at: None, target_id: None });
-        self.active_drag = Some(ActiveDrag::Category);
+        if self.drag.is_native() {
+            return;
+        }
+        self.drag = DragState::Category(CategoryDragState {
+            kind,
+            id,
+            label,
+            start: position,
+            pos: position,
+            active: false,
+            picked_at: None,
+            target_id: None,
+        });
         cx.notify();
     }
 
     /// One apply per frame, like the original's requestAnimationFrame coalescing (A9).
     fn pointer_move(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_drag.is_none() {
+        if self.drag.is_idle() || self.drag.is_native() {
             return;
         }
         self.pending_point = Some(position);
@@ -716,10 +739,10 @@ impl Palette {
 
     fn apply_drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let zoom = self.zoom(cx);
-        match self.active_drag {
-            Some(ActiveDrag::Reorder) => {
+        let mut launch_file_item: Option<PaletteItem> = None;
+        match &mut self.drag {
+            DragState::Reorder(drag) => {
                 let targets = self.targets.borrow();
-                let Some(drag) = self.reorder_drag.as_mut() else { return };
                 let active = drag.active || Self::crossed(drag.start, position, zoom);
                 let hovered = if active { Self::target_at(&targets.reorder, targets.viewport, position) } else { None };
                 let source = reorder_item_id(&drag.item);
@@ -732,9 +755,8 @@ impl Palette {
                 }
                 drag.active = active;
             }
-            Some(ActiveDrag::Category) => {
+            DragState::Category(drag) => {
                 let targets = self.targets.borrow();
-                let Some(drag) = self.category_drag.as_mut() else { return };
                 let active = drag.active || Self::crossed(drag.start, position, zoom);
                 let list = if drag.kind == CategoryKind::Section { &targets.sections } else { &targets.groups };
                 let hovered = if active { Self::target_at(list, targets.viewport, position) } else { None };
@@ -745,24 +767,24 @@ impl Palette {
                 }
                 drag.active = active;
             }
-            Some(ActiveDrag::File) => {
-                let Some(drag) = self.file_drag.as_mut() else { return };
-                if !drag.active && Self::crossed(drag.start, position, zoom) {
-                    drag.active = true;
-                    self.start_native_file_drag(window, cx);
+            DragState::FilePending(drag) => {
+                if Self::crossed(drag.start, position, zoom) {
+                    launch_file_item = Some(drag.item.clone());
                 }
             }
-            None => {}
+            DragState::Idle | DragState::FileNative { .. } => {}
+        }
+        if let Some(item) = launch_file_item {
+            self.start_native_file_drag(item, window, cx);
         }
         cx.notify();
     }
 
     /// The OLE drag runs from a foreground task outside every GPUI callback (A7).
-    fn start_native_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.file_drag.as_ref().map(|d| d.item.clone()) else { return };
+    fn start_native_file_drag(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<String> = item.shell_path.clone().into_iter().collect();
         let app = self.app.clone();
-        self.file_drag_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let drag = cx.update(|_, cx| bridge::shell(cx).start_file_drag(paths, cx));
             if let Ok(task) = drag
                 && let Err(error) = task.await
@@ -772,13 +794,13 @@ impl Palette {
                 });
             }
             let _ = this.update(cx, |this, cx| {
-                this.file_drag = None;
-                if this.active_drag == Some(ActiveDrag::File) {
-                    this.active_drag = None;
+                if this.drag.is_native() {
+                    this.drag = DragState::Idle;
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.drag = DragState::FileNative { item, _task: task };
     }
 
     /// Ends the captured pointer. Returns true when a drag happened (the release
@@ -787,21 +809,23 @@ impl Palette {
         if let Some(position) = self.pending_point.take() {
             self.apply_drag(position, window, cx);
         }
-        let dragged = match self.active_drag.take() {
-            Some(ActiveDrag::Reorder) => {
-                let Some(drag) = self.reorder_drag.take() else { return false };
-                if drag.active
+        if self.drag.is_native() {
+            return true;
+        }
+        let dragged = match std::mem::replace(&mut self.drag, DragState::Idle) {
+            DragState::Reorder(drag) => {
+                let active = drag.active;
+                if active
                     && let Some(target) = drag.target_item_id.clone()
                 {
                     self.reorder_item(&drag.item, &target, cx);
                 }
-                if drag.active {
-                    self.animate_preview_out(drag.clone(), cx);
+                if active {
+                    self.animate_preview_out(drag, cx);
                 }
-                drag.active
+                active
             }
-            Some(ActiveDrag::Category) => {
-                let Some(drag) = self.category_drag.take() else { return false };
+            DragState::Category(drag) => {
                 if drag.active
                     && let Some(target) = drag.target_id.clone()
                 {
@@ -819,14 +843,8 @@ impl Palette {
                 }
                 drag.active
             }
-            Some(ActiveDrag::File) => {
-                let active = self.file_drag.as_ref().is_some_and(|d| d.active);
-                if !active {
-                    self.file_drag = None;
-                }
-                active
-            }
-            None => false,
+            DragState::FilePending(_) | DragState::Idle => false,
+            DragState::FileNative { .. } => true,
         };
         cx.notify();
         dragged
@@ -845,10 +863,9 @@ impl Palette {
 
     fn cancel_drags(&mut self, cx: &mut Context<Self>) {
         self.pending_point = None;
-        self.reorder_drag = None;
-        self.category_drag = None;
-        self.file_drag = None;
-        self.active_drag = None;
+        if !self.drag.is_native() {
+            self.drag = DragState::Idle;
+        }
         cx.notify();
     }
 
@@ -949,7 +966,7 @@ impl Palette {
             .when(dragged, |d| d.opacity(0.42))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 // A drag holds the pointer (pointer capture): other rows do not select.
-                if this.active_drag.is_some() || this.row_pointer == Some(event.position) {
+                if !this.drag.is_idle() || this.row_pointer == Some(event.position) {
                     return;
                 }
                 this.row_pointer = Some(event.position);
@@ -1370,13 +1387,19 @@ impl Palette {
         let pinned_apps = self.app.read(cx).settings.pinned_apps.clone();
         let quick_collapsed_setting = self.app.read(cx).settings.quick_access_collapsed;
         let section_reorderable = query.trim().is_empty();
-        let dragged_id = match (&self.reorder_drag, &self.file_drag) {
-            (Some(d), _) if d.active => reorder_item_id(&d.item),
-            (_, Some(d)) if d.active => Some(d.item.id.clone()),
+        let dragged_id = match &self.drag {
+            DragState::Reorder(d) if d.active => reorder_item_id(&d.item),
+            DragState::FileNative { item, .. } => Some(item.id.clone()),
             _ => None,
         };
-        let drop_target = self.reorder_drag.as_ref().filter(|d| d.active).and_then(|d| d.target_item_id.clone());
-        let category = self.category_drag.clone();
+        let drop_target = match &self.drag {
+            DragState::Reorder(d) if d.active => d.target_item_id.clone(),
+            _ => None,
+        };
+        let category = match &self.drag {
+            DragState::Category(d) => Some(d.clone()),
+            _ => None,
+        };
 
         let mut rows_seen = None;
         let culling = {
@@ -1887,8 +1910,8 @@ impl Palette {
         let clamp = |value: f32, min: f32, max: f32| value.min(max.max(min)).max(min);
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         // ReorderDragPreview: left of the pointer, clamped 8px inside the window.
-        let reorder = match (&self.reorder_drag, &self.leaving_preview) {
-            (Some(drag), _) if drag.active => Some((drag.clone(), None)),
+        let reorder = match (&self.drag, &self.leaving_preview) {
+            (DragState::Reorder(drag), _) if drag.active => Some((drag.clone(), None)),
             (_, Some((drag, since))) => Some((drag.clone(), Some(*since))),
             _ => None,
         };
@@ -1940,7 +1963,10 @@ impl Palette {
                     .into_any_element(),
             );
         }
-        let drag = self.category_drag.as_ref().filter(|d| d.active)?;
+        let DragState::Category(drag) = &self.drag else { return None };
+        if !drag.active {
+            return None;
+        }
         let (w, h) = (208.0 * zoom, 48.0 * zoom);
         let x = clamp(f32::from(drag.pos.x) + 14.0 * zoom, 8.0 * zoom, vw - w - 8.0 * zoom);
         let y = clamp(f32::from(drag.pos.y) - h / 2.0, 8.0 * zoom, vh - h - 8.0 * zoom);
@@ -2184,7 +2210,7 @@ impl Render for Palette {
         let previews = self.render_previews(&t, zoom, window, cx);
 
         // Window-level pointer listeners while a drag owns the pointer (A6).
-        let listeners = self.active_drag.map(|_| {
+        let listeners = (!self.drag.is_idle()).then(|| {
             let weak = cx.weak_entity();
             canvas(
                 |_, _, _| (),
@@ -2199,8 +2225,8 @@ impl Render for Palette {
                     window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                             let _ = w.update(cx, |this, cx| {
-                                let file_item = match this.active_drag {
-                                    Some(ActiveDrag::File) => this.file_drag.as_ref().map(|d| d.item.clone()),
+                                let file_item = match &this.drag {
+                                    DragState::FilePending(d) => Some(d.item.clone()),
                                     _ => None,
                                 };
                                 let dragged = this.pointer_up(window, cx);

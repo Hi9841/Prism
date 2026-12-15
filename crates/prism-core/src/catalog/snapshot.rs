@@ -421,7 +421,7 @@ fn write_segment(out: &mut StreamOut, segment: &Segment) -> Result<(), String> {
                 .iter()
                 .copied()
                 .chain(delta.variants_lower.iter().copied())
-                .map(|old_lower| old_to_new[old_lower as usize]),
+                .map(|old_lower| old_to_new.get(old_lower as usize).copied().unwrap_or(0)),
         )?;
 
         out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.parent_of(e)))?;
@@ -430,7 +430,7 @@ fn write_segment(out: &mut StreamOut, segment: &Segment) -> Result<(), String> {
             (0..entry_count).map(|e| {
                 let d = segment.display_of(e);
                 if d != NONE && d & VARIANT_TAG == 0 {
-                    old_to_new[d as usize]
+                    old_to_new.get(d as usize).copied().unwrap_or(d)
                 } else {
                     d
                 }
@@ -480,11 +480,8 @@ enum ReadMode {
     /// Full CRC32 + UTF-8 + structural verification.
     Verify,
     /// Header, volume count, metadata, `len_offsets`, section bounds/alignment,
-    /// and trailer only (zero payload page faults; safe lazy UTF-8).
+    /// and trailer only (zero payload page faults; checked UTF-8 on every read).
     Fast,
-    /// Same fast mapping as `Fast` for a file this process just streamed and
-    /// synced (`utf8_verified = true`).
-    Trusted,
 }
 
 struct MmapIn {
@@ -581,15 +578,11 @@ impl MmapIn {
     fn text_buf(&mut self) -> Result<TextBuf, String> {
         let (offset, len) = self.next_section()?;
         let buf = Buf::<u8>::mapped(Arc::clone(&self.mmap), offset, len)?;
-        match self.mode {
-            ReadMode::Verify => {
-                let text = TextBuf::from_buf_unverified(buf);
-                text.validate_utf8()?;
-                Ok(text)
-            }
-            ReadMode::Fast => Ok(TextBuf::from_buf_unverified(buf)),
-            ReadMode::Trusted => Ok(TextBuf::from_buf_trusted(buf)),
+        let text = TextBuf::from_buf(buf);
+        if self.mode == ReadMode::Verify {
+            text.validate_utf8()?;
         }
+        Ok(text)
     }
 
     fn u32_buf(&mut self) -> Result<Buf<u32>, String> {
@@ -673,13 +666,6 @@ pub(super) fn read(path: &Path) -> Result<Vec<Segment>, String> {
 /// asynchronously to scrub the full file.
 pub(super) fn read_fast(path: &Path) -> Result<Vec<Segment>, String> {
     read_inner(path, ReadMode::Fast)
-}
-
-/// Re-maps a snapshot file that `FileStore::save` just streamed and synced,
-/// skipping redundant full-file CRC and bounds scans so the write lock stays
-/// sub-millisecond.
-pub(super) fn read_trusted(path: &Path) -> Result<Vec<Segment>, String> {
-    read_inner(path, ReadMode::Trusted)
 }
 
 /// Full background integrity scrub of `path` using a temporary `Mmap` that is

@@ -231,3 +231,9 @@
     `maybe!`, `post_inc`, `measure`, `defer`/`Deferred`, `ArcCow`, `SanitizedPath`, `new_std_command`),
     dropping `regex`, `globset`, `rust-embed`, `async_zip`, `async-compression`, `sha2`, `tempfile`,
     `serde_json_lenient`, and their transitive crates.
+40. `src/platform/windows/window.rs` (`WindowsDragDropHandler::DragEnter`) and
+    `src/platform/windows/clipboard.rs` (`read_files_from_clipboard`): pass `HDROP(idata.u.hGlobal.0)`
+    directly to `with_file_names` instead of dereferencing `idata.u.hGlobal.0 as *mut HDROP` (which read
+    `DROPFILES.pFiles` = `0x14` as an `HDROP` handle and caused `0xc0000005` in
+    `windows.storage.dll!DragQueryFileAorW` during outgoing `DoDragDrop`), check `TYMED_HGLOBAL`, and
+    guard `ReleaseStgMedium` with a drop guard so early returns never leak the medium.

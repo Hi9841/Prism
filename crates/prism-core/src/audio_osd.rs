@@ -142,7 +142,7 @@ fn osd_thread_proc(start_generation: u64) {
         let hwnd = match hwnd {
             Ok(h) => h,
             Err(_) => {
-                finish_failed_osd_thread(start_generation);
+                finish_osd_thread(start_generation);
                 return;
             }
         };
@@ -160,12 +160,12 @@ fn osd_thread_proc(start_generation: u64) {
             DispatchMessageW(&msg);
         }
 
-        OSD_HWND.store(0, Ordering::SeqCst);
-        OSD_THREAD_INITIALIZED.store(false, Ordering::SeqCst);
+        finish_osd_thread(start_generation);
     }
 }
 
-fn finish_failed_osd_thread(start_generation: u64) {
+fn finish_osd_thread(start_generation: u64) {
+    OSD_HWND.store(0, Ordering::SeqCst);
     OSD_THREAD_INITIALIZED.store(false, Ordering::SeqCst);
     if should_retry_osd_thread(
         start_generation,
