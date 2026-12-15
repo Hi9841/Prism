@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "prism-app"
-version = "1.0.35"
+version = "1.0.36"
 dependencies = [
  "embed-resource",
  "futures",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "1.0.35"
+version = "1.0.36"
 dependencies = [
  "base64",
  "crc32fast",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "prism-ui"
-version = "1.0.35"
+version = "1.0.36"
 dependencies = [
  "base64",
  "futures",
@@ -2332,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "prism-vocab"
-version = "1.0.35"
+version = "1.0.36"
 
 [[package]]
 name = "proc-macro-crate"
