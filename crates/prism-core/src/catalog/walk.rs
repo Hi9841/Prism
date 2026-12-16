@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -203,14 +203,43 @@ pub struct WalkStats {
     pub ms: u64,
 }
 
-/// Threads of `walk_volume`. A few threads over a work stack of folders.
+/// Threads of a background walk (`walk_volume`).
 pub const WALK_THREADS: usize = 3;
 
-/// Nodes a worker collects before it sends them to the sink thread.
-const SEND_BATCH: usize = 2048;
+/// Thread count for a cold first-time index build (balanced for NVMe + NTFS
+/// metadata concurrency without starving interactive UI).
+pub fn first_build_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 12)
+}
 
-/// Bytes of the listing buffer of one worker: one read returns about 500 entries.
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Configuration for a volume walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkOptions {
+    pub threads: usize,
+    /// When `true`, workers run at below-normal priority with Windows EcoQoS.
+    /// Cold first-time builds disable throttling so the first index finishes fast.
+    pub background_throttle: bool,
+    pub synthetic: bool,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            threads: WALK_THREADS,
+            background_throttle: true,
+            synthetic: false,
+        }
+    }
+}
+
+/// Nodes a worker collects before it sends them to the consumer.
+const SEND_BATCH: usize = 4096;
+
+/// Bytes of the listing buffer of one worker: fewer kernel round trips on large folders.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 /// How the walk numbers the entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +259,7 @@ pub fn walk_volume(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(FsNode),
 ) -> Result<WalkStats, String> {
-    walk_inner(root, exclusions, cancel, WALK_THREADS, IdMode::Frn, sink)
+    walk_volume_options(root, exclusions, cancel, WalkOptions::default(), sink)
 }
 
 /// Walks a volume that is not NTFS (or has no journal). The entries get
@@ -241,7 +270,13 @@ pub fn walk_volume_synthetic(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(FsNode),
 ) -> Result<WalkStats, String> {
-    walk_inner(root, exclusions, cancel, WALK_THREADS, IdMode::Synthetic, sink)
+    walk_volume_options(
+        root,
+        exclusions,
+        cancel,
+        WalkOptions { synthetic: true, ..WalkOptions::default() },
+        sink,
+    )
 }
 
 /// `walk_volume` or `walk_volume_synthetic` with a chosen thread count.
@@ -253,8 +288,35 @@ pub fn walk_volume_threads(
     synthetic: bool,
     sink: &mut dyn FnMut(FsNode),
 ) -> Result<WalkStats, String> {
-    let mode = if synthetic { IdMode::Synthetic } else { IdMode::Frn };
-    walk_inner(root, exclusions, cancel, threads, mode, sink)
+    walk_volume_options(
+        root,
+        exclusions,
+        cancel,
+        WalkOptions { threads, background_throttle: true, synthetic },
+        sink,
+    )
+}
+
+/// Walks `root` with explicit `options`, delivering nodes to `sink`.
+pub fn walk_volume_options(
+    root: &Path,
+    exclusions: &Exclusions,
+    cancel: &AtomicBool,
+    options: WalkOptions,
+    sink: &mut dyn FnMut(FsNode),
+) -> Result<WalkStats, String> {
+    let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
+    std::thread::scope(|scope| {
+        let walker = scope.spawn(move || {
+            walk_volume_to_sender(root, exclusions, cancel, options, sender, None)
+        });
+        for batch in receiver {
+            for node in batch {
+                sink(node);
+            }
+        }
+        walker.join().map_err(|_| "walk thread panicked".to_string())?
+    })
 }
 
 /// The record number of a folder (for a volume root on NTFS: 5).
@@ -298,21 +360,28 @@ struct WorkItem {
 
 struct Queue {
     items: Vec<WorkItem>,
-    /// Folders that a worker has taken and not finished.
+    /// Workers currently holding work (processing or with non-empty local stacks).
     active: usize,
+    /// Workers currently blocked inside `wake.wait_timeout`.
+    waiters: usize,
 }
 
 struct Ctx<'a> {
     exclusions: &'a Exclusions,
     cancel: &'a AtomicBool,
     mode: IdMode,
+    background_throttle: bool,
+    progress: Option<&'a AtomicU64>,
     queue: Mutex<Queue>,
     wake: Condvar,
-    /// Set on cancel, on a fatal error, or when the sink thread is gone.
+    /// Approximate count of idle workers waiting for work (checked lock-free).
+    idle_workers: AtomicUsize,
+    /// Set on cancel, on a fatal error, or when the consumer is gone.
     stop: AtomicBool,
     fatal: Mutex<Option<String>>,
     /// Next synthetic record number.
     next_synthetic: AtomicU64,
+    entries: AtomicU64,
     folders: AtomicU64,
     denied: AtomicU64,
 }
@@ -328,15 +397,18 @@ impl Ctx<'_> {
     }
 }
 
-fn walk_inner(
+/// Walks `root`, sending worker batches directly into `sender` (one channel,
+/// zero re-batching). Updates `progress` once per flushed batch when provided.
+pub fn walk_volume_to_sender(
     root: &Path,
     exclusions: &Exclusions,
     cancel: &AtomicBool,
-    threads: usize,
-    mode: IdMode,
-    sink: &mut dyn FnMut(FsNode),
+    options: WalkOptions,
+    sender: SyncSender<Vec<FsNode>>,
+    progress: Option<&AtomicU64>,
 ) -> Result<WalkStats, String> {
     let started = Instant::now();
+    let mode = if options.synthetic { IdMode::Synthetic } else { IdMode::Frn };
     let path = display_root(root);
     let record = match mode {
         IdMode::Frn => root_record(root)?,
@@ -346,32 +418,27 @@ fn walk_inner(
         exclusions,
         cancel,
         mode,
-        queue: Mutex::new(Queue { items: Vec::new(), active: 0 }),
+        background_throttle: options.background_throttle,
+        progress,
+        queue: Mutex::new(Queue { items: Vec::new(), active: 0, waiters: 0 }),
         wake: Condvar::new(),
+        idle_workers: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         fatal: Mutex::new(None),
         next_synthetic: AtomicU64::new(1),
+        entries: AtomicU64::new(0),
         folders: AtomicU64::new(0),
         denied: AtomicU64::new(0),
     };
 
     ctx.queue.lock().unwrap().items.push(WorkItem { path, record });
-    let entries = std::thread::scope(|scope| {
-        let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
-        for _ in 0..threads.max(1) {
+    std::thread::scope(|scope| {
+        for _ in 0..options.threads.max(1) {
             let sender = sender.clone();
             let ctx = &ctx;
             scope.spawn(move || worker(ctx, sender));
         }
         drop(sender);
-        let mut entries = 0u64;
-        for batch in receiver {
-            entries += batch.len() as u64;
-            for node in batch {
-                sink(node);
-            }
-        }
-        entries
     });
 
     if cancel.load(Ordering::Relaxed) {
@@ -381,34 +448,84 @@ fn walk_inner(
         return Err(message);
     }
     Ok(WalkStats {
-        entries,
+        entries: ctx.entries.load(Ordering::Relaxed),
         folders: ctx.folders.load(Ordering::Relaxed),
         denied: ctx.denied.load(Ordering::Relaxed),
         ms: started.elapsed().as_millis() as u64,
     })
 }
 
-/// One walk thread: take a folder, list it, push its subfolders, send its nodes.
+struct WorkerScratch {
+    buffer: Vec<u64>,
+    raw_entries: Vec<RawEntry>,
+    wide_path: Vec<u16>,
+    utf16_units: Vec<u16>,
+    lower_path: String,
+    lower_name: String,
+    lower_child: String,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            buffer: vec![0u64; READ_BUFFER_BYTES / 8],
+            raw_entries: Vec::with_capacity(256),
+            wide_path: Vec::with_capacity(260),
+            utf16_units: Vec::with_capacity(260),
+            lower_path: String::with_capacity(260),
+            lower_name: String::with_capacity(128),
+            lower_child: String::with_capacity(260),
+        }
+    }
+}
+
+/// One walk thread: walks subtrees on a local DFS stack (avoiding global queue
+/// contention and keeping parent/child nodes ordered in each batch), spilling
+/// shallowest folders to the shared queue whenever another worker is idle.
 fn worker(ctx: &Ctx<'_>, sender: SyncSender<Vec<FsNode>>) {
-    let _priority = BackgroundGuard::new();
-    let mut buffer = vec![0u64; READ_BUFFER_BYTES / 8];
-    let mut pending: Vec<FsNode> = Vec::new();
+    let _priority = ctx.background_throttle.then(BackgroundGuard::new);
+    let mut scratch = WorkerScratch::new();
+    let mut pending: Vec<FsNode> = Vec::with_capacity(SEND_BATCH);
+    let mut local: Vec<WorkItem> = Vec::with_capacity(64);
+    let mut busy = false;
     loop {
-        let item = {
+        if ctx.should_stop() {
+            if busy {
+                let mut queue = ctx.queue.lock().unwrap();
+                queue.active -= 1;
+                if queue.waiters > 0 {
+                    ctx.wake.notify_all();
+                }
+            }
+            flush(&sender, &mut pending, ctx);
+            return;
+        }
+
+        let item = if let Some(item) = local.pop() {
+            item
+        } else {
             let mut queue = ctx.queue.lock().unwrap();
+            if busy {
+                queue.active -= 1;
+            }
             loop {
                 if ctx.should_stop() {
-                    ctx.wake.notify_all();
+                    if queue.waiters > 0 {
+                        ctx.wake.notify_all();
+                    }
                     drop(queue);
                     flush(&sender, &mut pending, ctx);
                     return;
                 }
                 if let Some(item) = queue.items.pop() {
                     queue.active += 1;
+                    busy = true;
                     break item;
                 }
                 if queue.active == 0 {
-                    ctx.wake.notify_all();
+                    if queue.waiters > 0 {
+                        ctx.wake.notify_all();
+                    }
                     drop(queue);
                     flush(&sender, &mut pending, ctx);
                     return;
@@ -418,23 +535,35 @@ fn worker(ctx: &Ctx<'_>, sender: SyncSender<Vec<FsNode>>) {
                 flush(&sender, &mut pending, ctx);
                 queue = ctx.queue.lock().unwrap();
                 if queue.items.is_empty() && queue.active > 0 && !ctx.should_stop() {
+                    queue.waiters += 1;
+                    ctx.idle_workers.fetch_add(1, Ordering::Relaxed);
                     queue = ctx
                         .wake
                         .wait_timeout(queue, Duration::from_millis(200))
                         .unwrap()
                         .0;
+                    ctx.idle_workers.fetch_sub(1, Ordering::Relaxed);
+                    queue.waiters -= 1;
                 }
             }
         };
 
-        let children = process_folder(ctx, &item, &mut buffer, &mut pending);
+        process_folder(ctx, &item, &mut scratch, &mut pending, &mut local);
 
-        {
+        // Spill the shallowest half of our local stack whenever another worker
+        // is idle so large subtrees fan out immediately without lock churn.
+        if local.len() > 1 && ctx.idle_workers.load(Ordering::Relaxed) > 0 {
+            let spill_count = local.len() / 2;
             let mut queue = ctx.queue.lock().unwrap();
-            queue.items.extend(children);
-            queue.active -= 1;
+            queue.items.extend(local.drain(..spill_count));
+            if queue.waiters > 0 {
+                if spill_count == 1 {
+                    ctx.wake.notify_one();
+                } else {
+                    ctx.wake.notify_all();
+                }
+            }
         }
-        ctx.wake.notify_all();
         if pending.len() >= SEND_BATCH {
             flush(&sender, &mut pending, ctx);
         }
@@ -445,26 +574,50 @@ fn flush(sender: &SyncSender<Vec<FsNode>>, pending: &mut Vec<FsNode>, ctx: &Ctx<
     if pending.is_empty() {
         return;
     }
-    if sender.send(std::mem::take(pending)).is_err() {
-        // The sink thread is gone.
+    let count = pending.len() as u64;
+    let batch = std::mem::replace(pending, Vec::with_capacity(SEND_BATCH));
+    if sender.send(batch).is_err() {
+        // The consumer is gone.
         ctx.halt();
+        return;
+    }
+    ctx.entries.fetch_add(count, Ordering::Relaxed);
+    if let Some(progress) = ctx.progress {
+        progress.fetch_add(count, Ordering::Relaxed);
     }
 }
 
-/// Lists one folder. Pushes its nodes to `pending` and returns its subfolders.
+fn write_lowercase(input: &str, out: &mut String) {
+    out.clear();
+    if input.is_ascii() {
+        out.reserve(input.len());
+        for byte in input.bytes() {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in input.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+}
+
+/// Lists one folder. Pushes its nodes to `pending` and appends its subfolders to `children`.
 fn process_folder(
     ctx: &Ctx<'_>,
     item: &WorkItem,
-    buffer: &mut [u64],
+    scratch: &mut WorkerScratch,
     pending: &mut Vec<FsNode>,
-) -> Vec<WorkItem> {
-    let listing = match list_folder(&item.path, ctx.mode, buffer) {
-        FolderRead::Listed(listing) => listing,
+    children: &mut Vec<WorkItem>,
+) {
+    let complete = match list_folder(&item.path, ctx.mode, scratch) {
+        FolderRead::Listed { complete } => complete,
         // Removed since its parent was listed.
-        FolderRead::Gone => return Vec::new(),
+        FolderRead::Gone => return,
         FolderRead::Denied => {
             ctx.denied.fetch_add(1, Ordering::Relaxed);
-            return Vec::new();
+            return;
         }
         FolderRead::Unsupported => {
             let mut fatal = ctx.fatal.lock().unwrap();
@@ -476,23 +629,22 @@ fn process_folder(
             }
             drop(fatal);
             ctx.halt();
-            return Vec::new();
+            return;
         }
     };
     ctx.folders.fetch_add(1, Ordering::Relaxed);
-    if !listing.complete {
+    if !complete {
         ctx.denied.fetch_add(1, Ordering::Relaxed);
     }
 
     let synthetic_base = match ctx.mode {
         IdMode::Synthetic => ctx
             .next_synthetic
-            .fetch_add(listing.entries.len() as u64, Ordering::Relaxed),
+            .fetch_add(scratch.raw_entries.len() as u64, Ordering::Relaxed),
         IdMode::Frn => 0,
     };
-    let lower_path = item.path.to_lowercase();
-    let mut children = Vec::new();
-    for (index, entry) in listing.entries.into_iter().enumerate() {
+    let mut lower_path_ready = false;
+    for (index, entry) in scratch.raw_entries.drain(..).enumerate() {
         let (record, seq) = match ctx.mode {
             IdMode::Frn => split_frn(entry.id),
             IdMode::Synthetic => (synthetic_base + index as u64, 0),
@@ -501,12 +653,26 @@ fn process_folder(
         let mut excluded = false;
         let mut link = false;
         if is_dir {
-            let lower_name = entry.name.to_lowercase();
-            let lower_child = format!("{lower_path}\\{lower_name}");
-            excluded = ctx.exclusions.is_excluded(&lower_child, &lower_name);
+            if !lower_path_ready {
+                write_lowercase(&item.path, &mut scratch.lower_path);
+                lower_path_ready = true;
+            }
+            write_lowercase(&entry.name, &mut scratch.lower_name);
+            scratch.lower_child.clear();
+            scratch.lower_child.reserve(scratch.lower_path.len() + 1 + scratch.lower_name.len());
+            scratch.lower_child.push_str(&scratch.lower_path);
+            scratch.lower_child.push('\\');
+            scratch.lower_child.push_str(&scratch.lower_name);
+            excluded = ctx
+                .exclusions
+                .is_excluded(&scratch.lower_child, &scratch.lower_name);
             link = is_link_folder(entry.attributes, entry.reparse_tag);
             if !excluded && !link {
-                children.push(WorkItem { path: format!("{}\\{}", item.path, entry.name), record });
+                let mut child_path = String::with_capacity(item.path.len() + 1 + entry.name.len());
+                child_path.push_str(&item.path);
+                child_path.push('\\');
+                child_path.push_str(&entry.name);
+                children.push(WorkItem { path: child_path, record });
             }
         }
         pending.push(FsNode {
@@ -519,7 +685,6 @@ fn process_folder(
             link,
         });
     }
-    children
 }
 
 /// True for a junction, a symlink or a mount point folder: a reparse folder
@@ -552,14 +717,8 @@ struct RawEntry {
     id: u64,
 }
 
-struct Listing {
-    entries: Vec<RawEntry>,
-    /// False when the listing stopped before its end.
-    complete: bool,
-}
-
 enum FolderRead {
-    Listed(Listing),
+    Listed { complete: bool },
     /// The folder does not exist (any more).
     Gone,
     /// The folder exists and cannot be opened.
@@ -596,17 +755,48 @@ enum ParseEnd {
     Stopped,
 }
 
+/// Decodes UTF-16LE bytes into a `String`, using a fast ASCII path without
+/// allocating an intermediate `Vec<u16>`.
+fn decode_utf16le_name(raw: &[u8], scratch: &mut Vec<u16>) -> String {
+    let pairs = raw.as_chunks::<2>().0;
+    if pairs.iter().all(|pair| pair[1] == 0 && pair[0] < 0x80) {
+        let mut name = String::with_capacity(pairs.len());
+        for pair in pairs {
+            name.push(pair[0] as char);
+        }
+        return name;
+    }
+    scratch.clear();
+    scratch.reserve(pairs.len());
+    for pair in pairs {
+        scratch.push(u16::from_le_bytes(*pair));
+    }
+    String::from_utf16_lossy(scratch)
+}
+
+#[cfg(test)]
+fn parse_buffer(
+    bytes: &[u8],
+    layout: &Layout,
+    entries: &mut Vec<RawEntry>,
+    repeats: &mut u32,
+) -> ParseEnd {
+    let mut scratch = Vec::new();
+    parse_buffer_with_scratch(bytes, layout, entries, repeats, &mut scratch)
+}
+
 /// Reads the entries of one filled buffer. `repeats` counts the entries that
 /// equal the one before them.
 ///
 /// NTFS enumeration can return the same entry again and again when the folder
 /// changes at the same time (database folders, browser caches, temp churn). A
 /// listing that repeats an entry 4 times in a row is stopped.
-fn parse_buffer(
+fn parse_buffer_with_scratch(
     bytes: &[u8],
     layout: &Layout,
     entries: &mut Vec<RawEntry>,
     repeats: &mut u32,
+    utf16_scratch: &mut Vec<u16>,
 ) -> ParseEnd {
     let mut offset = 0usize;
     loop {
@@ -624,14 +814,10 @@ fn parse_buffer(
         if !name_bytes.is_multiple_of(2) || name_end.is_none_or(|end| end > bytes.len()) {
             return ParseEnd::Stopped;
         }
-        let units: Vec<u16> = bytes[header_end..header_end + name_bytes]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        let name = String::from_utf16_lossy(&units);
-        if name != "." && name != ".." {
+        let raw_name = &bytes[header_end..header_end + name_bytes];
+        let is_dot = raw_name == [b'.', 0] || raw_name == [b'.', 0, b'.', 0];
+        if !is_dot {
+            let name = decode_utf16le_name(raw_name, utf16_scratch);
             if entries.last().is_some_and(|last| last.name == name) {
                 *repeats += 1;
                 if *repeats >= 4 {
@@ -676,13 +862,30 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
-/// Lists `path` into entries. `buffer` is reused between folders.
-fn list_folder(path: &str, mode: IdMode, buffer: &mut [u64]) -> FolderRead {
-    let wide = wide(&win32_long_path(path));
-    // SAFETY: `wide` is NUL-terminated and outlives the call.
+/// Encodes `dir` as a NUL-terminated `\\?\` long path into `out` without allocating.
+fn encode_win32_long_path(dir: &str, out: &mut Vec<u16>) {
+    out.clear();
+    let trimmed = dir.trim_end_matches(['\\', '/']);
+    let (prefix, body): (&str, &str) = if trimmed.starts_with(r"\\?\") {
+        ("", trimmed)
+    } else if let Some(stripped) = trimmed.strip_prefix(r"\\") {
+        (r"\\?\UNC\", stripped)
+    } else {
+        (r"\\?\", trimmed)
+    };
+    out.extend(prefix.encode_utf16());
+    out.extend(body.encode_utf16());
+    out.push(b'\\' as u16);
+    out.push(0);
+}
+
+/// Lists `path` into `scratch.raw_entries`, reusing worker buffers across folders.
+fn list_folder(path: &str, mode: IdMode, scratch: &mut WorkerScratch) -> FolderRead {
+    encode_win32_long_path(path, &mut scratch.wide_path);
+    // SAFETY: `scratch.wide_path` is NUL-terminated and outlives the call.
     let handle = unsafe {
         CreateFileW(
-            PCWSTR(wide.as_ptr()),
+            PCWSTR(scratch.wide_path.as_ptr()),
             FILE_LIST_DIRECTORY.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
@@ -708,18 +911,19 @@ fn list_folder(path: &str, mode: IdMode, buffer: &mut [u64]) -> FolderRead {
         IdMode::Frn => (FileIdExtdDirectoryInfo, &LAYOUT_EXTD),
         IdMode::Synthetic => (FileFullDirectoryInfo, &LAYOUT_FULL),
     };
-    let mut listing = Listing { entries: Vec::new(), complete: true };
+    scratch.raw_entries.clear();
+    let mut complete = true;
     let mut repeats = 0u32;
     let mut first_read = true;
     let mut unsupported = false;
-    let buffer_bytes = buffer.len() * 8;
+    let buffer_bytes = scratch.buffer.len() * 8;
     loop {
-        // SAFETY: `buffer` is writable for its whole length and 8-byte aligned.
+        // SAFETY: `scratch.buffer` is writable for its whole length and 8-byte aligned.
         let read = unsafe {
             GetFileInformationByHandleEx(
                 handle,
                 class,
-                buffer.as_mut_ptr().cast(),
+                scratch.buffer.as_mut_ptr().cast(),
                 buffer_bytes as u32,
             )
         };
@@ -731,16 +935,24 @@ fn list_folder(path: &str, mode: IdMode, buffer: &mut [u64]) -> FolderRead {
                 if first_read && matches!(win32, 1 | 50 | 87) {
                     unsupported = true;
                 } else {
-                    listing.complete = false;
+                    complete = false;
                 }
             }
             break;
         }
         first_read = false;
-        // SAFETY: `buffer` was filled by the call above; the slice covers it.
-        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer_bytes) };
-        if parse_buffer(bytes, layout, &mut listing.entries, &mut repeats) == ParseEnd::Stopped {
-            listing.complete = false;
+        // SAFETY: `scratch.buffer` was filled by the call above; the slice covers it.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(scratch.buffer.as_ptr().cast::<u8>(), buffer_bytes) };
+        if parse_buffer_with_scratch(
+            bytes,
+            layout,
+            &mut scratch.raw_entries,
+            &mut repeats,
+            &mut scratch.utf16_units,
+        ) == ParseEnd::Stopped
+        {
+            complete = false;
             break;
         }
     }
@@ -749,7 +961,7 @@ fn list_folder(path: &str, mode: IdMode, buffer: &mut [u64]) -> FolderRead {
     if unsupported {
         FolderRead::Unsupported
     } else {
-        FolderRead::Listed(listing)
+        FolderRead::Listed { complete }
     }
 }
 

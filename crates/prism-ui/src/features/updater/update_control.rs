@@ -223,7 +223,9 @@ impl UpdateControl {
                     cx.notify();
                 });
                 let install_update = update.clone();
-                cx.background_spawn(async move { updater::install(&install_update, &bytes) }).await
+                cx.background_spawn(async move { updater::install(&install_update, &bytes) }).await?;
+                let quit = cx.update(|cx| bridge::shell(cx).quit(cx)).map_err(|e| e.to_string())?;
+                quit.await
             }
             .await;
             let _ = this.update(cx, |this, cx| {

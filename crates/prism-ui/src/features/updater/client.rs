@@ -404,7 +404,7 @@ pub fn install(update: &Update, bytes: &[u8]) -> Result<(), String> {
     if started.0 as isize <= 32 {
         return Err(format!("could not start the installer (error {})", started.0 as isize));
     }
-    std::process::exit(0);
+    Ok(())
 }
 
 #[cfg(test)]

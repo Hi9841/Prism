@@ -1,5 +1,5 @@
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn meta(volume_id: &str, mount: &str) -> VolumeMeta {
     VolumeMeta {
@@ -1079,7 +1079,6 @@ fn load_fast_and_verify_snapshot_round_trip() {
     assert_eq!(find(&fast, "readme"), find(&store, "readme"));
     assert_eq!(find(&fast, "ünïcode"), find(&store, "ünïcode"));
     FileStore::verify_snapshot(&path).expect("verify_snapshot");
-    fast.mark_verified();
     assert_eq!(find(&fast, "readme"), find(&store, "readme"));
 
     // Flipping a payload byte fails `verify_snapshot`.
@@ -1089,6 +1088,117 @@ fn load_fast_and_verify_snapshot_round_trip() {
     let corrupt = temp.0.join("corrupt.bin");
     std::fs::write(&corrupt, &bytes).unwrap();
     assert!(FileStore::verify_snapshot(&corrupt).is_err());
+}
+
+#[test]
+fn searching_corrupted_load_fast_snapshot_never_panics_or_loops() {
+    let temp = TempDir::new();
+    let good = temp.0.join("good.bin");
+    let corrupt = temp.0.join("corrupt-arrays.bin");
+    let (store, _) = store_with(case_nodes());
+    store.save(&good).expect("save");
+
+    let segments = super::super::snapshot::read(&good).expect("read");
+    let seg = &segments[0];
+    let b = seg.base_ref();
+
+    // Corrupt UTF-8, non-monotonic ends, out-of-bounds display/parent/heads,
+    // and a self-looping `next` chain all at once.
+    let mut bad_names_text = b.names_text.as_bytes().to_vec();
+    if let Some(first) = bad_names_text.first_mut() {
+        *first = 0xff;
+    }
+    let mut bad_names_ends = b.names_ends.as_slice().to_vec();
+    if bad_names_ends.len() >= 2 {
+        bad_names_ends[0] = u32::MAX;
+    }
+    let mut bad_heads = b.names_heads.as_slice().to_vec();
+    if let Some(h) = bad_heads.last_mut() {
+        *h = 999_999;
+    }
+    let mut bad_display = b.display.as_slice().to_vec();
+    if bad_display.len() > 2 {
+        bad_display[1] = VARIANT_TAG | 99_999;
+        bad_display[2] = 99_999;
+    }
+    let mut bad_parent = b.parent.as_slice().to_vec();
+    if bad_parent.len() > 2 {
+        bad_parent[2] = 99_999;
+    }
+    let mut bad_next = b.next.as_slice().to_vec();
+    if bad_next.len() > 1 {
+        bad_next[1] = 1; // self-loop
+    }
+    let corrupt_base = Base {
+        len_offsets: b.len_offsets,
+        names_text: TextBuf::from_buf(Buf::owned(bad_names_text)),
+        names_ends: Buf::owned(bad_names_ends),
+        names_masks: Buf::owned(b.names_masks.as_slice().to_vec()),
+        names_heads: Buf::owned(bad_heads),
+        variants_text: TextBuf::from_buf(Buf::owned(vec![0xff; b.variants_text.len()])),
+        variants_ends: Buf::owned(b.variants_ends.as_slice().to_vec()),
+        variants_lower: Buf::owned(vec![99_999; b.variants_lower.len()]),
+        parent: Buf::owned(bad_parent),
+        display: Buf::owned(bad_display),
+        flags: Buf::owned(b.flags.as_slice().to_vec()),
+        seq: Buf::owned(b.seq.as_slice().to_vec()),
+        next: Buf::owned(bad_next),
+        record_keys: Buf::owned(b.record_keys.as_slice().to_vec()),
+        record_vals: Buf::owned(vec![99_999; b.record_vals.len()]),
+    };
+    super::super::snapshot::write_base(&corrupt, &seg.meta, &corrupt_base).expect("write");
+
+    assert!(FileStore::verify_snapshot(&corrupt).is_err());
+    let fast = FileStore::load_fast(&corrupt).expect("load_fast tolerates deferred checks");
+    // Exact search, typo search, and path enumeration must all finish cleanly without panicking.
+    for query in ["readme", "reame", "plain", "docs", "unmatched-typo-query"] {
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let parsed = NameQuery::new(query, &tokens);
+        let _ = fast.candidates(&parsed, 10, true, &|| false);
+    }
+    let _ = fast.paths_below("c:\\");
+}
+
+#[test]
+fn generation_save_rotates_cleanly_and_preserves_live_store_on_failure() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+
+    // First generation save publishes pointer + maps zero-copy.
+    let (gen1, _) = store.save_and_map_in(&temp.0).expect("gen1");
+    assert!(gen1.exists());
+    assert!(temp.0.join(SNAPSHOT_CURRENT_FILE).exists());
+    assert_eq!(store.memory_bytes(), 0);
+    assert!(store.mapped_bytes() > 0);
+
+    // Live delta + second generation retires gen1 cleanly.
+    store.apply(slot, &[upsert(file(95, 12, "gen2.txt"))]);
+    let (gen2, _) = store.save_and_map_in(&temp.0).expect("gen2");
+    assert_ne!(gen1, gen2);
+    assert!(gen2.exists());
+    assert!(!gen1.exists(), "retired generation should be removed after unmap");
+    assert_eq!(store.memory_bytes(), 0);
+
+    // Reload from directory finds gen2.
+    let (reloaded, loaded_path) = FileStore::load_fast_in(&temp.0).expect("load_fast_in");
+    assert_eq!(loaded_path, gen2);
+    assert_eq!(find(&reloaded, "gen2"), vec!["C:\\Users\\hi\\Docs\\gen2.txt"]);
+    drop(reloaded);
+
+    // Failure when pointer path is blocked by a directory leaves the live store intact.
+    let fail_dir = temp.0.join("blocked");
+    std::fs::create_dir_all(fail_dir.join(SNAPSHOT_CURRENT_FILE)).unwrap();
+    assert!(store.save_and_map_in(&fail_dir).is_err());
+    assert!(store.is_dirty());
+    assert_eq!(
+        find(&store, "gen2"),
+        vec!["C:\\Users\\hi\\Docs\\gen2.txt"],
+        "live store must stay searchable after a save failure"
+    );
+    assert_eq!(
+        sorted(find(&store, "report")),
+        vec!["C:\\Users\\hi\\Docs\\report.txt", "C:\\Users\\hi\\Report-2.TXT"]
+    );
 }
 
 #[test]

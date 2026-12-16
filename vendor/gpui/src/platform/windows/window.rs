@@ -885,6 +885,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        struct StgMediumGuard(STGMEDIUM);
+        impl Drop for StgMediumGuard {
+            fn drop(&mut self) {
+                unsafe { ReleaseStgMedium(&mut self.0) };
+            }
+        }
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let config = FORMATETC {
@@ -897,20 +903,24 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             let cursor_position = POINT { x: pt.x, y: pt.y };
             if idata_obj.QueryGetData(&config as _) == S_OK {
                 *pdweffect = DROPEFFECT_COPY;
-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
+                let Some(idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());
                 };
-                if idata.u.hGlobal.is_invalid() {
+                let idata = StgMediumGuard(idata);
+                if idata.0.tymed != TYMED_HGLOBAL.0 as u32 || idata.0.u.hGlobal.is_invalid() {
                     return Ok(());
                 }
-                let hdrop = idata.u.hGlobal.0 as *mut HDROP;
+                // PRISM PATCH 40: `hGlobal.0` is already the `HDROP` handle;
+                // dereferencing it as `*mut HDROP` read `DROPFILES.pFiles` (`0x14`)
+                // and faulted in `windows.storage.dll!DragQueryFileAorW`.
+                let hdrop = HDROP(idata.0.u.hGlobal.0);
                 let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(*hdrop, |file_name| {
+                with_file_names(hdrop, |file_name| {
                     if let Some(path) = PathBuf::from_str(&file_name).log_err() {
                         paths.push(path);
                     }
                 });
-                ReleaseStgMedium(&mut idata);
+                drop(idata);
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
                     .ok()

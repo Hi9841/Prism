@@ -346,16 +346,16 @@ fn read_image_for_type(format_number: u32, format: ImageFormat) -> Option<Clipbo
 }
 
 fn read_files_from_clipboard() -> Option<ClipboardEntry> {
-    let text = with_clipboard_data(CF_HDROP.0 as u32, |data_ptr, _size| {
-        let hdrop = HDROP(data_ptr);
-        let mut filenames = String::new();
-        with_file_names(hdrop, |file_name| {
-            filenames.push_str(&file_name);
-        });
-        filenames
-    })?;
+    let global = HGLOBAL(unsafe { GetClipboardData(CF_HDROP.0 as u32).ok() }?.0);
+    if global.is_invalid() {
+        return None;
+    }
+    let mut filenames = String::new();
+    with_file_names(HDROP(global.0), |file_name| {
+        filenames.push_str(&file_name);
+    });
     Some(ClipboardEntry::String(ClipboardString {
-        text,
+        text: filenames,
         metadata: None,
     }))
 }

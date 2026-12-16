@@ -46,24 +46,26 @@ pub fn is_dragging() -> bool {
     DRAG_IN_PROGRESS.load(Ordering::Acquire)
 }
 
-struct OleGuard(bool);
+struct OleGuard;
 
 impl OleGuard {
-    fn enter() -> Self {
-        Self(unsafe { OleInitialize(None).is_ok() })
+    fn enter() -> Result<Self, String> {
+        unsafe { OleInitialize(None) }
+            .map(|()| Self)
+            .map_err(|e| format!("Failed to initialize OLE for drag: {e}"))
     }
 }
 
 impl Drop for OleGuard {
     fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Ole::OleUninitialize();
-            }
+        unsafe {
+            windows::Win32::System::Ole::OleUninitialize();
         }
     }
 }
 
+/// Builds a shell `IDataObject` for `paths`. The caller must already have an
+/// initialized STA/OLE apartment on the current thread (e.g., `drag_files` or GPUI's UI thread).
 pub fn get_file_data_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
     if paths.is_empty() {
         return Err("No file paths provided for drag".to_string());
@@ -74,8 +76,6 @@ pub fn get_file_data_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
             return Err(format!("{} does not exist", path.display()));
         }
     }
-
-    let _ole = OleGuard::enter();
 
     unsafe {
         if paths.len() == 1 {
@@ -202,7 +202,9 @@ pub enum DragResult {
 /// Executes a native Windows OLE drag-and-drop operation for the given file paths.
 /// Blocks until the user either drops the files on a target application or cancels.
 pub fn drag_files(paths: &[PathBuf]) -> Result<DragResult, String> {
-    DRAG_IN_PROGRESS.store(true, Ordering::Release);
+    if DRAG_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        return Ok(DragResult::Cancelled);
+    }
     struct DragGuard;
     impl Drop for DragGuard {
         fn drop(&mut self) {
@@ -211,7 +213,7 @@ pub fn drag_files(paths: &[PathBuf]) -> Result<DragResult, String> {
     }
     let _guard = DragGuard;
 
-    let _ole = OleGuard::enter();
+    let _ole = OleGuard::enter()?;
     let data_object = get_file_data_object(paths)?;
     attach_drag_image(&data_object, paths);
     let drop_source: IDropSource = DropSource(()).into();
@@ -226,8 +228,47 @@ pub fn drag_files(paths: &[PathBuf]) -> Result<DragResult, String> {
         );
         if hr == DRAGDROP_S_DROP {
             Ok(DragResult::Dropped)
-        } else {
+        } else if hr == DRAGDROP_S_CANCEL || hr == S_OK {
             Ok(DragResult::Cancelled)
+        } else {
+            Err(format!("DoDragDrop failed: {hr:?}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    #[test]
+    fn file_data_object_exposes_valid_hdrop_and_drag_image() {
+        let _ole = OleGuard::enter().expect("OLE init");
+        let path = std::env::current_exe().expect("current exe");
+        let data = get_file_data_object(std::slice::from_ref(&path)).expect("data object");
+        attach_drag_image(&data, std::slice::from_ref(&path));
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        unsafe {
+            assert_eq!(data.QueryGetData(&fmt), S_OK);
+            let mut medium = data.GetData(&fmt).expect("CF_HDROP medium");
+            assert_eq!(medium.tymed, TYMED_HGLOBAL.0 as u32);
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            assert_eq!(count, 1);
+            let len = DragQueryFileW(hdrop, 0, None) as usize;
+            let mut buf = vec![0u16; len + 1];
+            assert_eq!(DragQueryFileW(hdrop, 0, Some(&mut buf)) as usize, len);
+            let got = String::from_utf16_lossy(&buf[..len]);
+            assert!(got.eq_ignore_ascii_case(&path.to_string_lossy()));
+            ReleaseStgMedium(&mut medium);
         }
     }
 }

@@ -139,6 +139,7 @@ static START_HOTKEYS_RELEASED: AtomicBool = AtomicBool::new(false);
 static ICON_WINDOW: Mutex<usize> = Mutex::new(0);
 static ICON_BITMAP: Mutex<usize> = Mutex::new(0);
 static ICON_BACKGROUND: Mutex<Option<(i32, i32, Vec<u8>)>> = Mutex::new(None);
+static ICON_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
 const BRIDGE_MESSAGE: &[u16] = &ascii_wide::<{ BRIDGE_MESSAGE_NAME.len() + 1 }>(BRIDGE_MESSAGE_NAME);
 const OBSERVER_CLASS: &[u16] = &ascii_wide::<{ OBSERVER_CLASS_NAME.len() + 1 }>(OBSERVER_CLASS_NAME);
@@ -847,6 +848,7 @@ unsafe fn refresh_icon_window() -> isize {
         }
     };
     let Some(background) = background else {
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         return -5;
     };
     if let Ok(mut cached) = ICON_BACKGROUND.lock() {
@@ -855,6 +857,7 @@ unsafe fn refresh_icon_window() -> isize {
     let frame = compose_frame(width, height, background, icon_width, icon_height, &icon);
     let bitmap = create_bitmap(width, height, &frame);
     if bitmap.is_null() {
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         return -4;
     }
     clear_icon_bitmap(window);
@@ -877,6 +880,7 @@ unsafe fn refresh_icon_window() -> isize {
 }
 
 unsafe fn shutdown_icon_window() {
+    ICON_REFRESH_PENDING.store(false, Ordering::Release);
     let window = ICON_WINDOW
         .lock()
         .ok()
@@ -1018,6 +1022,7 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                     message.message = WM_NULL;
                 }
                 CONTROL_START_ICON_REFRESH => {
+                    ICON_REFRESH_PENDING.store(false, Ordering::Release);
                     let _ = refresh_icon_window();
                     message.message = WM_NULL;
                 }
@@ -1122,12 +1127,14 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
             );
         } else if message.message == WM_SETTINGCHANGE && has_active_icon() {
             // Wallpaper, theme, or layout changes behind the Start button
-            // invalidate the cached capture. Clear it before re-rendering so
-            // the glyph never sits on a stale background.
+            // invalidate the cached capture. Coalesce into a posted refresh so
+            // Explorer's WM_SETTINGCHANGE processing never blocks on a capture.
             if let Ok(mut cached) = ICON_BACKGROUND.lock() {
                 *cached = None;
             }
-            let _ = refresh_icon_window();
+            if !ICON_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+                let _ = PostMessageW(message.hwnd, message_id, CONTROL_START_ICON_REFRESH, 0);
+            }
         }
     }
 
