@@ -237,9 +237,15 @@ fn key_event(window: &mut gpui::Window, spec: &str, cx: &mut App) {
     }
 }
 
+struct LateKey {
+    due: Instant,
+    key: String,
+    window: AnyWindowHandle,
+    cx: AsyncApp,
+}
+
 thread_local! {
-    /// When the late key was set, its delay, the key, and what handles it.
-    static LATE_KEY: RefCell<Option<(Instant, Duration, String, AnyWindowHandle, AsyncApp)>> = const { RefCell::new(None) };
+    static LATE_KEY: RefCell<Option<LateKey>> = const { RefCell::new(None) };
 }
 
 /// Presses a key from a `WM_TIMER`. The keys of the other steps come as posted messages; Windows
@@ -247,11 +253,11 @@ thread_local! {
 fn set_late_key(key: &str, after: Duration, window: AnyWindowHandle, cx: &AsyncApp) {
     unsafe extern "system" fn press(_: HWND, _: u32, timer: usize, _: u32) {
         let _ = unsafe { KillTimer(None, timer) };
-        let Some((set, after, key, window, mut cx)) = LATE_KEY.take() else { return };
-        eprintln!("late key '{key}' waited {:?}", set.elapsed().saturating_sub(after));
+        let Some(LateKey { due, key, window, mut cx }) = LATE_KEY.take() else { return };
+        eprintln!("late key '{key}' waited {:?}", due.elapsed());
         let _ = cx.update_window(window, |_, window, cx| key_event(window, &key, cx));
     }
-    LATE_KEY.set(Some((Instant::now(), after, key.to_owned(), window, cx.clone())));
+    LATE_KEY.set(Some(LateKey { due: Instant::now() + after, key: key.to_owned(), window, cx: cx.clone() }));
     unsafe { SetTimer(None, 0, after.as_millis() as u32, Some(press)) };
 }
 
