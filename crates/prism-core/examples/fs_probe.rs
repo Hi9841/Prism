@@ -11,7 +11,7 @@
 //! `index_probe` checks the whole index (walk, journal, snapshot) against the disk.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
 
 use prism_core::catalog::store::FsNode;
@@ -116,7 +116,7 @@ fn build_bench(root: &str, threads: Option<&String>) -> Result<i32, String> {
             synthetic: false,
         };
         let walker = scope.spawn(move || {
-            walk_volume_to_sender(root_path, &exclusions, &cancel, options, sender, None)
+            walk_volume_to_sender(root_path, &exclusions, &cancel, options, sender, None, &AtomicU64::new(0))
         });
         let slot = store.replace_volume_batched_checked(meta, receiver, || true);
         let stats = walker.join().expect("walker thread")?;

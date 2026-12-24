@@ -166,7 +166,7 @@ pub fn walk_volume_options(
     let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
     std::thread::scope(|scope| {
         let walker = scope.spawn(move || {
-            walk_volume_to_sender(root, exclusions, cancel, options, sender, None)
+            walk_volume_to_sender(root, exclusions, cancel, options, sender, None, &AtomicU64::new(0))
         });
         for batch in receiver {
             for node in batch {
@@ -264,11 +264,36 @@ struct Ctx<'a> {
     /// Set on cancel, on a fatal error, or when the consumer is gone.
     stop: AtomicBool,
     fatal: Mutex<Option<String>>,
-    /// The next record number, for a volume that gives no file ids.
-    synthetic: Option<AtomicU64>,
+    /// For a volume that gives no file ids.
+    synthetic: Option<Synthetic<'a>>,
     entries: AtomicU64,
     folders: AtomicU64,
     denied: AtomicU64,
+}
+
+/// What a walk without file ids keeps instead.
+struct Synthetic<'a> {
+    /// The next record number.
+    next: AtomicU64,
+    digest: &'a AtomicU64,
+}
+
+impl Synthetic<'_> {
+    /// Adds the entries of a folder to the digest, and gives the first of their
+    /// record numbers. The sum does not depend on the order of the folders.
+    fn take(&self, folder: &str, entries: &[RawEntry]) -> u64 {
+        let hash = |start: u64, bytes: &[u8]| {
+            bytes.iter().fold(start, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+        };
+        let folder = hash(0xcbf2_9ce4_8422_2325, folder.as_bytes());
+        let sum = entries.iter().fold(0u64, |sum, entry| {
+            let kind = entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let entry = hash(hash(folder, entry.name.as_bytes()), &[0xff, u8::from(kind), u8::from(entry.excluded)]);
+            sum.wrapping_add(entry)
+        });
+        self.digest.fetch_add(sum, Ordering::Relaxed);
+        self.next.fetch_add(entries.len() as u64, Ordering::Relaxed)
+    }
 }
 
 impl Ctx<'_> {
@@ -290,6 +315,8 @@ impl Ctx<'_> {
 
 /// Walks `root`, sending worker batches directly into `sender` (one channel,
 /// zero re-batching). Updates `progress` once per flushed batch when provided.
+/// A synthetic walk adds to `digest` a number that says which names it found
+/// where: two walks with the same digest found the same tree.
 pub fn walk_volume_to_sender(
     root: &Path,
     exclusions: &Exclusions,
@@ -297,6 +324,7 @@ pub fn walk_volume_to_sender(
     options: WalkOptions,
     sender: SyncSender<Vec<FsNode>>,
     progress: Option<&AtomicU64>,
+    digest: &AtomicU64,
 ) -> Result<WalkStats, String> {
     let started = Instant::now();
     let mode = if options.synthetic { IdMode::Synthetic } else { IdMode::Frn };
@@ -315,7 +343,7 @@ pub fn walk_volume_to_sender(
         idle_workers: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         fatal: Mutex::new(None),
-        synthetic: options.synthetic.then(|| AtomicU64::new(1)),
+        synthetic: options.synthetic.then(|| Synthetic { next: AtomicU64::new(1), digest }),
         entries: AtomicU64::new(0),
         folders: AtomicU64::new(0),
         denied: AtomicU64::new(0),
@@ -509,6 +537,10 @@ fn process_folder(
                 ctx.denied.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // The volume went away or is locked: an empty index would be wrong.
+        FolderRead::Gone | FolderRead::Denied if item.own.is_none() => {
+            ctx.fail(format!("{}: cannot read the folder", item.path));
+        }
         // Removed since its parent was listed.
         FolderRead::Gone => {}
         FolderRead::Denied => {
@@ -527,7 +559,7 @@ fn process_folder(
 fn visit(
     item: &WorkItem,
     exclusions: &Exclusions,
-    synthetic: Option<&AtomicU64>,
+    synthetic: Option<&Synthetic<'_>>,
     scratch: &mut WorkerScratch,
     nodes: &mut Vec<FsNode>,
     children: &mut Vec<WorkItem>,
@@ -584,8 +616,7 @@ fn visit(
         scratch.raw_entries[index].excluded = excluded;
     }
 
-    let first_number =
-        synthetic.map(|next| next.fetch_add(scratch.raw_entries.len() as u64, Ordering::Relaxed));
+    let first_number = synthetic.map(|synthetic| synthetic.take(&item.path, &scratch.raw_entries));
     for (index, entry) in scratch.raw_entries.drain(..).enumerate() {
         let (record, seq) = match first_number {
             Some(first) => (first + index as u64, 0),
@@ -1272,21 +1303,34 @@ mod tests {
         r"web\page.html",
     ];
 
-    fn walk_all(root: &Path, threads: usize) -> Vec<FsNode> {
-        let cancel = AtomicBool::new(false);
-        let options = WalkOptions { threads, background_throttle: false, synthetic: false };
+    fn walk_all(root: &Path, synthetic: bool, threads: usize) -> (Vec<FsNode>, u64) {
+        let (digest, cancel) = (AtomicU64::new(0), AtomicBool::new(false));
+        let options = WalkOptions { threads, background_throttle: false, synthetic };
         let (sender, receiver) = sync_channel(1024);
-        walk_volume_to_sender(root, &project_rules(), &cancel, options, sender, None).expect("walk");
-        receiver.into_iter().flatten().collect()
+        walk_volume_to_sender(root, &project_rules(), &cancel, options, sender, None, &digest).expect("walk");
+        (receiver.into_iter().flatten().collect(), digest.into_inner())
     }
 
     #[test]
     fn a_walk_enters_no_excluded_folder_and_names_each_once() {
         let root = project();
         for threads in [1, 4] {
-            let nodes = walk_all(&root, threads);
+            let (nodes, _) = walk_all(&root, false, threads);
             assert_eq!(paths(root_record(&root).unwrap(), &nodes), PROJECT);
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_digest_of_a_walk_without_ids_tells_a_changed_tree() {
+        let root = tree("digest", &[(r"a\x.txt", ""), (r"b\y.txt", ""), (r"b\c\z.txt", "")]);
+        let (nodes, first) = walk_all(&root, true, 1);
+        assert_eq!(paths(0, &nodes).len(), 6);
+        assert_eq!(walk_all(&root, true, 4).1, first, "the order of the threads does not count");
+        std::fs::write(root.join(r"a\x.txt"), "other bytes").unwrap();
+        assert_eq!(walk_all(&root, true, 1).1, first, "only names count");
+        std::fs::rename(root.join(r"a\x.txt"), root.join(r"b\x.txt")).unwrap();
+        assert_ne!(walk_all(&root, true, 1).1, first, "the same names in other folders");
         let _ = std::fs::remove_dir_all(root);
     }
 

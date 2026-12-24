@@ -91,7 +91,9 @@ Mutations (all under the store's write lock, short):
   truncated, cursor ahead) -> new walk in the background; the old entries stay searchable until the
   new arrays swap in.
 - **Other volumes** (FAT, exFAT, ReFS, NTFS without a journal): walk at mount, then again every
-  30 min while mounted and when the palette opens after more than 30 min. No watcher.
+  30 min while mounted, or after 50 times the length of the walk when that is more (12 h at most). A walk
+  that finds the same names (a digest) changes nothing and saves nothing. A walk that fails is tried again
+  after 5, 10, 20 ... minutes, and the entries stay. No watcher.
 - `ReadDirectoryChangesW` (`watcher.rs`), the scope repairs, the deferred scopes, the 6 h sweep and
   the startup sweep all go away.
 

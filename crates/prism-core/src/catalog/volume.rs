@@ -5,13 +5,13 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindFirstVolumeW,
-    FindNextChangeNotification, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
+    FindNextChangeNotification, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDrives,
     GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
     GetVolumePathNamesForVolumeNameW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
 };
@@ -123,6 +123,64 @@ impl Drop for NameWatch {
         // SAFETY: the handle was opened in `open` and is closed once.
         let _ = unsafe { FindCloseChangeNotification(self.0) };
     }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+/// With only fixed drives, and the same drive letters as before, the volumes
+/// are looked up this often: a drive can be unlocked, or mounted in a folder.
+const FIXED_INTERVAL: Duration = Duration::from_secs(2 * 60);
+/// A lookup may take this share of the time. An unplugged network drive can
+/// block it for seconds.
+const LOOKUP_SHARE: u32 = 50;
+
+/// Looks up the volumes when they can have changed.
+#[derive(Default)]
+pub struct Discovery {
+    letters: u32,
+    /// Full lookups to do, whatever the letters say.
+    owed: u32,
+    last: Option<(Instant, Duration)>,
+}
+
+impl Discovery {
+    /// The volumes, or `None` when a lookup is not due. After a change of the
+    /// drive letters it looks `passes` more times: a volume that is gone counts
+    /// as gone only after a few lookups.
+    pub fn look(&mut self, passes: u32) -> Option<Vec<VolumeInfo>> {
+        // SAFETY: no arguments.
+        let letters = unsafe { GetLogicalDrives() };
+        if letters != self.letters {
+            self.letters = letters;
+            self.owed = passes + 1;
+        }
+        if !self.is_due(has_only_fixed_drives(letters)) {
+            return None;
+        }
+        let started = Instant::now();
+        let volumes = discover_volumes();
+        self.last = Some((started, started.elapsed()));
+        self.owed = self.owed.saturating_sub(1);
+        Some(volumes)
+    }
+
+    fn is_due(&self, only_fixed: bool) -> bool {
+        let Some((started, took)) = self.last else { return true };
+        let gap = if only_fixed && self.owed == 0 { FIXED_INTERVAL } else { Duration::ZERO };
+        started.elapsed() >= gap.max(took * LOOKUP_SHARE)
+    }
+}
+
+/// A card reader, a CD drive or a network drive keeps its letter when its
+/// volume comes and goes.
+fn has_only_fixed_drives(letters: u32) -> bool {
+    (0..26u8).filter(|index| letters & (1 << index) != 0).all(|index| {
+        let root = wide(&format!("{}:\\", char::from(b'A' + index)));
+        // SAFETY: `root` is NUL-terminated and outlives the call.
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+    })
 }
 
 pub fn discover_volumes() -> Vec<VolumeInfo> {
@@ -591,8 +649,6 @@ fn debug_api_error(api: &str, input: &str, error: &windows::core::Error) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     #[test]
@@ -621,5 +677,21 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(NameWatch::open(&dir.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lookup_of_volumes_waits_until_one_can_have_changed() {
+        let ago = |seconds: u64| Instant::now().checked_sub(Duration::from_secs(seconds)).expect("uptime");
+        let after = |seconds, took_ms, owed| Discovery {
+            letters: 4,
+            owed,
+            last: Some((ago(seconds), Duration::from_millis(took_ms))),
+        };
+        assert!(Discovery::default().is_due(true));
+        assert!(!after(60, 5, 0).is_due(true), "fixed drives, the same letters");
+        assert!(after(60, 5, 1).is_due(true), "a volume can be gone");
+        assert!(after(60, 5, 0).is_due(false), "a card reader");
+        assert!(after(130, 5, 0).is_due(true));
+        assert!(!after(60, 5_000, 1).is_due(false), "a network drive that blocks for seconds");
     }
 }

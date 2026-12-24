@@ -3,12 +3,12 @@
 //! saved to a snapshot file (`snapshot.rs`).
 //!
 //! Threads:
-//! - `warm` runs one async task. It loads the snapshot, finds the volumes
-//!   every 15 s, starts or stops one volume thread for each, and saves the
+//! - `warm` runs one async task. It loads the snapshot, looks for new and gone
+//!   volumes, starts or stops one volume thread for each, and saves the
 //!   snapshot when the store changed.
 //! - One OS thread per volume. A journal volume builds (or catches up from
 //!   its checkpoint), then reads the journal when a name changed on the volume.
-//!   A walk volume walks at start and again every 30 minutes. A
+//!   A walk volume walks at start and again every 30 minutes or less often. A
 //!   volume thread owns all writes to its volume in the store, so no two threads
 //!   change one volume.
 //! - Searches run on the blocking pool and only read the store.
@@ -51,17 +51,22 @@ use self::store::{
     has_snapshot_in, FileStore, FolderAt, FsChange, FsNode, ListChange, VolumeBackend, VolumeMeta, VolumeSlot,
 };
 use self::types::JournalCheckpoint;
-use self::volume::{NameWatch, StopSignal, Wake};
+use self::volume::{Discovery, NameWatch, StopSignal, Wake};
 use self::walk::{FolderReader, WalkOptions};
 
-/// Mount topology (usb plug, network mount) changes are rare; the discovery
-/// pass calls GetVolumeInformationW on every volume, which can block for
-/// seconds on disconnected network drives. Only re-enumerate this often.
+/// The pause between two looks for new and gone volumes (`Discovery` says when
+/// a look costs more than one system call) and for a snapshot that is due.
 const VOLUME_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
 /// A volume with no journal is walked again this often while it is mounted.
 const WALK_VOLUME_INTERVAL: Duration = Duration::from_secs(30 * 60);
-/// A walk volume whose walk failed tries again after this time.
+/// A walk volume whose walk failed tries again after this time, then after
+/// twice the time, and so on.
 const WALK_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// The longest pause between two walks.
+const WALK_INTERVAL_MAX: Duration = Duration::from_secs(12 * 60 * 60);
+/// The pause after a walk is at least this many times the walk: a large network
+/// drive is not read all day.
+const WALK_REST_FACTOR: u32 = 50;
 /// The snapshot is written at most this often while many entries change.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// This many overlay items (about 3,000 files) are many changes. With fewer,
@@ -92,7 +97,7 @@ const UNSEEN_CHANGE_INTERVAL: Duration = Duration::from_secs(60);
 const VOLUME_MISSING_PASSES: u32 = 4;
 /// A failed journal read is tried again after 1 s, then 2 s, ... up to this.
 const BACKOFF_START: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// `file-index-updated` is sent at most this often while changes arrive.
 const EMIT_GAP: Duration = Duration::from_secs(2);
 
@@ -184,6 +189,7 @@ impl VolumeCtl {
 struct Run {
     ctl: Arc<VolumeCtl>,
     thread: Option<JoinHandle<()>>,
+    started: Instant,
     /// Discovery passes in a row that did not find the volume. 0: the volume
     /// is mounted and its thread runs. More: its thread is stopped and its
     /// entries stay (state Offline) until `VOLUME_MISSING_PASSES`.
@@ -550,7 +556,10 @@ impl FileIndex {
                     continue;
                 };
                 let same_mount = mount_text(mount).eq_ignore_ascii_case(&run.ctl.mount_text);
-                let finished = run.thread.as_ref().is_none_or(JoinHandle::is_finished);
+                // A thread that ended by itself failed. It does not get a new
+                // walk of the volume every few seconds.
+                let finished = run.thread.as_ref().is_none_or(JoinHandle::is_finished)
+                    && run.started.elapsed() >= WALK_RETRY_INTERVAL;
                 // An Offline volume that is back starts again like a new one:
                 // the journal decides between a catch-up and a walk.
                 if force || !same_mount || finished || run.missing > 0 {
@@ -622,7 +631,7 @@ impl FileIndex {
                 .spawn(move || index.volume_main(&thread_ctl, force));
             match spawned {
                 Ok(thread) => {
-                    runs.insert(info.volume_id, Run { ctl, thread: Some(thread), missing: 0 });
+                    runs.insert(info.volume_id, Run { ctl, thread: Some(thread), started: Instant::now(), missing: 0 });
                 }
                 Err(error) => eprintln!("[Prism Catalog] cannot start the thread of {}: {error}", ctl.mount_text),
             }
@@ -661,7 +670,8 @@ impl FileIndex {
 
     /// Walks `ctl.mount` directly into the store with `meta` over one bounded
     /// batch channel. A first build uses more threads and no EcoQoS so the user
-    /// gets searchable results quickly. The old entries stay when the walk fails.
+    /// gets searchable results quickly. The old entries stay when the walk fails,
+    /// and when a volume with no journal still has the same names.
     fn walk_into_store(
         &self,
         ctl: &VolumeCtl,
@@ -677,14 +687,23 @@ impl FileIndex {
             background_throttle: !fast_build,
             synthetic,
         };
+        // A volume with no journal has no use for the journal id: it holds the
+        // digest of the names that the last walk found.
+        let digest = AtomicU64::new(0);
+        let last_digest = store
+            .volumes()
+            .into_iter()
+            .find(|held| synthetic && VolumeMeta { journal_id: 0, ..held.clone() } == meta)
+            .map(|held| held.journal_id);
         let build_started = Instant::now();
         let mut walked = Err("the walk thread failed".to_string());
         let slot = std::thread::scope(|scope| {
             let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
-            let (matcher, stop, progress) = (&*exclusions, &ctl.stop, &ctl.shared.progress);
+            let (matcher, stop, progress, digest) =
+                (&*exclusions, &ctl.stop, &ctl.shared.progress, &digest);
             let root = ctl.mount.as_path();
             let walker = scope.spawn(move || {
-                walk::walk_volume_to_sender(root, matcher, stop, options, sender, Some(progress))
+                walk::walk_volume_to_sender(root, matcher, stop, options, sender, Some(progress), digest)
             });
             // The nodes end before the walk says whether it failed. The new
             // entries go live only after that.
@@ -692,11 +711,14 @@ impl FileIndex {
                 if let Ok(result) = walker.join() {
                     walked = result;
                 }
-                walked.is_ok()
+                walked.is_ok() && last_digest != Some(digest.load(Ordering::SeqCst))
             })
         });
         match (slot, walked) {
             (Some(slot), Ok(stats)) => {
+                if synthetic {
+                    store.set_checkpoint(slot, digest.load(Ordering::SeqCst), 0);
+                }
                 eprintln!(
                     "[Prism Catalog] walked {}: {} entries, {} folders, {} not read, walk {} ms, total {} ms ({} threads)",
                     ctl.mount_text,
@@ -711,7 +733,7 @@ impl FileIndex {
             }
             (_, Err(_)) if ctl.stopped() => Ok(Walked::Stopped),
             (_, Err(error)) => Err(error),
-            (None, Ok(_)) => Err("the walk did not finish".to_string()),
+            (None, Ok(_)) => Ok(Walked::Same),
         }
     }
 
@@ -731,28 +753,28 @@ impl FileIndex {
     // Walk volumes
     // -----------------------------------------------------------------------
 
-    /// A volume with no journal: walk now, and again every 30 minutes.
+    /// A volume with no journal: walk now, and again after `walk_pause`.
     fn walk_loop(&self, ctl: &VolumeCtl) {
+        let mut failures = 0;
         loop {
+            let started = Instant::now();
             let result = {
                 let _build = BuildGuard::new(&self.core.builds, ctl);
                 let meta = self.volume_meta(ctl, VolumeBackend::Walk, 0);
                 let fast = self.store().volume_slot(&ctl.volume_id).is_none();
                 self.walk_into_store(ctl, meta, true, fast)
             };
-            let wait = match result {
-                Ok(Walked::Replaced(_)) => {
-                    self.finish_build(ctl, VolumeState::Ready, true);
-                    WALK_VOLUME_INTERVAL
-                }
+            match result {
                 Ok(Walked::Stopped) => return,
-                Err(error) => {
+                Ok(Walked::Same) => self.finish_build(ctl, VolumeState::Ready, false),
+                Ok(Walked::Replaced(_)) => self.finish_build(ctl, VolumeState::Ready, true),
+                Err(ref error) => {
                     eprintln!("[Prism Catalog] walk of {} failed: {error}", ctl.mount_text);
                     self.finish_build(ctl, VolumeState::Error, true);
-                    WALK_RETRY_INTERVAL
                 }
-            };
-            if !ctl.sleep(wait) {
+            }
+            failures = if result.is_err() { failures + 1 } else { 0 };
+            if !ctl.sleep(walk_pause(started.elapsed(), failures)) {
                 return;
             }
         }
@@ -1010,7 +1032,19 @@ impl Pace {
 /// How a walk of a whole volume ended.
 enum Walked {
     Stopped,
+    /// The volume still has the names that the store has.
+    Same,
     Replaced(VolumeSlot),
+}
+
+/// How long a volume with no journal rests after a walk that took `took`.
+/// `failures`: how many walks in a row failed.
+fn walk_pause(took: Duration, failures: u32) -> Duration {
+    let least = match failures {
+        0 => WALK_VOLUME_INTERVAL,
+        _ => WALK_RETRY_INTERVAL * 2u32.pow((failures - 1).min(8)),
+    };
+    least.max(took * WALK_REST_FACTOR).min(WALK_INTERVAL_MAX)
 }
 
 /// How old the last save has to be before the next one.
@@ -1071,12 +1105,16 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
             });
         }
 
+        let discovery = Arc::new(Mutex::new(Discovery::default()));
         loop {
-            let volumes = crate::runtime::spawn_blocking(volume::discover_volumes)
-                .await
-                .unwrap_or_default();
-            let reconcile_index = index.clone();
-            let _ = crate::runtime::spawn_blocking(move || reconcile_index.reconcile_volumes(volumes, false)).await;
+            let (reconcile_index, discovery) = (index.clone(), Arc::clone(&discovery));
+            let _ = crate::runtime::spawn_blocking(move || {
+                let mut discovery = discovery.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(volumes) = discovery.look(VOLUME_MISSING_PASSES) {
+                    reconcile_index.reconcile_volumes(volumes, false);
+                }
+            })
+            .await;
             index.core.warming.store(false, Ordering::SeqCst);
 
             // A save blocks the changes that arrive, and a waiting change blocks the
@@ -1422,6 +1460,46 @@ mod tests {
         assert!(!index.adopt_exclusions(&ctl, &store, slot, &list));
         assert_ne!(store.volumes()[0].exclusions, list.fingerprint());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_volume_with_no_journal_is_replaced_only_when_its_names_changed() {
+        let dir = data_dir("same-names").canonicalize().unwrap();
+        let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let ctl = VolumeCtl {
+            volume_id: "vol-usb".into(),
+            mount_text: mount_text(&dir),
+            mount: dir.clone(),
+            ntfs: false,
+            stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
+            shared: RunShared::new(),
+        };
+        let index = FileIndex::default();
+        let walk = || index.walk_into_store(&ctl, index.volume_meta(&ctl, VolumeBackend::Walk, 0), true, false);
+        assert!(matches!(walk(), Ok(Walked::Replaced(_))));
+        let store = index.store();
+        let slot = store.volume_slot("vol-usb").unwrap();
+        assert!(matches!(walk(), Ok(Walked::Same)));
+        assert_eq!(store.live_count(slot), 1);
+        std::fs::write(dir.join("b.txt"), "").unwrap();
+        assert!(matches!(walk(), Ok(Walked::Replaced(_))));
+        assert_eq!(store.live_count(slot), 2);
+        // The volume cannot be read: the entries stay.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(walk().is_err());
+        assert_eq!(store.live_count(slot), 2);
+    }
+
+    #[test]
+    fn a_walk_of_a_slow_or_broken_volume_rests_longer() {
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        assert_eq!(walk_pause(Duration::from_secs(5), 0), minutes(30));
+        assert_eq!(walk_pause(minutes(4), 0), minutes(200));
+        assert_eq!(walk_pause(Duration::ZERO, 1), minutes(5));
+        assert_eq!(walk_pause(Duration::ZERO, 3), minutes(20));
+        assert_eq!(walk_pause(Duration::ZERO, 90), minutes(12 * 60));
     }
 
     #[test]
