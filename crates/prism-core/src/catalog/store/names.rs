@@ -239,7 +239,6 @@ impl<'a> Encoder<'a> {
 
     fn pieces<'t>(&self, text: &'t [u8], mut put: impl FnMut(Piece<'t>)) {
         let mut rest = text;
-        // The end of the last hex run: what is left of an odd run is short.
         while let Some(&byte) = rest.first() {
             if let Some(pairs) = is_hex(byte).then(|| hex_run(rest)).flatten() {
                 put(Piece::Hex(&rest[..2 * pairs]));

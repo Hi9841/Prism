@@ -92,6 +92,9 @@ impl Base {
             if !known(self.kinds.get(entry), self.flags.len()) || !known(self.parents.get(entry), entries) {
                 return Err("an entry is wrong".into());
             }
+            if self.seqs.get(entry).is_none() {
+                return Err("a sequence number is missing".into());
+            }
             if (self.flags_of(entry) & FLAG_ROOT != 0) != (entry == 0) {
                 return Err("the root entry is wrong".into());
             }

@@ -271,6 +271,10 @@ impl FileStore {
     /// Reads the whole snapshot file and checks it. (The change log is checked
     /// frame by frame when it is loaded.)
     pub fn verify_snapshot(path: &Path) -> Result<(), String> {
+        // A save can have replaced the file since the start.
+        if !path.exists() {
+            return Ok(());
+        }
         snapshot::verify_file(path)
     }
 

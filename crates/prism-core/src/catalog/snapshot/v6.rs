@@ -150,7 +150,8 @@ impl Source for Volume<'_> {
     }
 
     fn new_penalties(&self) -> bool {
-        false
+        // Those of the file can be old: from before a folder got another name.
+        true
     }
 
     fn symbols(&self) -> Option<(Symbols, u32)> {

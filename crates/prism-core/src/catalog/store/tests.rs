@@ -955,50 +955,6 @@ fn sorted_pruned_search_matches_brute_force() {
     }
 }
 
-
-/// Times the parts of a search on the file in `PRISM_BENCH_INDEX`.
-#[test]
-#[ignore = "a bench: needs PRISM_BENCH_INDEX"]
-fn reader_speed() {
-    let store = FileStore::load_fast(std::path::Path::new(&std::env::var("PRISM_BENCH_INDEX").unwrap())).unwrap();
-    let inner = store.read();
-    let segment = inner.segments().next().unwrap();
-    let best = |what: &str, count: usize, run: &mut dyn FnMut() -> u64| {
-        let best = (0..7).map(|_| { let started = Instant::now(); std::hint::black_box(run()); started.elapsed() }).min().unwrap();
-        println!("{what}: {:.1} ns each, {:.2} ms", best.as_nanos() as f64 / count as f64, best.as_secs_f64() * 1e3);
-    };
-    let names = segment.base_names();
-    for step in [1usize, 3, 10, 64] {
-        best(&format!("text, every {step}"), names / step, &mut || {
-            let mut reader = segment.names();
-            (0..names).step_by(step).map(|name| u64::from(reader.text(name).as_bytes()[0])).sum()
-        });
-    }
-    let random = |n: usize, of: usize| (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize % of;
-    best("text, random", 100_000, &mut || {
-        let mut reader = segment.names();
-        (0..100_000).map(|n| u64::from(reader.text(random(n, names)).as_bytes()[0])).sum()
-    });
-    best("text, random, new reader", 100_000, &mut || {
-        (0..100_000).map(|n| u64::from(segment.names().text(random(n, names)).as_bytes()[0])).sum()
-    });
-    let entries = segment.entries();
-    best("name_of", 100_000, &mut || (0..100_000).map(|n| u64::from(segment.name_of(random(n, entries)))).sum());
-    best("parent_of", 100_000, &mut || (0..100_000).map(|n| u64::from(segment.parent_of(random(n, entries)))).sum());
-    best("flags_of", 100_000, &mut || (0..100_000).map(|n| u64::from(segment.flags_of(random(n, entries)))).sum());
-    best("entries_of first", 100_000, &mut || (0..100_000).map(|n| u64::from(segment.entries_of(random(n, names)).next().unwrap())).sum());
-    best("entries_of all", names, &mut || (0..names).map(|n| segment.entries_of(n).map(u64::from).sum::<u64>()).sum());
-    best("path_of", 10_000, &mut || (0..10_000).map(|n| segment.path_of(random(n, entries) as u32).len() as u64).sum());
-    best("paths, 150 at a time", 9_900, &mut || (0..66).map(|batch| {
-        let mut paths = segment.paths();
-        (0..150).map(|n| paths.path(random(batch * 150 + n, entries) as u32).len() as u64).sum::<u64>()
-    }).sum());
-    best("places_of", 10_000, &mut || (0..10_000).map(|n| u64::from(segment.places_of(random(n, entries) as u32))).sum());
-    let text = |n: usize| { let mut r = segment.names(); r.text(random(n, names)).to_string() };
-    let texts: Vec<String> = (0..10_000).map(text).collect();
-    best("find", 10_000, &mut || texts.iter().map(|t| u64::from(segment.base.names.find(t).unwrap())).sum());
-}
-
 // ---------------------------------------------------------------------------
 // Saves, the change log, and stops in the middle
 // ---------------------------------------------------------------------------

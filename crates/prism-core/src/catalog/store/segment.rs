@@ -46,7 +46,6 @@ pub(super) struct Pending {
     /// Off while no save needs the changes: the next one writes everything.
     pub(super) on: bool,
     pub(super) changes: Vec<u8>,
-    pub(super) count: usize,
     /// The journal id and cursor of the last save.
     pub(super) saved: (u64, i64),
 }
@@ -439,7 +438,6 @@ impl Segment {
         let changed = self.apply_one(change);
         if changed && self.pending.on {
             log::put_change(&mut self.pending.changes, change);
-            self.pending.count += 1;
         }
         changed
     }
