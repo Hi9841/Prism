@@ -101,7 +101,38 @@ pub fn ranked_rows(
             kept.push(row);
         }
     }
+    programs_first(&mut kept);
     kept
+}
+
+const PROGRAM_EXTENSIONS: &[&str] = &["exe", "lnk", "msi", "bat", "cmd", "ps1"];
+/// What a build leaves beside a program.
+const BY_PRODUCT_EXTENSIONS: &[&str] = &["d", "pdb", "rlib", "obj", "lib", "exp", "ilk"];
+
+/// Puts "tool.exe" before the shorter name "tool.d". Only programs and
+/// by-products with one name but for the extension change places, and only with
+/// each other: every other row stays where it is.
+fn programs_first(rows: &mut [CandidateEntry]) {
+    /// The name without the extension, and whether it is a program.
+    fn built(row: &CandidateEntry) -> Option<(&str, bool)> {
+        let (name, extension) = row.lower_name.rsplit_once('.')?;
+        let is_program = PROGRAM_EXTENSIONS.contains(&extension);
+        (is_program || BY_PRODUCT_EXTENSIONS.contains(&extension)).then_some((name, is_program))
+    }
+    for at in 0..rows.len() {
+        let Some((name, false)) = built(&rows[at]) else { continue };
+        let places: Vec<usize> = (at..rows.len())
+            .filter(|&place| {
+                // An extension is worth a few points. A larger difference comes
+                // from the folder.
+                rows[place].score.abs_diff(rows[at].score) <= 3
+                    && built(&rows[place]).is_some_and(|(other, _)| other == name)
+            })
+            .collect();
+        let mut group: Vec<CandidateEntry> = places.iter().map(|&place| rows[place].clone()).collect();
+        group.sort_by_key(|row| built(row).is_some_and(|(_, is_program)| !is_program));
+        places.into_iter().zip(group).for_each(|(place, row)| rows[place] = row);
+    }
 }
 
 /// The words to find in file names. No name has a "*": "*.png" asks for ".png",
@@ -795,6 +826,41 @@ mod tests {
         // One word stays as it was: "pdf" is a name, not a type.
         let one = |name: &str| name_score(name, false, &["pdf"], "pdf").unwrap();
         assert!(one("pdf-tools") > one("report.pdf"));
+    }
+
+    #[test]
+    fn a_program_comes_before_what_its_build_left() {
+        let order = |names: &[(&str, i32)]| {
+            let row = |&(name, score): &(&str, i32)| CandidateEntry {
+                id: 0,
+                display_path: format!("C:\\{name}"),
+                lower_name: name.into(),
+                is_directory: false,
+                score,
+            };
+            let mut rows: Vec<CandidateEntry> = names.iter().map(row).collect();
+            programs_first(&mut rows);
+            rows.into_iter().map(|row| row.lower_name).collect::<Vec<_>>()
+        };
+        // The other rows keep their places, also between the two.
+        assert_eq!(
+            order(&[("tool.d", 9_500), ("tool.rs", 9_500), ("tool.exe", 9_500), ("tool.pdb", 9_500)]),
+            ["tool.exe", "tool.rs", "tool.d", "tool.pdb"]
+        );
+        // Prefix matches differ by the length of the extension.
+        assert_eq!(
+            order(&[("tool-a.d", 3_992), ("tool-b.c", 3_992), ("tool-a.lnk", 3_990), ("tool-a.exe", 3_990)]),
+            ["tool-a.lnk", "tool-b.c", "tool-a.exe", "tool-a.d"]
+        );
+        // Another name, another place, no program: nothing moves.
+        for names in [
+            [("tool.d", 9_500), ("tools.exe", 9_000)],
+            [("tool.d", 9_500), ("tool.exe", 8_900)],
+            [("tool.d", 9_500), ("tool.rlib", 9_500)],
+            [("tool.rs", 9_500), ("tool.exe", 9_500)],
+        ] {
+            assert_eq!(order(&names), names.map(|(name, _)| name));
+        }
     }
 
     #[test]
