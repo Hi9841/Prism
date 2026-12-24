@@ -42,7 +42,7 @@ pub(super) use self::buf::{Buf, Packed, Plain, RankBits, RecordMap, Small};
 pub(super) use self::exact::ExactNames;
 pub(super) use self::names::{NamePool, Symbols, SYMBOL_BYTES};
 use self::persist::OnDisk;
-pub use self::persist::{active_snapshot_path, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
+pub use self::persist::{active_snapshot_path, forget_snapshot_in, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
 pub use self::search::{IndexCandidates, NameQuery};
 use self::segment::Segment;
 pub use self::upkeep::{FolderAt, ListChange, RecordState};
@@ -190,19 +190,30 @@ impl Inner {
 
     /// Puts `base` in place of the base of the segment that `frozen` is a copy
     /// of, and applies the changes since then again. Returns the old segment,
-    /// to be dropped without the lock, or `None` when a new walk replaced it.
+    /// to be dropped without the lock. `None`: a new walk replaced it, or there
+    /// were too many changes. Then the live segment stays as it is.
     fn renew(&mut self, frozen: &Segment, base: Arc<Base>) -> Option<Segment> {
         let live = self.segs.iter_mut().flatten().find(|live| live.id == frozen.id)?;
+        let changes = live.pending.since_freeze.take()?;
         let mut fresh = Segment::new(live.id, live.meta.clone(), base);
         fresh.slot = live.slot;
         fresh.pending.on = true;
         fresh.pending.saved = (frozen.meta.journal_id, frozen.meta.next_usn);
-        let changes = std::mem::take(&mut live.pending.changes);
         let mut rest = &changes[..];
         while let Some(change) = log::take_change(&mut rest) {
             fresh.apply(&change);
         }
         Some(std::mem::replace(live, fresh))
+    }
+
+    /// No `renew` comes after the last `freeze`.
+    fn thaw(&mut self) {
+        self.segs.iter_mut().flatten().for_each(|segment| segment.pending.since_freeze = None);
+    }
+
+    /// The live segments are the ones that these are copies of.
+    fn is_same_as(&self, frozen: &[Segment]) -> bool {
+        self.segments().map(|segment| segment.id).eq(frozen.iter().map(|segment| segment.id))
     }
 }
 
@@ -213,6 +224,8 @@ pub struct FileStore {
     /// Held for a whole save or compaction. Both replace the bases, with the
     /// changes since they started (`Segment::pending`).
     saving: Mutex<()>,
+    /// See `take_damaged`.
+    damaged: AtomicBool,
 }
 
 impl Default for FileStore {
@@ -228,7 +241,14 @@ impl FileStore {
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             saving: Mutex::new(()),
+            damaged: AtomicBool::new(false),
         }
+    }
+
+    /// True one time after a base could not be merged: its file is damaged, and
+    /// no save will do. The volumes have to be built again.
+    pub fn take_damaged(&self) -> bool {
+        self.damaged.swap(false, AtomicOrdering::AcqRel)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
@@ -364,7 +384,9 @@ impl FileStore {
                 segment.meta.journal_id = journal_id;
                 segment.meta.next_usn = next_usn;
             }
-            (segment.delta.len() > MAX_OVERLAY_WITHOUT_SAVE, changed)
+            // A damaged base cannot be merged: the next save has it built again.
+            let due = segment.delta.len() > MAX_OVERLAY_WITHOUT_SAVE && !self.damaged.load(AtomicOrdering::Acquire);
+            (due, changed)
         };
         if changed {
             self.dirty.store(true, AtomicOrdering::Release);
@@ -441,6 +463,11 @@ impl FileStore {
         self.read().segments().map(Segment::heap_bytes).sum()
     }
 
+    /// Bytes of the bases that are private memory, because no file has them.
+    pub fn owned_base_bytes(&self) -> usize {
+        self.read().segments().map(|segment| segment.base.bytes().0).sum()
+    }
+
     /// The number of new and changed entries that are not in the base.
     pub fn overlay_len(&self) -> usize {
         self.read().segments().map(|segment| segment.delta.len()).sum()
@@ -470,34 +497,39 @@ impl FileStore {
             let base = match frozen.merged() {
                 Ok(base) => base,
                 Err(error) => {
+                    self.damaged.store(true, AtomicOrdering::Release);
                     eprintln!("[Prism Catalog] cannot merge the changes: {error}");
                     continue;
                 }
             };
-            let done = done.get_or_insert_with(Compaction::default);
-            done.kept += base.entries() - 1;
-            done.dropped += frozen.entries() - base.entries();
-            done.build += started.elapsed();
+            let (kept, build) = (base.entries() - 1, started.elapsed());
             let locked = Instant::now();
             let mut inner = self.write();
+            let Some(old) = inner.renew(&frozen, base) else { continue };
+            // The files do not have this base. A save writes new ones.
             inner.on_disk = None;
-            let old = inner.renew(&frozen, base);
             drop(inner);
+            let done = done.get_or_insert_with(Compaction::default);
+            done.kept += kept;
+            done.dropped += frozen.entries() - 1 - kept;
+            done.build += build;
             done.locked += locked.elapsed();
             drop(old);
             self.dirty.store(true, AtomicOrdering::Release);
         }
+        self.write().thaw();
         done
     }
 
     /// Copies of the wanted segments, to read them without a lock. From now on
-    /// their changes are kept, for `Inner::renew`.
+    /// all their changes are kept, until `Inner::renew` or `Inner::thaw`. What
+    /// the next save needs stays, so a merge that fails changes nothing.
     fn freeze(&self, wanted: impl Fn(&Segment) -> bool) -> Vec<Segment> {
         let mut inner = self.write();
         let segments = inner.segs.iter_mut().flatten().filter(|segment| wanted(segment));
         segments
             .map(|segment| {
-                segment.pending = segment::Pending { on: true, ..Default::default() };
+                segment.pending.since_freeze = Some(Vec::new());
                 segment.frozen()
             })
             .collect()
@@ -506,3 +538,5 @@ impl FileStore {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod review_tests;

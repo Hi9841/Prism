@@ -191,6 +191,9 @@ impl PackedWriter {
 // Mostly small numbers
 // ---------------------------------------------------------------------------
 
+/// A `u16` and the marker for a large number need no more bits.
+const MAX_SMALL_WIDTH: u32 = 17;
+
 /// `u16` numbers, most of them small: packed in the width that takes the
 /// fewest bytes. The largest number of that width stands for one that does not
 /// fit, which is in a sorted list.
@@ -203,8 +206,8 @@ pub(in super::super) struct Small {
 
 impl Small {
     pub(in super::super) fn new(packed: Packed, large_at: Buf<u32>, large: Buf<u16>) -> Result<Self, String> {
-        if large_at.len() != large.len() {
-            return Err("the lists of large numbers differ in length".into());
+        if large_at.len() != large.len() || packed.width > MAX_SMALL_WIDTH {
+            return Err("the small numbers are wrong".into());
         }
         Ok(Self { packed, large_at, large })
     }
@@ -217,7 +220,7 @@ impl Small {
             large[..fits as usize].iter_mut().for_each(|count| *count += 1);
         }
         let bytes = |width: u32| (numbers.len() * width as usize).div_ceil(8) + 6 * large[width as usize];
-        let width = (1..=17).min_by_key(|&width| bytes(width)).unwrap_or(17);
+        let width = (1..=MAX_SMALL_WIDTH).min_by_key(|&width| bytes(width)).unwrap_or(MAX_SMALL_WIDTH);
         let marker = (1u32 << width) - 1;
         let mut packed = PackedWriter::new(width, numbers.len());
         let (mut large_at, mut large) = (Vec::new(), Vec::new());
