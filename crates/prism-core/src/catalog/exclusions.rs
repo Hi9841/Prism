@@ -20,10 +20,15 @@ pub const EXCLUSIONS_FILE: &str = "file-index-exclusions.txt";
 /// Stands for the user folder in a rule.
 const HOME: &str = "<home>";
 /// A folder is a cache when it holds a file `CACHEDIR.TAG` with this start
-/// (<https://bford.info/cachedir/>). Cargo, uv, pytest, and others write it.
+/// (<https://bford.info/cachedir/>). uv, pytest, npm, and others write it.
 const CACHE_TAG_RULE: &str = "<cachedir.tag>";
 pub const CACHE_TAG_FILE: &str = "cachedir.tag";
 const CACHE_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// Cargo tags its build folders too, and the built program is in there. Its tag
+/// says so in the second line. It tells a cache only in these two folders, the
+/// downloads in the home of Cargo.
+const CARGO_TAG_TEXT: &[u8] = b"created by cargo";
+const CARGO_CACHES: [&str; 2] = ["registry", "git"];
 /// `<folder> <beside> <names>`: the folder has a neighbor with one of the names.
 const BESIDE: &str = "<beside>";
 /// `<path>\**\<name>`: a folder of that name at any depth below the path.
@@ -55,9 +60,12 @@ const fn retired(since: u32, until: u32, rule: &'static str) -> BuiltIn {
 /// Every built-in rule so far, in groups. Version 1 is Prism 1.0.29, version 2
 /// is 1.0.36. Prism's own data folder is a part of every version.
 ///
-/// A rule here has to hold on any PC, and must not hide a folder that a person
-/// made. So a word that people use (`build`, `target`, `lib`, `objects`) needs
-/// a second sign: its parent folder, or a neighbor.
+/// A rule here has to hold on any PC, and must not hide what a person made: no
+/// folder of their own, and no finished product of a build (the program, the
+/// installer, the package). So a rule takes the folders of intermediate files,
+/// not the whole output folder, and a word that people use (`build`, `deps`,
+/// `lib`, `objects`) needs a second sign: its parent folder, or a neighbor. The
+/// test `the_product_of_a_build_stays_and_its_intermediates_go` has the layouts.
 const BUILT_IN: &[(&str, &[BuiltIn])] = &[
     (
         "Windows",
@@ -89,9 +97,9 @@ const BUILT_IN: &[(&str, &[BuiltIn])] = &[
             new(1, r"<home>\appdata\local\temp"),
             new(3, r"<home>\appdata\**\cache"),
             new(3, r"<home>\appdata\**\caches"),
-            new(3, r"<home>\appdata\**\localcache"),
-            new(3, r"<home>\appdata\**\tempstate"),
-            new(3, r"<home>\appdata\**\inetcache"),
+            // Not all of `inetcache`: Outlook keeps opened attachments there.
+            new(3, r"inetcache\ie"),
+            new(3, r"inetcache\low"),
             new(3, r"<home>\appdata\**\service worker"),
             new(3, r"<home>\appdata\**\indexeddb"),
             new(3, r"<home>\appdata\**\crashpad"),
@@ -100,7 +108,7 @@ const BUILT_IN: &[(&str, &[BuiltIn])] = &[
             new(3, "cachestorage"),
             new(3, "cache_data"),
             // Version 2 left out everything of the Store apps, also their
-            // settings files (Windows Terminal). The rules above take the caches.
+            // settings files (Windows Terminal) and recordings.
             retired(2, 3, r"<home>\appdata\local\packages"),
             new(2, r"<home>\appdata\local\google\chrome\user data"),
             new(2, r"<home>\appdata\local\microsoft\edge\user data"),
@@ -186,8 +194,19 @@ const BUILT_IN: &[(&str, &[BuiltIn])] = &[
             new(2, ".pytest_cache"),
             new(2, ".mypy_cache"),
             new(2, ".ruff_cache"),
-            new(3, ".ipynb_checkpoints"),
-            new(3, "target <beside> cargo.toml | pom.xml"),
+            // Cargo: the locks are beside the intermediate files. The programs,
+            // `examples`, `doc`, `package` and `bundle` stay.
+            new(3, ".fingerprint"),
+            new(3, "build <beside> .cargo-lock | .cargo-build-lock | .fingerprint"),
+            new(3, "deps <beside> .cargo-lock | .cargo-build-lock | .fingerprint"),
+            new(3, "incremental <beside> .cargo-lock | .cargo-build-lock | .fingerprint"),
+            // Maven: the .jar and .war files in `target` stay.
+            new(3, "maven-status"),
+            new(3, "classes <beside> maven-status | maven-archiver"),
+            new(3, "test-classes <beside> maven-status | maven-archiver"),
+            new(3, "generated-sources <beside> maven-status | maven-archiver"),
+            new(3, "generated-test-sources <beside> maven-status | maven-archiver"),
+            // Gradle and Android: `outputs`, `libs` and `distributions` stay.
             new(1, ".gradle"),
             new(3, r"build\intermediates"),
             new(3, r"build\.transforms"),
@@ -203,7 +222,14 @@ const BUILT_IN: &[(&str, &[BuiltIn])] = &[
             new(3, "library <beside> projectsettings"),
             new(3, "intermediate <beside> *.uproject"),
             new(3, "deriveddatacache <beside> *.uproject"),
-            new(2, ".next"),
+            // Version 2 left out all of Next.js, also the finished `standalone`.
+            retired(2, 3, ".next"),
+            new(3, r".next\cache"),
+            new(3, r".next\server"),
+            new(3, r".next\static"),
+            new(3, r".next\dev"),
+            new(3, r".next\build"),
+            new(3, r".next\types"),
             new(2, ".nuxt"),
             new(2, ".turbo"),
             new(2, ".svelte-kit"),
@@ -213,8 +239,7 @@ const BUILT_IN: &[(&str, &[BuiltIn])] = &[
             new(3, ".dart_tool"),
             new(3, ".terraform"),
             new(3, ".zig-cache"),
-            new(3, ".stack-work"),
-            new(3, "dist-newstyle"),
+            new(3, r".stack-work\dist"),
             new(3, ".tmp"),
             new(3, ".system_generated"),
         ],
@@ -429,12 +454,17 @@ impl Exclusions {
     }
 }
 
-/// True when the file is a real cache tag: the name alone proves nothing.
+/// True when the tag file `path` says that its folder is a cache. The name of
+/// the file alone proves nothing.
 pub fn is_cache_tag(path: &Path) -> bool {
-    let mut start = [0u8; CACHE_TAG_SIGNATURE.len()];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut start))
-        .is_ok_and(|()| start == CACHE_TAG_SIGNATURE)
+    let mut text = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(256).read_to_end(&mut text));
+    if read.is_err() || !text.starts_with(CACHE_TAG_SIGNATURE) {
+        return false;
+    }
+    let by_cargo = text.windows(CARGO_TAG_TEXT.len()).any(|part| part == CARGO_TAG_TEXT);
+    let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
+    !by_cargo || CARGO_CACHES.iter().any(|name| folder.eq_ignore_ascii_case(name))
 }
 
 /// FNV-1a over the lines of the list, then the built-in lines it has not.
@@ -479,7 +509,7 @@ const HEADER: &str = "\
 #   C:\\Work\\old              only that folder
 #   build\\tmp                a folder \"tmp\" in a folder \"build\", anywhere
 #   <home>\\work\\**\\out       a folder \"out\" at any depth below that folder
-#   target <beside> pom.xml  a folder \"target\" in a folder that also has a pom.xml
+#   out <beside> app.config  a folder \"out\" in a folder that also has an app.config
 #   <cachedir.tag>           a folder that a tool marked as a cache with a CACHEDIR.TAG file
 # <home> stands for your user folder.
 #
@@ -556,12 +586,21 @@ fn merge_built_in(text: &str, app_data_dir: &Path, home: Option<&str>) -> Option
         return None;
     }
     let mut added = Vec::new();
-    let mut gone = BTreeSet::new();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
     if let Some(version) = offered {
         let (before, now) = (forms(version), forms(LIST_VERSION));
-        added = list_of(LIST_VERSION, app_data_dir);
-        added.retain(|rule| form(rule).is_some_and(|rule| !before.contains(&rule) && !listed.contains(&rule)));
         gone = before.difference(&now).cloned().collect();
+        // The user deleted a rule that has parts of its folder as new rules.
+        let opened: Vec<String> =
+            gone.difference(&listed).map(|rule: &String| format!("{rule}\\")).collect();
+        added = list_of(LIST_VERSION, app_data_dir);
+        added.retain(|rule| {
+            form(rule).is_some_and(|rule| {
+                !before.contains(&rule)
+                    && !listed.contains(&rule)
+                    && !opened.iter().any(|folder| rule.starts_with(folder.as_str()))
+            })
+        });
     }
 
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
@@ -627,6 +666,9 @@ mod tests {
 
     const HOME_DIR: &str = r"C:\Users\Sam";
     const DATA_DIR: &str = r"C:\Users\Sam\AppData\Roaming\app.prism.launcher";
+    const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+        # This file is a cache directory tag created by cargo.\n\
+        # For information about cache directory tags see https://bford.info/cachedir/\n";
 
     fn rules<S: AsRef<str>>(lines: &[S]) -> Exclusions {
         Exclusions::with_home(lines, Some(HOME_DIR))
@@ -738,6 +780,20 @@ mod tests {
         assert!(is_cache_tag(&tag));
         std::fs::write(&tag, "my notes about CACHEDIR.TAG files, longer than a signature").unwrap();
         assert!(!is_cache_tag(&tag));
+        // Cargo tags its downloads and its build folders with the same text.
+        for (folder, text, is_cache) in [
+            ("target", CARGO_TAG, false),
+            (r"target\wasm32-unknown-unknown", CARGO_TAG, false),
+            ("Registry", CARGO_TAG, true),
+            ("git", CARGO_TAG, true),
+            ("target", "Signature: 8a477f597d28d172789f06886806bc55", true),
+            (".pytest_cache", "Signature: 8a477f597d28d172789f06886806bc55\n# created by pytest.", true),
+        ] {
+            let folder = dir.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("CACHEDIR.TAG"), text).unwrap();
+            assert_eq!(is_cache_tag(&folder.join("CACHEDIR.TAG")), is_cache, "{}", folder.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -762,9 +818,164 @@ mod tests {
         ] {
             assert!(!takes(&list, path), "{path}");
         }
-        // The output that a person looks for: the app that they built.
-        assert!(!takes(&list, r"C:\work\app\build\outputs"));
         assert!(!takes_beside(&list, r"C:\work\web\dist", &["package.json"]));
+    }
+
+    /// The folder of a file that a rule takes, in a tree of these files.
+    fn taken_folder(list: &Exclusions, tree: &[&str], file: &str) -> Option<String> {
+        let parts: Vec<&str> = file.split('\\').collect();
+        (1..parts.len()).map(|count| parts[..count].join("\\")).find(|folder| {
+            let parent = folder.rsplit_once('\\').map_or(String::new(), |(parent, _)| format!("{parent}\\"));
+            let inside = |path: &&&str| path.starts_with(&parent);
+            let neighbors: Vec<&str> =
+                tree.iter().filter(inside).filter_map(|path| path[parent.len()..].split('\\').next()).collect();
+            takes_beside(list, &format!(r"C:\work\{folder}"), &neighbors)
+        })
+    }
+
+    #[test]
+    fn the_product_of_a_build_stays_and_its_intermediates_go() {
+        let list = built_in_rules();
+        // For each build system: what a person looks for, and what only the tool needs.
+        let layouts: [(&str, &[&str], &[&str]); 12] = [
+            (
+                "Cargo",
+                &[
+                    r"app\Cargo.toml",
+                    r"app\target\.rustc_info.json",
+                    r"app\target\debug\.cargo-lock",
+                    r"app\target\debug\app.exe",
+                    r"app\target\debug\examples\demo.exe",
+                    r"app\target\release\app.exe",
+                    r"app\target\release\bundle\msi\app.msi",
+                    r"app\target\my-profile\app.exe",
+                    r"app\target\x86_64-pc-windows-msvc\release\app.exe",
+                    r"app\target\wasm32-unknown-unknown\release\app.wasm",
+                    r"app\target\doc\app\index.html",
+                    r"app\target\package\app-0.1.0.crate",
+                ],
+                &[
+                    r"app\target\debug\deps\app-1a2b.o",
+                    r"app\target\debug\.fingerprint\app-1a2b\dep-bin-app",
+                    r"app\target\debug\incremental\app-1a2b\s-x\1.o",
+                    r"app\target\debug\build\serde-1a2b\out\gen.rs",
+                ],
+            ),
+            (
+                "Cargo, with a folder for each package and hash",
+                &[
+                    r"app\target\release\.cargo-lock",
+                    r"app\target\release\.cargo-build-lock",
+                    r"app\target\release\.cargo-artifact-lock",
+                    r"app\target\release\app.exe",
+                    r"app\target\release\examples\demo.exe",
+                ],
+                &[
+                    r"app\target\release\build\serde\504192cc817f9138\out\build_script_build.exe",
+                    r"app\target\release\incremental\app-1a2b\1.o",
+                ],
+            ),
+            (
+                "Maven",
+                &[r"app\pom.xml", r"app\target\app-1.0.jar", r"app\target\app-1.0.war", r"app\target\site\index.html"],
+                &[
+                    r"app\target\classes\App.class",
+                    r"app\target\test-classes\AppTest.class",
+                    r"app\target\generated-sources\annotations\A.java",
+                    r"app\target\maven-status\maven-compiler-plugin\inputFiles.lst",
+                ],
+            ),
+            (
+                "Gradle and Android",
+                &[
+                    r"app\build.gradle.kts",
+                    r"app\build\outputs\apk\release\app-release.apk",
+                    r"app\build\outputs\bundle\release\app.aab",
+                    r"app\build\libs\app.jar",
+                    r"app\build\distributions\app.zip",
+                    r"app\build\install\app\bin\app.bat",
+                ],
+                &[
+                    r"app\build\intermediates\dex\classes.dex",
+                    r"app\build\classes\kotlin\main\App.class",
+                    r"app\build\generated\source\R.java",
+                    r"app\build\tmp\jar\MANIFEST.MF",
+                ],
+            ),
+            (
+                ".NET",
+                &[r"app\App.csproj", r"app\bin\Release\net10.0\App.exe", r"app\bin\Release\net10.0\publish\App.exe"],
+                &[r"app\obj\Release\net10.0\App.dll"],
+            ),
+            (
+                "Visual Studio, C++",
+                &[r"app\App.vcxproj", r"app\x64\Release\App.exe", r"app\out\build\x64-Release\App.exe"],
+                &[r"app\obj\App.obj"],
+            ),
+            (
+                "CMake",
+                &[r"app\build\CMakeCache.txt", r"app\build\Release\app.exe", r"app\build\app.exe"],
+                &[r"app\build\CMakeFiles\app.dir\main.obj", r"app\build\_deps\json-src\json.hpp"],
+            ),
+            (
+                "Next.js and other web tools",
+                &[
+                    r"web\.next\standalone\server.js",
+                    r"web\out\index.html",
+                    r"web\dist\index.html",
+                    r"web\build\index.html",
+                    r"web\dist\App Setup 1.0.0.exe",
+                    r"web\.output\server\index.mjs",
+                ],
+                &[r"web\.next\server\app\page.js", r"web\.next\cache\webpack\0.pack", r"web\node_modules\a\index.js"],
+            ),
+            (
+                "Flutter",
+                &[
+                    r"app\build\app\outputs\flutter-apk\app-release.apk",
+                    r"app\build\windows\x64\runner\Release\app.exe",
+                ],
+                &[r"app\.dart_tool\flutter_build\x\app.dill"],
+            ),
+            (
+                "Python",
+                &[r"app\dist\app.exe", r"app\dist\app-1.0-py3-none-any.whl", r"app\build\lib\app.py"],
+                &[r"app\env\Lib\site-packages\x.py", r"app\__pycache__\x.pyc"],
+            ),
+            (
+                "Haskell and Zig",
+                &[
+                    r"app\.stack-work\install\x\bin\app.exe",
+                    r"app\dist-newstyle\build\x86_64-windows\app-0.1\x\app\app.exe",
+                    r"app\zig-out\bin\app.exe",
+                ],
+                &[r"app\.stack-work\dist\x\Main.o", r"app\.zig-cache\o\x.obj"],
+            ),
+            (
+                "Unity and Unreal",
+                &[
+                    r"game\ProjectSettings\ProjectVersion.txt",
+                    r"game\Builds\Game.exe",
+                    r"other\Other.uproject",
+                    r"other\Binaries\Win64\Other.exe",
+                    r"other\Saved\StagedBuilds\Windows\Other.exe",
+                ],
+                &[r"game\Library\Artifacts\00\x", r"other\Intermediate\Build\x.obj"],
+            ),
+        ];
+        for (tool, products, intermediates) in layouts {
+            let tree: Vec<&str> = products.iter().chain(intermediates).copied().collect();
+            for file in products {
+                assert_eq!(taken_folder(&list, &tree, file), None, "{tool}: a rule hides {file}");
+            }
+            for file in intermediates {
+                assert!(taken_folder(&list, &tree, file).is_some(), "{tool}: no rule takes {file}");
+            }
+        }
+        // The same words in a folder that a person made.
+        for folder in ["build", "deps", "incremental", "classes", "generated-sources"] {
+            assert_eq!(taken_folder(&list, &[r"plans\notes.txt"], &format!(r"plans\{folder}\a.txt")), None, "{folder}");
+        }
     }
 
     #[test]
@@ -783,7 +994,6 @@ mod tests {
         ] {
             assert!(takes(&list, path), "{path}");
         }
-        assert!(takes_beside(&list, r"C:\work\app\target", &["Cargo.toml"]));
         assert!(takes_beside(&list, r"C:\Python313\Lib", &["python.exe"]));
         assert!(takes_beside(&list, r"C:\repos\app.git\objects", &["HEAD", "refs"]));
         assert!(takes_tagged(&list, r"C:\anywhere\at-all"));
@@ -921,6 +1131,12 @@ mod tests {
         // Version 1 did not have it: the user wrote it.
         let own = old_file(1) + PACKAGES + "\n";
         assert!(has(&parse_lines(&merged(&own).unwrap()), PACKAGES));
+        // The user deleted a rule. The rules for parts of its folder do not come.
+        let list = rules(&parse_lines(&merged(&old_file(2)).unwrap()));
+        assert!(takes(&list, r"C:\work\web\.next\server"));
+        let list = rules(&parse_lines(&merged(&old_file(2).replace("\n.next\n", "\n")).unwrap()));
+        assert!(!takes(&list, r"C:\work\web\.next\server"));
+        assert!(takes(&list, r"C:\work\web\node_modules"));
     }
 
     #[test]

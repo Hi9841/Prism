@@ -26,6 +26,12 @@ const LIST_FROM: usize = 4;
 /// A listing stops after this many entries for each file that it has to name,
 /// so a few new files in a huge folder do not cost a listing of all of it.
 const LISTED_PER_FILE: usize = 64;
+/// A hard link that comes in a closed folder can be the news of a link in an open
+/// one: Cargo links the finished program from `deps` to its own folder. So many of
+/// them are looked up in one read. A package manager makes thousands, all closed.
+const LINK_LOOKUPS: usize = 32;
+/// The links of one file that are looked at.
+const LINKS_PER_FILE: usize = 64;
 
 /// A volume of the index.
 pub trait Index {
@@ -62,6 +68,8 @@ pub trait Disk {
     fn folder_id(&self, path: &str) -> Option<u64>;
     fn exists(&self, path: &str) -> bool;
     fn is_cache_tag(&self, path: &str) -> bool;
+    /// The paths of the hard links of a file, `limit` of them at most.
+    fn links(&self, path: &str, limit: usize) -> Vec<String>;
     /// About `limit` entries of a folder.
     fn list(&self, path: &str, folder_record: u64, limit: usize) -> Vec<FsNode>;
     /// Appends a folder and everything below it (see `FolderReader::walk`).
@@ -91,6 +99,10 @@ impl Disk for VolumeDisk<'_> {
 
     fn is_cache_tag(&self, path: &str) -> bool {
         is_cache_tag(Path::new(path))
+    }
+
+    fn links(&self, path: &str, limit: usize) -> Vec<String> {
+        self.journal.links(path, limit)
     }
 
     fn list(&self, path: &str, folder_record: u64, limit: usize) -> Vec<FsNode> {
@@ -174,6 +186,7 @@ pub fn changes_of(
     let mut files: HashMap<u64, Vec<u64>> = HashMap::new();
     // Entries of the index that moved into an entering folder.
     let mut moved: Vec<(u64, u16)> = Vec::new();
+    let mut link_lookups = LINK_LOOKUPS;
     for action in &actions {
         match *action {
             Folded::Remove { frn } => {
@@ -193,8 +206,14 @@ pub fn changes_of(
                     }
                     Way::Open if linked => feed.linked_file(frn, parent_frn, held),
                     Way::Open => files.entry(parent_frn).or_default().push(frn),
-                    // Its entry can have the name of another link.
-                    Way::Entering | Way::Closed if linked => {}
+                    // The walk of the folder finds the link.
+                    Way::Entering if linked => {}
+                    Way::Closed if linked => {
+                        if link_lookups > 0 {
+                            link_lookups -= 1;
+                            feed.linked_file(frn, parent_frn, held);
+                        }
+                    }
                     Way::Entering => moved.extend(held.map(|seq| (record, seq))),
                     Way::Closed => {
                         feed.changes.extend(held.map(|seq| FsChange::Remove { record, seq }));
@@ -280,9 +299,9 @@ impl Feed<'_> {
         self.changes.push(FsChange::Upsert(self.node(frn, parent_frn, at, false)));
     }
 
-    /// A file that got or lost a hard link in the folder `parent_frn`. The index
-    /// has one entry for a file: with a name that it has in a folder of the
-    /// index.
+    /// A file that got or lost a hard link. The index has one entry for a file:
+    /// with its name in the folder `parent_frn` if that is open, or else in any
+    /// other folder that is.
     fn linked_file(&mut self, frn: u64, parent_frn: u64, held: Option<u16>) {
         let is_open = |frn: u64| {
             let (record, seq) = split_frn(frn);
@@ -290,18 +309,19 @@ impl Feed<'_> {
         };
         let (record, _) = split_frn(frn);
         let Some(at) = self.disk.locate(frn, false) else { return };
-        let folder_frn = self.disk.folder_id(split_path(&at.path).0);
-        if let Some(folder_frn) = folder_frn.filter(|&folder| is_open(folder)) {
-            return self.file(frn, folder_frn, &at);
+        let mut open = None;
+        for path in self.disk.links(&at.path, LINKS_PER_FILE) {
+            let folder_frn = self.disk.folder_id(split_path(&path).0);
+            if let Some(folder_frn) = folder_frn.filter(|&folder| is_open(folder)) {
+                let is_here = folder_frn == parent_frn;
+                open = Some((folder_frn, path));
+                if is_here {
+                    break;
+                }
+            }
         }
-        // The name that the system gave is a link in some other folder.
-        let parent = split_frn(parent_frn).0;
-        let here = self.index.folder_path(parent).and_then(|folder| {
-            let entries = self.disk.list(&folder, parent, usize::MAX);
-            entries.into_iter().find(|node| make_frn(node.record, node.seq) == frn)
-        });
-        match here {
-            Some(node) => self.changes.push(FsChange::Upsert(node)),
+        match open {
+            Some((folder_frn, path)) => self.file(frn, folder_frn, &Located { path, link: false }),
             None => self.changes.extend(held.map(|seq| FsChange::Remove { record, seq })),
         }
     }
@@ -412,6 +432,8 @@ mod tests {
     #[derive(Default)]
     struct FakeDisk {
         entries: BTreeMap<u64, Entry>,
+        /// More paths of a file: its other hard links.
+        links: Vec<(u64, String)>,
         tags: Vec<String>,
         stopped: bool,
         located: Cell<usize>,
@@ -475,6 +497,13 @@ mod tests {
         fn is_cache_tag(&self, path: &str) -> bool {
             count(&self.looked);
             self.tags.iter().any(|tag| tag == path)
+        }
+
+        fn links(&self, path: &str, _: usize) -> Vec<String> {
+            count(&self.looked);
+            let frn = self.frn_of(path).unwrap();
+            let others = self.links.iter().filter(|(of, _)| *of == frn).map(|(_, path)| path.clone());
+            std::iter::once(path.to_string()).chain(others).collect()
         }
 
         fn list(&self, path: &str, folder_record: u64, _: usize) -> Vec<FsNode> {
@@ -754,14 +783,20 @@ mod tests {
     fn a_link_in_an_excluded_folder_leaves_the_entry_alone() {
         let (index, mut disk) = (Fixture::new(), Fixture::disk());
         // A package store links a file of the index.
-        assert_eq!(index.changes(&disk, &[record(id(13), id(12), LINK, false)]), vec![]);
-        assert_eq!(disk.opens(), 0);
-        // The system gives the name of the link in the excluded folder, and the
-        // listing of the open folder gives the right one.
-        disk.add(id(20), r"work\node_modules\pkg.js", false);
-        let link = [record(id(20), id(11), LINK, false)];
-        assert_eq!(index.changes(&disk, &link), vec![]);
+        disk.links.push((id(13), r"C:\work\node_modules\a.txt".into()));
+        let before = index.feed(&disk, &[]);
+        assert_eq!(index.feed(&disk, &[record(id(13), id(12), LINK, false)]), before);
+        // An install makes thousands of links in the excluded folder.
+        let mut records = Vec::new();
+        for file in 0..5_000 {
+            disk.add(id(10_000 + file), &format!(r"work\node_modules\{file}.js"), false);
+            records.push(record(id(10_000 + file), id(12), LINK, false));
+        }
+        let opens = disk.opens();
+        assert_eq!(index.changes(&disk, &records), vec![]);
+        assert_eq!(disk.opens() - opens, LINK_LOOKUPS * 3, "a few are looked up, not all");
         // The link in the index goes, another one stays outside of it.
+        disk.links.clear();
         disk.add(id(13), r"work\node_modules\a.txt", false);
         let gone = index.changes(&disk, &[record(id(13), id(10), LINK, false)]);
         assert_eq!(gone, vec![FsChange::Remove { record: 13, seq: 1 }]);
@@ -769,6 +804,50 @@ mod tests {
         disk.add(id(13), r"work\old\b.txt", false);
         let paths = index.feed(&disk, &[record(id(13), id(11), LINK, false)]);
         assert!(paths.contains(&r"work\old\b.txt".into()) && !paths.contains(&r"work\a.txt".into()));
+    }
+
+    #[test]
+    fn a_cargo_build_brings_the_program_and_not_its_parts() {
+        // The journal can name a new link by its own folder, or by the folder of
+        // the first link. The program has to come in both cases.
+        for link_folder in [id(21), id(24)] {
+            let (mut index, mut disk) = (Fixture::new(), Fixture::disk());
+            index.rules = Exclusions::default_list(Path::new(r"C:\data"));
+            for (frn, path, is_dir) in [
+                (20, r"work\target", true),
+                (21, r"work\target\debug", true),
+                (22, r"work\target\debug\.cargo-lock", false),
+                (23, r"work\target\debug\.fingerprint", true),
+                (24, r"work\target\debug\deps", true),
+                (25, r"work\target\debug\build", true),
+                (26, r"work\target\debug\incremental", true),
+            ] {
+                disk.add(id(frn), path, is_dir);
+            }
+            let folders = [(20, 10), (21, 20), (23, 21), (24, 21), (25, 21), (26, 21)];
+            let mut records = vec![record(id(22), id(21), CREATE, false)];
+            records.extend(folders.map(|(folder, parent)| record(id(folder), id(parent), CREATE, true)));
+            // The fake walk applies no rules: the folders have to go by their own records.
+            index.feed(&disk, &records);
+            let renames = folders[2..].iter().map(|&(folder, parent)| record(id(folder), id(parent), RENAME, true));
+            index.feed(&disk, &renames.collect::<Vec<_>>());
+
+            let mut records = Vec::new();
+            for part in 0..4_000 {
+                let folder = [23, 24, 25, 26][part as usize % 4];
+                disk.add(id(10_000 + part), &format!(r"work\target\debug\deps\{part}.o"), false);
+                records.push(record(id(10_000 + part), id(folder), CREATE, false));
+            }
+            disk.add(id(30), r"work\target\debug\deps\app-1a2b.exe", false);
+            disk.links.push((id(30), r"C:\work\target\debug\app.exe".into()));
+            records.push(record(id(30), id(24), CREATE, false));
+            records.push(record(id(30), link_folder, LINK | USN_REASON_CLOSE, false));
+            let opens = disk.opens();
+            let paths = index.feed(&disk, &records);
+            assert!(paths.contains(&r"work\target\debug\app.exe".into()), "{paths:?}");
+            assert!(!paths.iter().any(|path| path.contains(r"\deps\") || path.ends_with(".o")));
+            assert!(disk.opens() - opens <= 5, "{} opens for {} records", disk.opens() - opens, records.len());
+        }
     }
 
     #[test]
