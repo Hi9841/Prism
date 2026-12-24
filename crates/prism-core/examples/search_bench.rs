@@ -8,7 +8,9 @@
 //! ranked rows of each query, without a check that they exist on disk, so that
 //! two builds can be compared line by line.
 //! `search_bench typing <snapshot> [rounds]` measures typed words key by key,
-//! `search_bench times <snapshot> <queries.txt> [step]` each query of a file.
+//! `search_bench times <snapshot> <queries.txt> [step]` each query of a file,
+//! `search_bench cold <snapshot>` some keys after a rest: the pages of the
+//! process are out of its working set.
 //! `search_bench convert <snapshot> <folder>` saves the index in today's format.
 
 use std::io::Write;
@@ -24,6 +26,8 @@ const PAGE: usize = 30;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn K32EmptyWorkingSet(process: isize) -> i32;
+    fn K32GetProcessMemoryInfo(process: isize, counters: *mut [u64; 9], size: u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
 }
@@ -42,6 +46,20 @@ fn ranked(store: &FileStore, text: &str, limit: usize) -> Vec<CandidateEntry> {
         return Vec::new();
     }
     ranked_rows(store, text.trim(), limit, &|| false)
+}
+
+/// Takes all pages of this process out of its working set, as Windows does with
+/// a program that rests.
+fn empty_working_set() {
+    // SAFETY: a handle of this process.
+    unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+}
+
+fn page_faults() -> u32 {
+    let mut counters = [0u64; 9];
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is 72 bytes; the second number is the faults.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, 72) };
+    (counters[0] >> 32) as u32
 }
 
 struct Rng(u64);
@@ -206,7 +224,7 @@ fn typing(store: &FileStore, rounds: usize) {
 }
 
 fn main() {
-    const USAGE: &str = "usage: search_bench queries|dump|typing|times|convert <snapshot> ...";
+    const USAGE: &str = "usage: search_bench queries|dump|typing|times|cold|convert <snapshot> ...";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |at: usize, default: usize| args.get(at).map_or(default, |text| text.parse().expect("a number"));
     let store = FileStore::load_fast(Path::new(args.get(1).expect(USAGE))).expect("load the snapshot");
@@ -230,6 +248,19 @@ fn main() {
             // Into a folder; the name of the file ends with the pointer file.
             let (path, bytes) = store.save_and_map_in(Path::new(args.get(2).expect(USAGE))).expect("save");
             println!("{} ({bytes} bytes)", path.display());
+        }
+        "cold" => {
+            for text in ["re", "report", "in", "invoice 2026", "vi", "visual studio code", "no", "notepad", "chorme", "*.pdf"] {
+                let mut least = (f64::MAX, u32::MAX);
+                for _ in 0..7 {
+                    empty_working_set();
+                    let (started, before) = (Instant::now(), page_faults());
+                    std::hint::black_box(ranked(&store, text, PAGE));
+                    least.0 = least.0.min(started.elapsed().as_secs_f64() * 1e6);
+                    least.1 = least.1.min(page_faults() - before);
+                }
+                println!("{text:<20} {:>8.0} us {:>6} page faults ({} KB)", least.0, least.1, least.1 * 4);
+            }
         }
         "times" => {
             // Every `step`th query: microseconds and kilocycles, the least of three runs.
