@@ -370,6 +370,18 @@ fn a_long_text_breaks_between_words_and_starts_in_the_first_line() {
     });
 }
 
+/// A Thai tone mark above a vowel, and Vietnamese marks as characters of their own.
+#[test]
+fn marks_have_the_height_that_directwrite_gives_them() {
+    run(|layout| {
+        for text in ["\u{e19}\u{e49}\u{e33} \u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e48}.docx", "Vie\u{302}\u{323}t Nam.txt"] {
+            let (line, oracle) = (layout(text), Oracle::new(text));
+            let differences = oracle.compare(&line);
+            assert!(!differences.is_empty() && differences.iter().all(|&difference| difference < 32), "{text}: {differences:?}");
+        }
+    });
+}
+
 #[test]
 fn left_to_right_text_keeps_the_order_of_the_text() {
     run(|layout| {

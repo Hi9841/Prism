@@ -49,6 +49,8 @@ Preconditions: `doctor: ready`.
   `selected-in-hebrew` show the last word and its last two letters, at the left end of the Hebrew text;
   `selected-both-ways` has two parts with one free letter between them; the `ב` is one letter in from the left, the
   `1` where the click was. The positions are proven against DirectWrite in `crates/prism-ui/tests/bidi_text.rs`.
+- **Marks and long paths.** Run `run thai-marks toast-long-path` (fixture `rtl`). In the Thai names each tone mark is above
+  its vowel, not in it. The path in the toast wraps inside the toast, and its lines start below the title.
 - **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows
   Folder Contents (Desktop, Documents, `notes.txt`) and no Quick Access rows.
 - **Indexing.** Run `run file-search-indexing` (fixture `empty`). `indexing.png` shows "Searching

@@ -322,8 +322,8 @@
 48. Hebrew and Arabic text. `src/platform/windows/direct_write.rs` (`DrawGlyphRun`) ignored the direction of a glyph
     run, so every such name was drawn mirrored. The origin of a right-to-left run is its right end. Each glyph goes to
     the left of the one before, by the width in the font (not the kerned one, which only moves the next glyph), and its
-    offsets point left and up. Upstream drops the vertical offset of every script; here right-to-left text uses it
-    (`src/text_system/line.rs`), the rest keeps its pixels. Thai tone marks above a vowel stay too low for that reason.
+    offsets point left and up. Upstream drops the vertical offset of every script; here all text uses it
+    (`src/text_system/line.rs`): Thai tone marks were drawn into the vowel below them.
     A line with such a run has a table of its character clusters from left to right (`LineLayout::bidi_clusters`);
     for every other line it is empty, and all functions work as before. With the table:
     - `x_for_index`, `index_for_x` and `closest_index_for_x` give the places of the caret and of a click;

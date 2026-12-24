@@ -1292,7 +1292,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let width = font_advance * glyphrun.fontEmSize / units_per_em;
                     point(px(pen - width - offset.advanceOffset), px(-offset.ascenderOffset))
                 } else {
-                    point(px(pen + offset.advanceOffset), px(0.0))
+                    // The height of a mark: a Thai tone mark goes above the vowel.
+                    point(px(pen + offset.advanceOffset), px(-offset.ascenderOffset))
                 };
                 glyphs.push(ShapedGlyph {
                     id,

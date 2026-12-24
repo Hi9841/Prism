@@ -299,6 +299,40 @@
         }
       ],
       "pathBrowse": false
+    },
+    "quarterly": {
+      "items": [
+        {
+          "name": "Quarterly numbers and planning notes for the whole team final version.docx",
+          "path": "C:\\Users\\demo\\Documents\\Projects 2026\\A folder with a rather long name for this test\\Quarterly numbers and planning notes for the whole team final version.docx",
+          "parent": "C:\\Users\\demo\\Documents\\Projects 2026\\A folder with a rather long name for this test",
+          "isDirectory": false
+        }
+      ],
+      "pathBrowse": false
+    },
+    "thai": {
+      "items": [
+        {
+          "name": "น้ำ ที่นี่ ปี่.docx",
+          "path": "C:\\Users\\demo\\น้ำ ที่นี่ ปี่.docx",
+          "parent": "C:\\Users\\demo",
+          "isDirectory": false
+        },
+        {
+          "name": "เป็นปี่นี้ กิ่ง.pdf",
+          "path": "C:\\Users\\demo\\เป็นปี่นี้ กิ่ง.pdf",
+          "parent": "C:\\Users\\demo",
+          "isDirectory": false
+        },
+        {
+          "name": "Việt Nam café.txt",
+          "path": "C:\\Users\\demo\\Việt Nam café.txt",
+          "parent": "C:\\Users\\demo",
+          "isDirectory": false
+        }
+      ],
+      "pathBrowse": false
     }
   },
   "fileStatus": {

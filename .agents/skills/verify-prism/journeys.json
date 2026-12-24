@@ -1636,6 +1636,54 @@
           "capture": "copied"
         }
       ]
+    },
+    {
+      "name": "toast-long-path",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "quarterly"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "copied"
+        }
+      ]
+    },
+    {
+      "name": "thai-marks",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "thai"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "rows"
+        }
+      ]
     }
   ]
 }

@@ -136,13 +136,15 @@ pub fn render_toast_stack(app: &Entity<AppState>, t: &Theme, zoom: f32, window: 
                         .when_some(toast.detail.clone(), |d, detail| {
                             d.child(
                                 gpui::div()
-                                    .ml(r(6.))
+                                    // A long path wraps inside the toast.
+                                    .min_w_0()
                                     .font_weight(weight(400.))
                                     .text_color(hsla(t.fg_tertiary))
                                     .child(detail),
                             )
                             .flex()
                             .flex_wrap()
+                            .gap_x(r(6.))
                         }),
                 )
                 .children(dismiss_button);
