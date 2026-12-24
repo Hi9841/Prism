@@ -329,7 +329,16 @@ impl VolumeCtl {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Sleeps for `total`, in short steps. Returns false when stopped.
+    /// Stops the thread of the volume, also when it sleeps.
+    fn request_stop(&self, thread: Option<&JoinHandle<()>>) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = thread {
+            thread.thread().unpark();
+        }
+    }
+
+    /// Sleeps for `total`. Returns false when stopped: `request_stop` wakes
+    /// it. Only the thread of the volume calls this.
     fn sleep(&self, total: Duration) -> bool {
         let end = Instant::now() + total;
         loop {
@@ -340,7 +349,7 @@ impl VolumeCtl {
             if left.is_zero() {
                 return true;
             }
-            std::thread::sleep(left.min(Duration::from_millis(250)));
+            std::thread::park_timeout(left);
         }
     }
 }
@@ -595,7 +604,7 @@ impl FileIndex {
     /// checkpoints stay as they are.
     pub fn flush_for_exit(&self) {
         for run in self.core.runs.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            run.ctl.stop.store(true, Ordering::Relaxed);
+            run.ctl.request_stop(run.thread.as_ref());
         }
         self.save_snapshot("exit", true);
     }
@@ -738,7 +747,7 @@ impl FileIndex {
         // volume took.
         let store = self.store();
         for leave in &leaving {
-            leave.ctl.stop.store(true, Ordering::Relaxed);
+            leave.ctl.request_stop(leave.thread.as_ref());
         }
         for mut leave in leaving {
             if let Some(thread) = leave.thread.take() {
@@ -1556,6 +1565,25 @@ mod tests {
         assert!(!dir.join(SNAPSHOT_CURRENT_FILE).exists());
         assert!(!dir.join(SNAPSHOT_FILE).exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stop_wakes_a_sleeping_volume_thread() {
+        let ctl = Arc::new(VolumeCtl {
+            volume_id: "v".into(),
+            mount: PathBuf::from("X:\\"),
+            mount_text: "X:\\".into(),
+            ntfs: true,
+            stop: AtomicBool::new(false),
+            shared: RunShared::new(),
+        });
+        assert!(ctl.sleep(Duration::from_millis(20)), "a full sleep");
+        let sleeper = Arc::clone(&ctl);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || assert!(!sleeper.sleep(Duration::from_secs(60))));
+        ctl.request_stop(Some(&thread));
+        thread.join().expect("stopped");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
