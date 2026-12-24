@@ -41,7 +41,7 @@ use crate::win32::{registry, wide, wide_trim, ComGuard};
 
 /// A list older than this is read again in full, for what no stamp shows: a
 /// shortcut deep in Documents, an executable deep in a product folder.
-const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bump when the scan output format changes so stale caches rescan.
 const APPS_CACHE_VERSION: u32 = 13;
 /// The version of 1.1.0: the same entries, with each icon as a data URL. The
