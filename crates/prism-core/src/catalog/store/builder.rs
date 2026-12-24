@@ -438,6 +438,7 @@ impl SegmentBuilder {
             deleted: self.deleted,
             all_ancestors_live,
             hidden_seen: AtomicUsize::new(0),
+            filter: Default::default(),
             log: None,
             save_log: None,
         }

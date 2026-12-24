@@ -23,6 +23,7 @@
 
 mod buf;
 mod builder;
+mod filter;
 pub mod persist;
 mod search;
 
@@ -37,7 +38,8 @@ pub(super) use self::buf::{Buf, TextBuf};
 use self::builder::SegmentBuilder;
 pub use self::persist::{active_snapshot_path, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
 pub use self::search::{IndexCandidates, NameQuery};
-use self::search::{char_mask, Closeness, Hit};
+pub use self::search::{BLOCKS, DISTANCES, ENTRIES, LOOKUPS, READS, TIMES};
+use self::search::char_mask;
 #[cfg(test)]
 use super::search::name_score;
 use super::search::{file_name_penalty, path_depth, path_penalty};
@@ -405,6 +407,7 @@ pub(super) struct Segment {
     /// non-excluded, acyclic ancestor chain to root.
     pub(super) all_ancestors_live: bool,
     hidden_seen: AtomicUsize,
+    filter: std::sync::OnceLock<Vec<u64>>,
     log: Option<Vec<FsChange>>,
     /// Changes since a running `save_and_map_in` took its snapshot of this
     /// segment. They are replayed on the mapped copy before it goes live.
@@ -418,6 +421,16 @@ fn root_places_of(root_path: &str) -> u32 {
 }
 
 impl Segment {
+    pub(super) fn name_filter(&self) -> Option<filter::NameFilter<'_>> {
+        let count = self.base.names_ends.len();
+        let words = self.filter.get_or_init(|| {
+            let mut builder = filter::NameFilter::builder(count);
+            (0..count).for_each(|name| builder.push(self.base.name_str(name)));
+            builder.finish()
+        });
+        filter::NameFilter::new(words, count)
+    }
+
     pub(super) fn base_ref(&self) -> &Base {
         &self.base
     }
@@ -596,6 +609,7 @@ impl Segment {
             deleted,
             all_ancestors_live,
             hidden_seen: AtomicUsize::new(0),
+            filter: Default::default(),
             log: None,
             save_log: None,
         })
@@ -1566,48 +1580,6 @@ impl FileStore {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(AtomicOrdering::Acquire)
-    }
-
-    pub fn candidates(
-        &self,
-        query: &NameQuery<'_>,
-        limit: usize,
-        typos: bool,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> IndexCandidates {
-        let wanted = (limit * CANDIDATES_PER_RESULT).max(MIN_CANDIDATES);
-        let inner = self.read();
-        let mut hits = inner.top_hits(query, wanted, is_cancelled);
-        if typos && query.wants_typos() && !inner.has_strong_hit(&hits, query) && !is_cancelled() {
-            let mut closeness = Closeness::new(query);
-            for hit in &mut hits {
-                if let Some(rank) =
-                    inner.close_name_rank(inner.seg(hit.seg), hit.name as usize, &mut closeness)
-                {
-                    *hit = Hit {
-                        score: inner.close_entry_rank(rank, inner.seg(hit.seg), hit.index as usize),
-                        typo: true,
-                        ..*hit
-                    };
-                }
-            }
-            let typo_hits = inner.typo_hits(query, MAX_TYPO_HITS, &hits, is_cancelled);
-            hits.extend(typo_hits);
-            inner.rank(&mut hits, wanted);
-        }
-        if is_cancelled() {
-            return IndexCandidates::default();
-        }
-        let mut found = IndexCandidates::default();
-        for hit in &hits {
-            let entry = inner.seg(hit.seg).candidate(hit);
-            if hit.typo {
-                found.typos.push((entry, hit.score));
-            } else {
-                found.entries.push(entry);
-            }
-        }
-        found
     }
 
     pub fn compact(&self) -> Option<Compaction> {
