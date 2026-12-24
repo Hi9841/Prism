@@ -101,6 +101,13 @@ pub fn has_snapshot_in(dir: &Path) -> bool {
     dir.join(SNAPSHOT_CURRENT_FILE).exists() || dir.join(SNAPSHOT_FILE).exists()
 }
 
+/// The next start builds the index again. The live store goes on.
+pub fn forget_snapshot_in(dir: &Path) {
+    for name in [SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
 /// Deletes the index files in `dir` other than `snapshot` and its log, and what
 /// a stop during `write_pointer` left. A file that is still mapped stays until
 /// the next time.

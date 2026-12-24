@@ -433,6 +433,14 @@ impl FileIndex {
         });
     }
 
+    /// `rebuild` after the index file was found damaged. The next start must not
+    /// use that file, also when this run ends before the walks do: a bad sector
+    /// that is read through the map ends the process.
+    fn rebuild_damaged(&self) {
+        store::forget_snapshot_in(&self.app_data_dir());
+        self.rebuild();
+    }
+
     /// Saves the snapshot when something changed. Call it before the process
     /// exits, off the UI thread. It stops the volume threads first, so the
     /// checkpoints stay as they are.
@@ -1122,7 +1130,7 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
                     eprintln!(
                         "[Prism Catalog] background snapshot verification failed, rebuilding: {error}"
                     );
-                    verify_index.rebuild();
+                    verify_index.rebuild_damaged();
                 }
             });
         }
@@ -1142,7 +1150,7 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
             // A save or a merge met a damaged file.
             if index.store().take_damaged() {
                 eprintln!("[Prism Catalog] the index file is damaged, building again");
-                index.rebuild();
+                index.rebuild_damaged();
             }
             // A new snapshot takes about a second of one core. It waits until the
             // user is done with the palette.

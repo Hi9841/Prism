@@ -41,7 +41,7 @@ pub(super) use self::buf::{Buf, Packed, Plain, RankBits, RecordMap, Small};
 pub(super) use self::exact::ExactNames;
 pub(super) use self::names::{NamePool, Symbols, SYMBOL_BYTES};
 use self::persist::OnDisk;
-pub use self::persist::{active_snapshot_path, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
+pub use self::persist::{active_snapshot_path, forget_snapshot_in, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
 pub use self::search::{IndexCandidates, NameQuery};
 use self::search::{Closeness, Hit};
 use self::segment::Segment;

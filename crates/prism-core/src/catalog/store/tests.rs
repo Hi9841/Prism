@@ -1438,6 +1438,20 @@ fn a_frame_that_is_not_all_changes_ends_the_log() {
 }
 
 #[test]
+fn a_forgotten_snapshot_is_not_loaded_and_the_next_full_save_is() {
+    let (temp, store, slot, snapshot) = saved_store();
+    forget_snapshot_in(&temp.0);
+    assert!(!has_snapshot_in(&temp.0) && FileStore::load_fast_in(&temp.0).is_err());
+    // A save of few changes does not bring the damaged file back.
+    store.apply(slot, &log_steps()[0]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert!(FileStore::load_fast_in(&temp.0).is_err());
+    let (next, _) = store.save_and_map_in(&temp.0).expect("a full save");
+    assert_ne!(next, snapshot);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+}
+
+#[test]
 fn what_a_stop_left_of_the_pointer_file_is_deleted() {
     let (temp, store, _, _) = saved_store();
     let left = temp.0.join(format!("{SNAPSHOT_CURRENT_FILE}.4711.0.tmp"));
