@@ -392,8 +392,11 @@ pub fn run(args: &[String]) {
             if shell.dpi != 96 {
                 simulate_display_scale(shell.hwnd(), shell.width.get(), shell.dpi);
             }
-            // Settings load and the first layout.
-            Timer::after(Duration::from_millis(400)).await;
+            // The settings load in the background; what they change runs in tasks after it.
+            while !cx.update(|cx| prism_ui::state::app::app_state(cx).read(cx).ready).unwrap_or(true) {
+                Timer::after(Duration::from_millis(2)).await;
+            }
+            Timer::after(Duration::from_millis(2)).await;
             let calls_path = out.join(format!("{scenario_label}.calls.json"));
             if let Err(error) = run_steps(steps, any_window, shell, out, cx).await {
                 eprintln!("parity: {error}");

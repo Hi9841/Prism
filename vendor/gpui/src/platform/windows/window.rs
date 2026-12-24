@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -63,7 +63,8 @@ pub struct WindowsWindowState {
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     pub(super) this: Weak<Self>,
-    drop_target_helper: IDropTargetHelper,
+    /// PRISM PATCH 45: see `drop_target_helper`.
+    drop_target_helper: OnceCell<Option<IDropTargetHelper>>,
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
@@ -216,7 +217,7 @@ impl WindowsWindowInner {
         Ok(Rc::new_cyclic(|this| Self {
             hwnd,
             this: this.clone(),
-            drop_target_helper: context.drop_target_helper.clone(),
+            drop_target_helper: OnceCell::new(),
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
@@ -228,6 +229,19 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
         }))
+    }
+
+    /// PRISM PATCH 45: draws the shell's drag image while something is dragged
+    /// over the window. The first drag makes it, not the start: it loads the
+    /// shell's DLLs (10 ms).
+    fn drop_target_helper(&self) -> Option<&IDropTargetHelper> {
+        self.drop_target_helper
+            .get_or_init(|| {
+                unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+                    .context("Error creating drop target helper.")
+                    .log_err()
+            })
+            .as_ref()
     }
 
     fn toggle_fullscreen(&self) {
@@ -344,7 +358,6 @@ struct WindowCreateContext {
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
     windows_version: WindowsVersion,
-    drop_target_helper: IDropTargetHelper,
     validation_number: usize,
     main_receiver: flume::Receiver<Runnable>,
     platform_window_handle: HWND,
@@ -362,7 +375,6 @@ impl WindowsWindow {
             executor,
             current_cursor,
             windows_version,
-            drop_target_helper,
             validation_number,
             main_receiver,
             platform_window_handle,
@@ -419,7 +431,6 @@ impl WindowsWindow {
             executor,
             current_cursor,
             windows_version,
-            drop_target_helper,
             validation_number,
             main_receiver,
             platform_window_handle,
@@ -921,10 +932,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
-            self.0
-                .drop_target_helper
-                .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper
+                    .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
         }
         Ok(())
     }
@@ -938,10 +950,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .DragOver(&cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.DragOver(&cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -961,7 +972,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         unsafe {
-            self.0.drop_target_helper.DragLeave().log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.DragLeave().log_err();
+            }
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -980,10 +993,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .Drop(idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.Drop(idata_obj, &cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();

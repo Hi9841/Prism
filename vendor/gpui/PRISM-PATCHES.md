@@ -279,3 +279,8 @@
     Limits: x86-64 only (SSE2), no paths (`Window::paint_path`; Prism draws none), `gpu_specs` is `None`.
     Why not WARP, the software renderer of Windows: with its worker threads counted, a frame takes 14-16 ms and
     each second refresh is lost at 143 Hz (`oploop/bench/uirender.py`).
+45. `src/platform/windows/direct_write.rs` (`DirectWriteTextSystem::new`) and `src/platform/windows/window.rs`
+    (`drop_target_helper`): two waits that every start paid. `GetSystemFontCollection` no longer checks for new
+    fonts at the start (the check reads the whole font set, about 35 ms of CPU); a font that is not found still
+    asks for the check, as before. The shell's drag-image helper (10 ms, it loads the shell's DLLs) is made when
+    something is first dragged over the window.

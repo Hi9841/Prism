@@ -93,9 +93,11 @@ impl DirectWriteTextSystem {
         let components = DirectWriteComponent::new()?;
         let system_font_collection = unsafe {
             let mut result = std::mem::zeroed();
+            // PRISM PATCH 45: no check for new fonts here. It reads the whole font
+            // set again (35 ms of a start); `find_font_id` does it for a missing font.
             components
                 .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
+                .GetSystemFontCollection(false, &mut result, false)?;
             result.unwrap()
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
