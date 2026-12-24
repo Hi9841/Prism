@@ -13,8 +13,14 @@ use anyhow::{Context, Result};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::*,
+    System::Threading::{
+        CloseThreadpoolWork, CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_WORK, SubmitThreadpoolWork,
+        WaitForThreadpoolWorkCallbacks,
+    },
     UI::WindowsAndMessaging::{ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect},
 };
+
+use crate::util::ResultExt;
 
 use super::software_raster::{Canvas, CoverageTables, GradientTables, Hash, Item, Paint, PixelRect};
 use crate::*;
@@ -24,7 +30,7 @@ const TILE: i32 = 32;
 /// The hash of a tile that shows nothing. 0 stands for unknown content.
 const EMPTY: u64 = 1;
 /// A frame that draws more pixels than this gets one more thread for each such share.
-const PIXELS_PER_THREAD: usize = 500_000;
+const PIXELS_PER_THREAD: usize = 120_000;
 const MAX_THREADS: usize = 4;
 
 pub(crate) struct SoftwareRenderer {
@@ -193,14 +199,36 @@ impl SoftwareRenderer {
             })
             .collect();
         let paint_band = |(mut canvas, band): (Canvas, &[PixelRect])| {
+            let (top, bottom) = (band[0].top, band[0].bottom);
+            let paints: Vec<&Paint> = paints.iter().filter(|paint| paint.touches_rows(top, bottom)).collect();
+            // Nothing under the topmost opaque item shows.
+            let first_of = |tile: &PixelRect| paints.iter().rposition(|paint| paint.hides(tile));
             for run in band {
-                // Nothing under the topmost opaque item shows.
-                let first = paints.iter().rposition(|paint| paint.hides(run));
-                if first.is_none() {
-                    canvas.clear(run);
-                }
-                for paint in &paints[first.unwrap_or(0)..] {
-                    paint.paint(&mut canvas, run);
+                // Neighbors with the same first item are painted as one.
+                let mut left = run.left;
+                let mut first = None;
+                while left < run.right {
+                    let mut part = PixelRect { left, right: (left + TILE).min(run.right), ..*run };
+                    if left == run.left {
+                        first = first_of(&part);
+                    }
+                    let mut next = None;
+                    while part.right < run.right {
+                        let tile = PixelRect { left: part.right, right: (part.right + TILE).min(run.right), ..*run };
+                        next = first_of(&tile);
+                        if next != first {
+                            break;
+                        }
+                        part.right = tile.right;
+                    }
+                    if first.is_none() {
+                        canvas.clear(&part);
+                    }
+                    for paint in &paints[first.unwrap_or(0)..] {
+                        paint.paint(&mut canvas, &part);
+                    }
+                    left = part.right;
+                    first = next;
                 }
             }
         };
@@ -212,22 +240,51 @@ impl SoftwareRenderer {
             bands.into_iter().for_each(paint_band);
             return;
         }
-        // Threads for one frame: a hidden launcher keeps none waiting.
         let bands = Mutex::new(bands.into_iter());
-        let work = || {
+        with_helpers(threads - 1, &|| {
             loop {
                 let next = bands.lock().unwrap_or_else(|error| error.into_inner()).next();
                 let Some(band) = next else { break };
                 paint_band(band);
             }
-        };
-        std::thread::scope(|scope| {
-            for _ in 1..threads {
-                scope.spawn(work);
-            }
-            work();
         });
     }
+}
+
+/// Runs `work` on this thread and on up to `helpers` threads of the Windows
+/// thread pool, and returns when all of them are done.
+fn with_helpers<F: Fn() + Sync>(helpers: usize, work: &F) {
+    unsafe extern "system" fn help<F: Fn() + Sync>(
+        _: PTP_CALLBACK_INSTANCE,
+        context: *mut std::ffi::c_void,
+        _: PTP_WORK,
+    ) {
+        // SAFETY: `with_helpers` waits for this call before its borrow of `work` ends.
+        let work = unsafe { &*(context as *const F) };
+        // A panic must not reach the thread pool, which cannot unwind.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    }
+
+    struct Helpers(PTP_WORK);
+    impl Drop for Helpers {
+        fn drop(&mut self) {
+            unsafe {
+                // Also after a panic of this thread. What has not started is not needed.
+                WaitForThreadpoolWorkCallbacks(self.0, true);
+                CloseThreadpoolWork(self.0);
+            }
+        }
+    }
+
+    let context = work as *const F as *mut std::ffi::c_void;
+    let helpers = unsafe { CreateThreadpoolWork(Some(help::<F>), Some(context), None) }.log_err().map(|pool_work| {
+        for _ in 0..helpers {
+            unsafe { SubmitThreadpoolWork(pool_work) };
+        }
+        Helpers(pool_work)
+    });
+    work();
+    drop(helpers);
 }
 
 /// The primitives of the scene in paint order, with the pixels that each can change.

@@ -267,6 +267,8 @@
     paint order; a frame draws the tiles whose hash changed, and shows the rectangle around them. A frame that
     changes nothing costs 0.02 ms. While the window is hidden, its bitmap is given back; Windows keeps what the
     window shows, so the first frame of the next open also draws only what changed.
+    Cost: nothing under the topmost opaque item of a tile is painted, only the pixels at an edge or a corner take
+    the full formula, and frames of more than 120,000 pixels are split over up to 4 threads of the Windows pool.
     Pixels: 85 captures against the Direct3D build on an RTX 4090: 73% of the pixels are equal, 26% differ by 1
     of 255 levels, 0.8% by 2, 0.02% by 3. That is the rounding of the NVIDIA blend unit: the Direct3D build on
     WARP (Microsoft's reference) differs from the same card as much, and from this renderer by 0 or 1 level in

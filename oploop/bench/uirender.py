@@ -14,7 +14,7 @@ finished frame. (Of a Direct3D build, the line covers only the CPU side unless t
 `input to frame` lines give the time from an input to the end of the first frame after it: the wait for the frame
 and its drawing, which is the part of the latency that Prism decides. Marks in the output carry the CPU cycles of all threads of the process, so a phase also gives the cycles for each step:
 layout, drawing, and everything that the input starts. `--dpi` simulates the display scale (96 = 100%, 192 =
-200%, a window of 1280x1240 pixels), and `--cores` limits the process to that many logical processors.
+200%, a window of 1280 physical pixels), and `--cores` limits the process to that many processor cores.
 `exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
 exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds.
 """
@@ -69,7 +69,10 @@ def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[
     proc = subprocess.Popen([Path(exe).resolve(), "--parity", fixture, script, "r", WORK],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
     if cores:
-        psutil.Process(proc.pid).cpu_affinity(list(range(cores)))
+        # One logical processor of each core, away from core 0, which serves the interrupts.
+        logical, physical = psutil.cpu_count(), psutil.cpu_count(logical=False)
+        step = logical // physical
+        psutil.Process(proc.pid).cpu_affinity([logical - step * (i + 1) for i in range(cores)])
     text = proc.communicate(timeout=90)[1].decode("utf-8", "replace")
     if proc.returncode:
         raise SystemExit(f"{spec}: exit {proc.returncode}\n{text[-2000:]}")
@@ -88,6 +91,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--dpi", default="96")
     parser.add_argument("--cores", type=int, default=0)
+    parser.add_argument("--phases", default="", help="only the phases that contain one of these words, comma separated")
     parser.add_argument("--fixture", type=Path, default=FIXTURE)
     args = parser.parse_args()
     for dpi in map(int, args.dpi.split(",")):
@@ -95,8 +99,8 @@ def main() -> None:
         for number in range(args.rounds):
             for exe in args.exes[:: 1 if number % 2 == 0 else -1]:
                 runs[exe].append(run_once(exe, dpi, args.cores, args.fixture))
-        print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} processors, {args.rounds} rounds")
-        for name, _, _ in phases(1):
+        print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} cores, {args.rounds} rounds")
+        for name in [name for name, _, _ in phases(1) if any(word in name for word in args.phases.split(","))]:
             for exe, results in runs.items():
                 frames = sorted(t for result in results for t in result[name][0]) or [0.0]
                 waits = sorted(t for result in results for t in result[name][1]) or [0.0]

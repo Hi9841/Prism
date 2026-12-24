@@ -487,7 +487,19 @@ impl<'a> Fill<'a> {
                     blend_solid(row, table.pixels[last]);
                     return;
                 }
-                let start = (x - center[0]) * scale[0];
+                // Beyond the last stop on both sides, too.
+                let reach = first + last as f32 / steps;
+                let half = (reach * reach - dy * dy).max(0.0).sqrt() / scale[0];
+                let (left_end, right_start) = split(
+                    left,
+                    left + row.len() as i32,
+                    ((center[0] - half - 0.5).floor() as i32, (center[0] + half + 0.5).ceil() as i32),
+                );
+                let (outside_left, row) = row.split_at_mut((left_end - left) as usize);
+                let (row, outside_right) = row.split_at_mut((right_start - left_end) as usize);
+                blend_solid(outside_left, table.pixels[last]);
+                blend_solid(outside_right, table.pixels[last]);
+                let start = (left_end as f32 + 0.5 - center[0]) * scale[0];
                 table.paint(row, |indices| unsafe {
                     let dx = _mm_add_ps(_mm_set1_ps(start), _mm_mul_ps(indices, _mm_set1_ps(scale[0])));
                     let length = _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_set1_ps(dy * dy)));
@@ -637,6 +649,24 @@ impl RoundedRect {
         ((left - 0.5).floor() as i32 + 1, (right - 0.5).ceil() as i32)
     }
 
+    /// The pixels of a row outside of which the rounded corners leave nothing.
+    fn outline(&self, y: f32) -> (i32, i32) {
+        let y = y - self.center[1];
+        let inset = |right: bool| {
+            let radius = self.radius(right, y >= 0.0);
+            let circle_y = y.abs() - self.half[1] + radius;
+            let reach = radius + 0.5;
+            if circle_y <= 0.0 {
+                0.0
+            } else {
+                radius - (reach * reach - circle_y * circle_y).max(0.0).sqrt()
+            }
+        };
+        let left = self.center[0] - self.half[0] + inset(false);
+        let right = self.center[0] + self.half[0] - inset(true);
+        ((left - 0.5).floor() as i32, (right - 0.5).ceil() as i32 + 1)
+    }
+
     /// The pixels of a row that are half a pixel or more inside.
     fn inside(&self, y: f32) -> (i32, i32) {
         if (y - self.center[1]).abs() - self.half[1] > -0.5 {
@@ -712,18 +742,39 @@ impl<'a> QuadPaint<'a> {
         }
     }
 
+    /// True for a row between the corners and the top and bottom borders, of a
+    /// quad with one color: all such rows show the same.
+    fn repeats(&self, y: f32) -> bool {
+        let y = y - self.shape.center[1];
+        let radius = self.shape.radius(false, y >= 0.0).max(self.shape.radius(true, y >= 0.0));
+        let width = if y >= 0.0 { self.widths.bottom } else { self.widths.top };
+        !self.dashed
+            && matches!(self.fill, Fill::Solid { .. })
+            && y.abs() - self.shape.half[1] + radius.max(width + 0.5) < 0.0
+    }
+
     fn paint(&self, canvas: &mut Canvas, rect: &PixelRect) {
+        // The pixels at both sides of the last row that repeats.
+        let mut sides: Vec<Pixel> = Vec::new();
         for y in rect.top..rect.bottom {
             let center_y = y as f32 + 0.5;
             if self.plain {
                 self.fill.paint(canvas.span(y, rect.left, rect.right), rect.left, center_y);
                 continue;
             }
-            let (start, end) = split(rect.left, rect.right, self.shape.middle(center_y, &self.widths));
-            for (left, right) in [(rect.left, start), (end, rect.right)] {
-                blend_row(canvas.span(y, left, right), |index| {
-                    self.pixel(left as f32 + index as f32 + 0.5, center_y)
-                });
+            let (first, last) = split(rect.left, rect.right, self.shape.outline(center_y));
+            let (start, end) = split(first, last, self.shape.middle(center_y, &self.widths));
+            let pixel = |x: i32| self.pixel(x as f32 + 0.5, center_y);
+            if self.repeats(center_y) {
+                if sides.is_empty() {
+                    sides.extend((first..start).chain(end..last).map(pixel));
+                }
+                let (left, right) = sides.split_at((start - first) as usize);
+                blend_row(canvas.span(y, first, start), |index| left[index]);
+                blend_row(canvas.span(y, end, last), |index| right[index]);
+            } else {
+                blend_row(canvas.span(y, first, start), |index| pixel(first + index as i32));
+                blend_row(canvas.span(y, end, last), |index| pixel(end + index as i32));
             }
             if start == end {
                 continue;
@@ -893,18 +944,34 @@ fn mix_border(fill: Color, border: Color, share: f32) -> Color {
 struct ShadowPaint {
     shape: RoundedRect,
     sigma: f32,
+    /// The blur along a row between the corners, from the pixel `profile_left`.
+    /// Those rows differ only in their weight.
+    profile: Vec<f32>,
+    profile_left: i32,
     color: Color,
     /// The element that casts the shadow; CSS paints none under it (patch 12).
     element: Option<RoundedRect>,
 }
 
 impl ShadowPaint {
-    fn new(shadow: &Shadow) -> Option<Self> {
+    fn new(shadow: &Shadow, rect: &PixelRect) -> Option<Self> {
         let color = Color::new(hsla_to_rgba(shadow.color));
+        if color.a <= 0.0 {
+            return None;
+        }
+        let shape = RoundedRect::new(&shadow.bounds, &shadow.corner_radii);
+        let sigma = shadow.blur_radius.0;
         let element = &shadow.element_bounds.size;
-        (color.a > 0.0).then(|| Self {
-            shape: RoundedRect::new(&shadow.bounds, &shadow.corner_radii),
-            sigma: shadow.blur_radius.0,
+        let mut profile = vec![0.0; (rect.right - rect.left) as usize];
+        for (index, chunk) in profile.chunks_mut(4).enumerate() {
+            let x = (rect.left + index as i32 * 4) as f32 + 0.5 - shape.center[0];
+            chunk.copy_from_slice(&blur_along_row(x, shape.half[0], sigma)[..chunk.len()]);
+        }
+        Some(Self {
+            shape,
+            sigma,
+            profile,
+            profile_left: rect.left,
             color,
             element: (element.width.0 > 0.0 && element.height.0 > 0.0)
                 .then(|| RoundedRect::new(&shadow.element_bounds, &shadow.element_radii)),
@@ -949,10 +1016,12 @@ impl ShadowPaint {
             let curved = half_width - radius + (radius * radius - delta * delta).max(0.0).sqrt();
             (gaussian * step, curved)
         });
-        let straight = samples.iter().all(|&(_, curved)| curved == samples[0].1);
-        let total = [(samples.iter().map(|&(weight, _)| weight).sum(), samples[0].1)];
-        let samples = if straight { &total[..] } else { &samples[..] };
-        let scale = 0.5f32.sqrt() / sigma;
+        let straight = samples.iter().all(|&(_, curved)| curved == half_width);
+        let total: f32 = samples.iter().map(|&(weight, _)| weight).sum();
+        if total * self.color.a * ONE < 0.5 {
+            return;
+        }
+        let profile = &self.profile[(left - self.profile_left) as usize..][..row.len()];
         let first = left as f32 + 0.5 - self.shape.center[0];
         // The element covers part of the pixels at its edge.
         let cut = self.element.as_ref().filter(|element| {
@@ -961,14 +1030,16 @@ impl ShadowPaint {
         for (chunk_index, chunk) in row.chunks_mut(4).enumerate() {
             let offset = first + (chunk_index * 4) as f32;
             unsafe {
-                let x = _mm_add_ps(_mm_set1_ps(offset), _mm_setr_ps(0.0, 1.0, 2.0, 3.0));
                 let mut alpha = _mm_setzero_ps();
-                for &(weight, curved) in samples {
-                    let edge = _mm_set1_ps(curved);
-                    let scale = _mm_set1_ps(scale);
-                    let upper = erf(_mm_mul_ps(_mm_add_ps(x, edge), scale));
-                    let lower = erf(_mm_mul_ps(_mm_sub_ps(x, edge), scale));
-                    alpha = _mm_add_ps(alpha, _mm_mul_ps(_mm_sub_ps(upper, lower), _mm_set1_ps(weight * 0.5)));
+                if straight {
+                    let mut blur = [0.0f32; 4];
+                    blur[..chunk.len()].copy_from_slice(&profile[chunk_index * 4..][..chunk.len()]);
+                    alpha = _mm_mul_ps(_mm_loadu_ps(blur.as_ptr()), _mm_set1_ps(total));
+                } else {
+                    for &(weight, curved) in &samples {
+                        let blur = blur_along_row(offset, curved, sigma);
+                        alpha = _mm_add_ps(alpha, _mm_mul_ps(_mm_loadu_ps(blur.as_ptr()), _mm_set1_ps(weight)));
+                    }
                 }
                 if let Some(element) = cut {
                     let x = offset + self.shape.center[0];
@@ -982,6 +1053,20 @@ impl ShadowPaint {
                 self.color.blend_four(chunk, alpha);
             }
         }
+    }
+}
+
+/// How much of a bar from `-half_width` to `half_width` a blur leaves at `x`
+/// and at the three pixels after it.
+#[inline(always)]
+fn blur_along_row(x: f32, half_width: f32, sigma: f32) -> [f32; 4] {
+    unsafe {
+        let x = _mm_add_ps(_mm_set1_ps(x), _mm_setr_ps(0.0, 1.0, 2.0, 3.0));
+        let scale = _mm_set1_ps(std::f32::consts::FRAC_1_SQRT_2 / sigma);
+        let edge = _mm_set1_ps(half_width);
+        let upper = erf(_mm_mul_ps(_mm_add_ps(x, edge), scale));
+        let lower = erf(_mm_mul_ps(_mm_sub_ps(x, edge), scale));
+        std::mem::transmute(_mm_mul_ps(_mm_sub_ps(upper, lower), _mm_set1_ps(0.5)))
     }
 }
 
@@ -1403,7 +1488,7 @@ impl<'a> Paint<'a> {
         };
         let mut opaque = PixelRect::default();
         let shape = match item {
-            Item::Shadow(shadow) => Shape::Shadow(ShadowPaint::new(shadow)?),
+            Item::Shadow(shadow) => Shape::Shadow(ShadowPaint::new(shadow, &rect)?),
             Item::Quad(quad) => {
                 let paint = QuadPaint::new(quad, gradients)?;
                 let whole = PixelRect::covered_by(&quad.bounds);
@@ -1434,6 +1519,11 @@ impl<'a> Paint<'a> {
 
     pub fn hides(&self, clip: &PixelRect) -> bool {
         self.opaque.contains(clip)
+    }
+
+    /// Whether the item can change a row of tiles.
+    pub fn touches_rows(&self, top: i32, bottom: i32) -> bool {
+        self.rect.top < bottom && self.rect.bottom > top
     }
 
     pub fn paint(&self, canvas: &mut Canvas, clip: &PixelRect) {
