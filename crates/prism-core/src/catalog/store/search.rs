@@ -657,6 +657,11 @@ impl Segment {
 }
 
 impl FileStore {
+    /// An entry has this lowercase name, or had it since the last full write.
+    pub fn has_name(&self, lower: &str) -> bool {
+        self.read().segments().any(|segment| segment.find_name(lower).is_some())
+    }
+
     /// The best `limit` rows for a query. With `typos`, names with a typing
     /// error stand in when no name is a strong match.
     pub fn candidates(

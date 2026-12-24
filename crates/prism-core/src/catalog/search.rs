@@ -87,8 +87,7 @@ pub fn ranked_rows(
     let words: Vec<&str> = text.split_whitespace().collect();
     let query = NameQuery::new(&text, &words);
     let mut rows = distinct_rows(store, &query, limit, is_cancelled);
-    // What a build left can fill the page before its programs come.
-    if rows.len() == limit && rows.iter().any(|row| matches!(built(row), Some((_, false)))) {
+    if rows.len() == limit && lacks_a_program(store, &query, &rows) {
         rows = distinct_rows(store, &query, limit * 4, is_cancelled);
     }
     programs_first(&mut rows);
@@ -140,6 +139,26 @@ fn built(row: &CandidateEntry) -> Option<(&str, bool)> {
     (is_program || BY_PRODUCT_EXTENSIONS.contains(&extension)).then_some((name, is_program))
 }
 
+/// The names that a build left fill the page to its end, and the query finds a
+/// program of one of these names, which is not on the page.
+fn lacks_a_program(store: &FileStore, query: &NameQuery<'_>, rows: &[CandidateEntry]) -> bool {
+    let end = rows.last().map_or(0, |row| row.score);
+    let mut looked_up = "";
+    rows.iter().rev().take_while(|row| row.score <= end + PROGRAM_SCORE_GAP).any(|row| {
+        let Some((name, false)) = built(row).filter(|(name, _)| *name != looked_up) else { return false };
+        looked_up = name;
+        !rows.iter().any(|row| built(row) == Some((name, true)))
+            && PROGRAM_EXTENSIONS
+                .iter()
+                .map(|extension| format!("{name}.{extension}"))
+                .any(|program| query.admits(&program) && store.has_name(&program))
+    })
+}
+
+/// An extension is worth a few points of a score. A larger difference comes from
+/// the folder.
+const PROGRAM_SCORE_GAP: i32 = 3;
+
 /// Puts "tool.exe" before the shorter name "tool.d". Only programs and
 /// by-products with one name but for the extension change places, and only with
 /// each other: every other row stays where it is.
@@ -148,9 +167,7 @@ fn programs_first(rows: &mut [CandidateEntry]) {
         let Some((name, false)) = built(&rows[at]) else { continue };
         let places: Vec<usize> = (at..rows.len())
             .filter(|&place| {
-                // An extension is worth a few points. A larger difference comes
-                // from the folder.
-                rows[place].score.abs_diff(rows[at].score) <= 3
+                (rows[place].score - rows[at].score).abs() <= PROGRAM_SCORE_GAP
                     && built(&rows[place]).is_some_and(|(other, _)| other == name)
             })
             .collect();
