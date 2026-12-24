@@ -393,9 +393,15 @@ const LOCATION_PENALTIES: &[(&str, i32)] = &[
     ("\\pgdata\\", 200),
 ];
 
-/// Per-file noise that no location rule catches: shell view metadata, memory
-/// manager spill files, and the roaming profile backing store.
+/// Noise that no location rule catches: shell view metadata, memory manager
+/// spill files, the roaming profile backing store, and the folders that every
+/// project has. Those are found by their full name, not on the way to it.
 const NOISE_FILE_NAMES: &[&str] = &[
+    "node_modules",
+    "__pycache__",
+    ".git",
+    ".svn",
+    ".hg",
     "desktop.ini",
     "thumbs.db",
     "pagefile.sys",
@@ -499,7 +505,7 @@ pub(super) fn file_name_penalty(lower_name: &str) -> i32 {
     let Some(&first) = lower_name.as_bytes().first() else {
         return 0;
     };
-    if !matches!(first, b'd' | b't' | b'p' | b'h' | b's' | b'n') {
+    if !matches!(first, b'd' | b't' | b'p' | b'h' | b's' | b'n' | b'_' | b'.') {
         return 0;
     }
     if NOISE_FILE_NAMES.contains(&lower_name) || lower_name.starts_with("ntuser.dat") {

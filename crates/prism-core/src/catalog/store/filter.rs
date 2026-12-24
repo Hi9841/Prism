@@ -22,7 +22,7 @@ const GRAM_ROWS: usize = 1024;
 const DIGIT_ROWS: usize = 128;
 const BLOCK_NAMES: usize = 32;
 /// Rows of letters (see [`letter_of`]).
-const LETTERS: usize = 34;
+const LETTERS: usize = 36;
 /// See [`group_of`].
 const GROUPS: usize = 39;
 const WORD: usize = u64::BITS as usize;
@@ -59,7 +59,9 @@ const fn letter_of(byte: u8) -> usize {
         b'y' => 21,
         b'0'..=b'9' => 22 + (byte - b'0') as usize,
         b'.' => 32,
-        _ => 33,
+        b'_' | b'-' | b' ' => 33,
+        0x80..=0xff => 34,
+        _ => 35,
     }
 }
 

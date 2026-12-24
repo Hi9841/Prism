@@ -22,7 +22,7 @@ pub(super) use super::filter::char_mask;
 use super::filter::{letters_in, letters_more_than, Candidates};
 use super::{
     FileStore, Inner, Segment, VolumeSlot, CLOSE_EDIT_STEP, CLOSE_TYPO_SCORE, FLAG_DEAD, FLAG_DIRECTORY,
-    FLAG_EXCLUDED, FLAG_PENALTY_MASK, LEN_BUCKETS, MAX_TYPO_HITS, MIN_TYPO_QUERY_CHARS, NO_PLACES,
+    FLAG_PENALTY_MASK, LEN_BUCKETS, MAX_TYPO_HITS, MIN_TYPO_QUERY_CHARS, NO_PLACES,
     PENALTY_STEP, PROBE_TOKENS, TYPO_FAR,
 };
 use crate::catalog::search::{
@@ -294,7 +294,7 @@ impl<'s> Best<'s> {
         for entry in self.segment.entries_of(name) {
             let flags = self.segment.flags_of(entry as usize);
             let score = name_score + entry_score(flags);
-            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0
+            if flags & FLAG_DEAD != 0
                 || !self.takes(score, name)
                 || known.binary_search(&entry).is_ok()
                 || (self.check_folders && !self.segment.parent_alive(entry as usize))
