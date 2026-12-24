@@ -30,7 +30,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub(super) use self::buf::{Buf, TextBuf};
@@ -402,6 +402,9 @@ pub(super) struct Segment {
     pub(super) all_ancestors_live: bool,
     hidden_seen: AtomicUsize,
     log: Option<Vec<FsChange>>,
+    /// Changes since a running `save_and_map_in` took its snapshot of this
+    /// segment. They are replayed on the mapped copy before it goes live.
+    save_log: Option<Vec<FsChange>>,
 }
 
 fn root_places_of(root_path: &str) -> u32 {
@@ -590,6 +593,7 @@ impl Segment {
             all_ancestors_live,
             hidden_seen: AtomicUsize::new(0),
             log: None,
+            save_log: None,
         })
     }
 
@@ -1286,6 +1290,8 @@ pub struct FileStore {
     dirty: AtomicBool,
     /// Incremented on every mutation so streaming saves can detect concurrent writes.
     mutation_seq: AtomicU64,
+    /// Held for a whole `save_and_map_in`: `save_log` belongs to one save.
+    saving: Mutex<()>,
 }
 
 impl Default for FileStore {
@@ -1301,6 +1307,7 @@ impl FileStore {
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
+            saving: Mutex::new(()),
         }
     }
 
@@ -1439,6 +1446,9 @@ impl FileStore {
                 changed |= segment.apply_one(change);
             }
             if let Some(log) = segment.log.as_mut() {
+                log.extend_from_slice(changes);
+            }
+            if let Some(log) = segment.save_log.as_mut() {
                 log.extend_from_slice(changes);
             }
             if let Some((journal_id, next_usn)) = checkpoint {

@@ -3,17 +3,23 @@
 //!
 //! `index_mem_bench <file-index.bin> <results.txt> [reps]`
 //! `index_mem_bench --generate <entries> <file-index.bin>`
+//! `index_mem_bench --churn-saves <file-index.bin> <scratch folder> [saves]`
 //!
 //! Prints the store's own buffer total (`memory_bytes`), the process private
 //! bytes and working set after the load, and the median candidate time per
 //! query over `reps` rounds. Writes the ranked candidates of each query to
 //! `results.txt`, so two builds can be compared line by line.
+//!
+//! `--churn-saves` compacts the store (its base is then private memory, as in
+//! the app after a compaction) and saves it `saves` times while another thread
+//! applies one new file every 20 ms, as the journal reader of a busy PC does.
+//! After each save it prints the private memory and the file entries on disk.
 
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use prism_core::catalog::store::{FileStore, FsNode, NameQuery, VolumeBackend, VolumeMeta};
+use prism_core::catalog::store::{FileStore, FsChange, FsNode, NameQuery, VolumeBackend, VolumeMeta};
 
 /// Typical names, names with many copies (tie breaks), short and long queries,
 /// several tokens, and typos.
@@ -172,6 +178,67 @@ fn generate_synthetic(entries: usize, out_path: &Path) {
     );
 }
 
+/// Saves while changes arrive. The base has to leave the private heap.
+fn churn_saves(snapshot: &Path, scratch: &Path, saves: usize) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    std::fs::create_dir_all(scratch).expect("scratch folder");
+    let store = FileStore::load(snapshot).expect("load snapshot");
+    let meta = store.volumes().into_iter().next().expect("one volume");
+    let slot = store.volume_slot(&meta.volume_id).expect("slot");
+    let churn_file = |n: u64| {
+        FsChange::Upsert(FsNode {
+            // Records above every real one of a normal volume.
+            record: (1 << 26) + n,
+            seq: 1,
+            parent_record: meta.root_record,
+            name: format!("churn-save-{n:06}.tmp"),
+            is_dir: false,
+            excluded: false,
+            link: false,
+        })
+    };
+    store.apply(slot, &[churn_file(0)]);
+    store.compact().expect("a compaction");
+    println!("after a compaction: private {:.1} MiB, store heap {:.1} MiB", process_memory().0, mib(store.memory_bytes()));
+    let (stop, applied) = (AtomicBool::new(false), AtomicU64::new(1));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                store.apply(slot, &[churn_file(applied.load(Ordering::Relaxed))]);
+                applied.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        for save in 1..=saves {
+            let started = Instant::now();
+            store.save_and_map_in(scratch).expect("save");
+            println!(
+                "save {save}: {:.0} ms, private {:.1} MiB, store heap {:.1} MiB, mapped {:.1} MiB",
+                started.elapsed().as_secs_f64() * 1000.0,
+                process_memory().0,
+                mib(store.memory_bytes()),
+                mib(store.mapped_bytes()),
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    // No change may get lost: the live store and a reload after a last save
+    // both hold every churn file.
+    let wanted = applied.load(Ordering::Relaxed) as usize;
+    let count = |store: &FileStore| {
+        store.paths_below(&meta.mount_path).iter().filter(|(path, _)| path.contains("churn-save-")).count()
+    };
+    let live = count(&store);
+    let (path, _) = store.save_and_map_in(scratch).expect("last save");
+    let reloaded = count(&FileStore::load(&path).expect("reload"));
+    println!("churn files: applied {wanted}, live {live}, reloaded {reloaded}");
+    assert!(live == wanted && reloaded == wanted, "changes were lost");
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / 1_048_576.0
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let first = args.next().expect("usage: index_mem_bench <file-index.bin> <results.txt> [reps]");
@@ -179,6 +246,13 @@ fn main() {
         let count: usize = args.next().expect("missing entry count").parse().expect("count is a number");
         let out = args.next().expect("missing output snapshot path");
         generate_synthetic(count, Path::new(&out));
+        return;
+    }
+    if first == "--churn-saves" {
+        let snapshot = args.next().expect("missing snapshot path");
+        let scratch = args.next().expect("missing scratch folder");
+        let saves = args.next().map_or(5, |n| n.parse().expect("saves is a number"));
+        churn_saves(Path::new(&snapshot), Path::new(&scratch), saves);
         return;
     }
     let snapshot = first;

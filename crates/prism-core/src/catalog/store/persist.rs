@@ -6,8 +6,8 @@
 //! - Live segments are NEVER dropped before the replacement generation is
 //!   written, synced, and mapped.
 //! - Each save streams once under a shared read lock (no write-lock retry loops);
-//!   if concurrent mutations arrive during streaming, live state is kept intact
-//!   and `dirty` stays set for the next save.
+//!   changes that arrive meanwhile are logged and replayed on the mapped copy
+//!   before it goes live, and `dirty` stays set for the next save.
 //! - Swapped segments match live slots by `volume_id`, never by position.
 //! - Legacy `file-index.bin` files are seamlessly loaded when `file-index.current`
 //!   is absent and retired after the first generation save.
@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::RwLockWriteGuard;
 use std::time::Duration;
 
 use super::{FileStore, Inner, Segment, VolumeSlot};
@@ -99,78 +100,116 @@ fn replace_file_retry(temp: &Path, destination: &Path) -> Result<(), String> {
     Err(last_err)
 }
 
+/// What a save remembers of a live segment and the file does not hold.
+pub(super) struct SavedSegment {
+    id: u64,
+    deleted: usize,
+    all_ancestors_live: bool,
+}
+
+impl SavedSegment {
+    pub(super) fn of(segment: &Segment) -> Self {
+        Self { id: segment.id, deleted: segment.deleted, all_ancestors_live: segment.all_ancestors_live }
+    }
+}
+
 impl FileStore {
     /// Streams one immutable generation file into `dir`, opens and maps it
     /// while live segments stay intact, atomically updates `file-index.current`,
-    /// swaps live segments to the new mapping if no concurrent mutations arrived,
-    /// and deletes retired generation files after dropping old mappings.
+    /// swaps live segments to the new mapping with the changes that arrived
+    /// meanwhile replayed on it, and deletes retired generation files.
+    ///
+    /// The swap must not depend on a quiet moment: a busy volume changes during
+    /// nearly every save, and until a swap succeeds the base of a compacted
+    /// segment (about 100 MiB for 2.4 M entries) stays in private memory.
     pub fn save_and_map_in(&self, dir: &Path) -> Result<(PathBuf, u64), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create snapshot folder: {e}"))?;
         let gen_name = next_generation_name();
         let gen_path = dir.join(&gen_name);
 
-        let seq_before = self.mutation_seq.load(AtomicOrdering::Acquire);
-        self.dirty.store(false, AtomicOrdering::Release);
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (written, snapshot_meta) = {
-            let inner = self.read();
-            let segments: Vec<&Segment> = inner.segments().collect();
-            let meta: HashMap<String, (usize, bool)> = segments
-                .iter()
-                .map(|seg| (seg.meta.volume_id.clone(), (seg.deleted, seg.all_ancestors_live)))
-                .collect();
-            (snapshot::write_stream(&gen_path, &segments), meta)
-        };
-        let bytes = match written {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = std::fs::remove_file(&gen_path);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-
-        let fresh_segments = match snapshot::read_fast(&gen_path) {
-            Ok(segs) => segs,
-            Err(error) => {
-                let _ = std::fs::remove_file(&gen_path);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-
-        let pointer = dir.join(SNAPSHOT_CURRENT_FILE);
-        if let Err(error) = crate::win32::write_atomic_synced(&pointer, gen_name.as_bytes()) {
-            drop(fresh_segments);
-            let _ = std::fs::remove_file(&gen_path);
-            self.dirty.store(true, AtomicOrdering::Release);
-            return Err(error.to_string());
-        }
-
-        let (old_segs, swapped) = {
+        // The logs start and the snapshot is taken under one lock, so a change
+        // is either in the file or in a log, never in both.
+        let (written, snapshot) = {
             let mut inner = self.write();
-            if self.mutation_seq.load(AtomicOrdering::Acquire) != seq_before {
-                // Mutations arrived while streaming: keep the live segments
-                // untouched and mark dirty so the next save persists them.
-                (Vec::new(), false)
-            } else {
-                let old = self.swap_mapped_segments(
-                    &mut inner,
-                    fresh_segments,
-                    &snapshot_meta,
-                    gen_path.clone(),
-                );
-                (old, true)
+            self.dirty.store(false, AtomicOrdering::Release);
+            for segment in inner.segs.iter_mut().flatten() {
+                segment.save_log = Some(Vec::new());
+            }
+            let inner = RwLockWriteGuard::downgrade(inner);
+            let segments: Vec<&Segment> = inner.segments().collect();
+            let snapshot: HashMap<String, SavedSegment> = segments
+                .iter()
+                .map(|seg| (seg.meta.volume_id.clone(), SavedSegment::of(seg)))
+                .collect();
+            (snapshot::write_stream(&gen_path, &segments), snapshot)
+        };
+        let published = written.and_then(|bytes| {
+            let fresh = snapshot::read_fast(&gen_path)?;
+            crate::win32::write_atomic_synced(&dir.join(SNAPSHOT_CURRENT_FILE), gen_name.as_bytes())
+                .map_err(|error| error.to_string())?;
+            Ok((bytes, fresh))
+        });
+        let (bytes, fresh_segments) = match published {
+            Ok(published) => published,
+            Err(error) => {
+                for segment in self.write().segs.iter_mut().flatten() {
+                    segment.save_log = None;
+                }
+                let _ = std::fs::remove_file(&gen_path);
+                self.dirty.store(true, AtomicOrdering::Release);
+                return Err(error);
             }
         };
+        drop(self.adopt_saved_segments(fresh_segments, &snapshot, gen_path.clone()));
+        prune_stale_generations(dir, &gen_path);
+        Ok((gen_path, bytes))
+    }
 
-        if swapped {
-            drop(old_segs);
-            prune_stale_generations(dir, &gen_path);
-        } else {
+    /// Puts each saved segment in place of the live segment it was made from,
+    /// with the changes since then replayed. A live segment that a compaction
+    /// or a new walk replaced meanwhile stays, and the store is dirty again.
+    /// Returns the old segments, to be dropped outside the lock.
+    pub(super) fn adopt_saved_segments(
+        &self,
+        fresh_segments: Vec<Segment>,
+        snapshot: &HashMap<String, SavedSegment>,
+        mapped_path: PathBuf,
+    ) -> Vec<Segment> {
+        let mut retired = Vec::with_capacity(fresh_segments.len());
+        let mut behind = false;
+        let mut inner = self.write();
+        for mut fresh in fresh_segments {
+            let live = snapshot.get(&fresh.meta.volume_id).and_then(|saved| {
+                let live = inner.segs.iter_mut().flatten().find(|live| live.id == saved.id)?;
+                Some((saved, live))
+            });
+            let Some((saved, live)) = live else {
+                behind = true;
+                continue;
+            };
+            // The new id makes a compaction that runs now obsolete: it was
+            // built from the arrays that go away here.
+            fresh.id = self.new_id();
+            fresh.slot = live.slot;
+            fresh.meta = live.meta.clone();
+            fresh.deleted = saved.deleted;
+            fresh.all_ancestors_live = saved.all_ancestors_live;
+            for change in live.save_log.take().unwrap_or_default() {
+                behind |= fresh.apply_one(&change);
+            }
+            retired.push(std::mem::replace(live, fresh));
+        }
+        for live in inner.segs.iter_mut().flatten() {
+            live.save_log = None;
+        }
+        inner.mapped_path = Some(mapped_path);
+        self.bump_mutation();
+        if behind {
             self.dirty.store(true, AtomicOrdering::Release);
         }
-        Ok((gen_path, bytes))
+        retired
     }
 
     /// Sub-millisecond startup load of the active snapshot generation in `dir`.
