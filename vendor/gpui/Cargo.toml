@@ -280,18 +280,6 @@ version = "0.2.2"
 package = "gpui_http_client"
 optional = true
 
-[dependencies.image]
-version = "0.25.1"
-default-features = false
-features = [
-    "bmp",
-    "gif",
-    "ico",
-    "jpeg",
-    "png",
-    "webp",
-]
-
 [dependencies.inventory]
 version = "0.3.19"
 
@@ -340,10 +328,6 @@ version = "0.6"
 [dependencies.refineable]
 version = "0.2.2"
 package = "gpui_refineable"
-
-[dependencies.resvg]
-version = "0.45.0"
-default-features = false
 
 [dependencies.schemars]
 version = "1.0"
@@ -396,10 +380,6 @@ version = "=0.9.0"
 
 [dependencies.thiserror]
 version = "2.0.12"
-
-[dependencies.usvg]
-version = "0.45.0"
-default-features = false
 
 [dependencies.util_macros]
 version = "0.2.2"

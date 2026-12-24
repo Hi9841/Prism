@@ -5,13 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
-use image::RgbaImage;
-
+use crate::pixels::Bitmap;
 use crate::shell_protocol::{ICON_MAGIC, START_ICON_FILE};
 use crate::win32::WriteError;
 
 pub struct OverlayIcon {
-    pub pixels: RgbaImage,
+    pub pixels: Bitmap,
 }
 
 pub fn init(initial: Option<OverlayIcon>) {
@@ -28,7 +27,7 @@ pub fn set(icon: Option<OverlayIcon>) -> Result<(), String> {
 fn sync_file(icon: Option<&OverlayIcon>) -> Result<(), String> {
     let path = icon_path();
     match icon {
-        Some(icon) => write_icon_file(&path, &icon.pixels),
+        Some(icon) => write_icon_file(&path, icon.pixels.clone()),
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -37,13 +36,14 @@ fn sync_file(icon: Option<&OverlayIcon>) -> Result<(), String> {
     }
 }
 
-fn write_icon_file(path: &Path, pixels: &RgbaImage) -> Result<(), String> {
-    let raw_pixels = pixels.as_raw();
-    let mut bytes = Vec::with_capacity(ICON_MAGIC.len() + 8 + raw_pixels.len());
+fn write_icon_file(path: &Path, mut pixels: Bitmap) -> Result<(), String> {
+    // The file has RGBA pixels.
+    pixels.swap_red_and_blue();
+    let mut bytes = Vec::with_capacity(ICON_MAGIC.len() + 8 + pixels.bgra.len());
     bytes.extend_from_slice(ICON_MAGIC);
-    bytes.extend_from_slice(&pixels.width().to_le_bytes());
-    bytes.extend_from_slice(&pixels.height().to_le_bytes());
-    bytes.extend_from_slice(raw_pixels);
+    bytes.extend_from_slice(&pixels.width.to_le_bytes());
+    bytes.extend_from_slice(&pixels.height.to_le_bytes());
+    bytes.extend_from_slice(&pixels.bgra);
     crate::win32::write_atomic(path, &bytes).map_err(|error| match error {
         WriteError::Folder(e) => format!("create taskbar icon directory: {e}"),
         WriteError::Create(e) | WriteError::Write(e) => format!("write taskbar icon file: {e}"),

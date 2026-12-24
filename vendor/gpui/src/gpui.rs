@@ -97,6 +97,7 @@ pub use style::*;
 pub use timer::Timer;
 pub use styled::*;
 pub use subscription::*;
+pub use svg_renderer::render_stroke_icon;
 use svg_renderer::*;
 pub(crate) use tab_stop::*;
 pub use taffy::{AvailableSpace, LayoutId};

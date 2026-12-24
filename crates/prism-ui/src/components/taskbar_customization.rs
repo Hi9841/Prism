@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use gpui::{
-    AnyElement, App, Context, Entity, Image, ParentElement, PathPromptOptions, Render, SharedString, Styled, Window, div,
+    AnyElement, App, Context, Entity, ParentElement, PathPromptOptions, Render, RenderImage, SharedString, Styled, Window, div,
     img, prelude::*, relative,
 };
 
@@ -16,7 +16,7 @@ use crate::components::ui::{
     settings_row, shadow_sm, title_tooltip, toggle, weight,
 };
 use crate::state::app::theme;
-use crate::gfx::{icon, png_image, r, zoomed};
+use crate::gfx::{file_image, icon, r, zoomed};
 use crate::lib::bridge::{self, TaskbarSettings};
 use crate::state::app::{AppState, ToastKind, app_state};
 use crate::theme::{Rgba, TRANSPARENT, Theme, fade, hsla};
@@ -35,7 +35,7 @@ pub struct TaskbarCustomization {
     app: Entity<AppState>,
     settings: Option<TaskbarSettings>,
     busy: Option<BusyControl>,
-    custom_images: Vec<(String, Arc<Image>)>,
+    custom_images: Vec<(String, Arc<RenderImage>)>,
 }
 
 impl TaskbarCustomization {
@@ -51,7 +51,7 @@ impl TaskbarCustomization {
             .iter()
             .filter_map(|icon| {
                 let bytes = base64::engine::general_purpose::STANDARD.decode(&icon.preview).ok()?;
-                Some((icon.id.clone(), png_image(bytes)))
+                Some((icon.id.clone(), file_image(&bytes)?))
             })
             .collect();
         self.settings = Some(settings);

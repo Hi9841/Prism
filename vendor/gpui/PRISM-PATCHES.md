@@ -254,3 +254,14 @@
 43. `src/timer.rs` `Timer`: on a Windows without the high-resolution waitable timer of patch 31, a thread
     sleeps for each timer. Before, that case was a `smol::Timer`, which linked the async-io reactor into
     every build for a Windows older than 10 1803.
+60. (44 to 59 are free: another branch adds patches at the same time.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
+    icons draw with a rasterizer of 100 lines, not with `resvg`, `usvg` and `tiny-skia`. All icons of Prism are strokes
+    with round caps and joins. The build script of prism-ui reads the SVG files with `usvg` and writes the geometry in a
+    compact format (`SvgRenderer` describes it); the app has no SVG parser. The mask is the area coverage of each line,
+    where `tiny-skia` takes 4 x 4 samples a pixel: the mean error against 16 x 16 samples is 0.24 levels of 255 (it was
+    0.95). As shown, 96% of the pixels of all icons at 11 sizes differ by at most 10 levels.
+61. `src/elements/img.rs`, `src/elements/image_cache.rs`, `src/assets.rs` `RenderImage`, `src/asset_cache.rs`,
+    `src/platform.rs` `Image`, `src/platform/windows/clipboard.rs`: GPUI has no image codecs. `img()` takes a
+    `RenderImage`, which the app makes from pixels (`prism_core::pixels`, the Windows Imaging Component). Image files by
+    path or URL, animated images, image caches, and the copy of a clipboard image as PNG are gone. `AnyImageCache` is an
+    empty type, because `window.rs` still has a stack of them.
