@@ -1332,6 +1332,44 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_of_a_cargo_project_finds_the_program() {
+        let cargo_tag = format!("{TAG}# This file is a cache directory tag created by cargo.\n");
+        let root = tree(
+            "cargo",
+            &[
+                (r"app\Cargo.toml", ""),
+                (r"app\target\CACHEDIR.TAG", &cargo_tag),
+                (r"app\target\release\.cargo-lock", ""),
+                (r"app\target\release\deps\app-1a2b.o", ""),
+                (r"app\target\release\build\serde\5041\out\gen.rs", ""),
+                (r"app\target\release\app.exe", ""),
+                (r"home\registry\CACHEDIR.TAG", &cargo_tag),
+                (r"home\registry\src\serde\lib.rs", ""),
+            ],
+        );
+        let (rules, cancel, mut nodes) =
+            (Exclusions::default_list(Path::new(r"C:\data")), AtomicBool::new(false), Vec::new());
+        walk_volume_options(&root, &rules, &cancel, WalkOptions::default(), &mut |node| nodes.push(node)).unwrap();
+        assert_eq!(
+            paths(root_record(&root).unwrap(), &nodes),
+            [
+                "app",
+                r"app\Cargo.toml",
+                r"app\target",
+                r"app\target\CACHEDIR.TAG",
+                r"app\target\release",
+                r"app\target\release\.cargo-lock",
+                r"app\target\release\app.exe",
+                r"app\target\release\build!",
+                r"app\target\release\deps!",
+                "home",
+                r"home\registry!",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn the_digest_of_a_walk_without_ids_tells_a_changed_tree() {
         let root = tree("digest", &[(r"a\x.txt", ""), (r"b\y.txt", ""), (r"b\c\z.txt", "")]);
         let (nodes, first) = walk_all(&root, true, 1);

@@ -114,10 +114,16 @@ a rule takes stays as one excluded entry: a search finds it by its name, the jou
 nothing below it is in the index. Typing its path lists it from the disk.
 
 - A rule is a folder name, an absolute path, the end of a path (`build\tmp`), a name at any depth below a
-  path (`<home>\appdata\**\cache`), a name beside another entry (`target <beside> cargo.toml`), or
-  `<cachedir.tag>`: a folder that holds a `CACHEDIR.TAG` file with the signature of that standard.
-- A built-in rule must hold on any PC and must not hide a folder that a person made. A word that people use
-  (`build`, `target`, `lib`) needs a second sign. `dist`, `vendor`, `packages` and `bin` have no rule.
+  path (`<home>\appdata\**\cache`), a name beside another entry (`deps <beside> .cargo-lock`), or
+  `<cachedir.tag>`: a folder that holds a `CACHEDIR.TAG` file with the signature of that standard. Cargo
+  writes that tag in its build folders too. Its text says "created by cargo", and such a tag counts only for
+  `registry` and `git`, the downloads in the home of Cargo. (`.rustc_info.json` is no sign for this: Cargo
+  writes it in a separate build folder now, and never in `target\<triple>`.)
+- A built-in rule must hold on any PC and must not hide what a person made: no folder of their own, and no
+  finished product of a build (owner, 2026-12-24: built programs are found by name). So the rules take the
+  folders of intermediate files, not the output folder: `deps`, `build`, `incremental` and `.fingerprint` go,
+  `target\release\app.exe` stays. A test has the layouts of 12 build systems. A word that people use (`build`,
+  `deps`, `lib`) needs a second sign. `target`, `dist`, `vendor`, `packages` and `bin` have no rule.
 - The file is the whole list, and the user owns it. `# prism-defaults: N` says which built-in list it was
   offered. An update adds only the rules that are newer than N and takes out the ones that Prism retired. A
   built-in rule that the user deleted stays deleted, and no other built-in rule takes that folder.
