@@ -482,7 +482,7 @@
         },
         {
           "click": [
-            604,
+            612,
             34
           ]
         },
@@ -515,8 +515,8 @@
         },
         {
           "click": [
-            355,
-            168
+            372,
+            171
           ]
         },
         {
@@ -548,8 +548,8 @@
         },
         {
           "click": [
-            481,
-            168
+            568,
+            171
           ]
         },
         {
@@ -582,7 +582,7 @@
         {
           "click": [
             397,
-            266
+            269
           ]
         },
         {
@@ -590,6 +590,261 @@
         },
         {
           "capture": "accent-changed"
+        }
+      ]
+    },
+    {
+      "name": "settings-width",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": [
+            568,
+            443
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "capture": "width-large"
+        }
+      ]
+    },
+    {
+      "name": "settings-delete-cancel",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-focus"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-ask"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-cancelled"
+        }
+      ]
+    },
+    {
+      "name": "settings-delete-collection",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-ask"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "deleted"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "sheet-closed"
+        }
+      ]
+    },
+    {
+      "name": "settings-clear-recent",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "clear-focus"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "cleared"
+        }
+      ]
+    },
+    {
+      "name": "settings-reset",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "reset-ask"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "capture": "reset-done"
         }
       ]
     },
