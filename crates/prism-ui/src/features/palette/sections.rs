@@ -8,15 +8,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use prism_core::query::score::{EXACT, MatchClass, Query};
 use prism_vocab::ActionSection;
 
 use crate::features::palette::phase1::{
     action_palette_item, app_hit_palette_item, phase1_matches_query, power_plan_palette_item, window_palette_item,
 };
 use crate::lib::math::{format_number, is_math_like, try_evaluate};
-use crate::lib::search::{Searchable, fuzzy, fuzzy_apps};
+use crate::lib::search::{search_apps, search_items};
 use crate::lib::types::{
-    AppEntry, AppGroup, FileEntry, HistoryEntry, LucideIcon, PaletteIcon, PaletteItem, Phase1Response, PowerPlanHit,
+    AppEntry, AppGroup, FileEntry, HistoryEntry, LucideIcon, PaletteIcon, PaletteItem, Phase1Hit, Phase1Response, PowerPlanHit,
     QuickAccessEntry, RowAction, TileTint, is_elevatable_path, is_picture_path, is_taskbar_pinable_path,
 };
 
@@ -89,16 +90,6 @@ const RECENT_LIMIT: usize = 5;
 const IDLE_QUICK_LIMIT: usize = 6;
 const SEARCH_QUICK_LIMIT: usize = 3;
 const SEARCH_APPS_LIMIT: usize = 6;
-
-impl Searchable for PaletteItem {
-    fn title(&self) -> &str {
-        &self.title
-    }
-
-    fn keywords(&self) -> Option<&[String]> {
-        self.keywords.as_deref()
-    }
-}
 
 fn truthy(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
@@ -177,117 +168,103 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
             out.push(apps_section);
         }
     } else {
+        let text = Query::new(normalized);
+        let mut ranked = RankedSections::default();
         if is_math_like(normalized)
             && let Some(math) = try_evaluate(normalized)
         {
-            out.push(Section::new("calc", "Calculator", vec![calc_item(math.value)]));
+            ranked.push(Place::Top, Section::new("calc", "Calculator", vec![calc_item(math.value)]));
         }
 
-        let use_phase1 = phase1_matches_query(*phase1, normalized);
-        let phase1 = phase1.filter(|_| use_phase1);
-        let phase1_app_items: Vec<PaletteItem> = phase1
-            .map(|p| {
-                p.apps
+        let phase1 = phase1.filter(|_| phase1_matches_query(*phase1, normalized));
+        // Phase 1 says which apps match. The palette's own search stands in
+        // only while its reply is on the way.
+        let (app_hits, app_score): (Vec<&AppEntry>, i32) = match phase1 {
+            Some(phase1) => (
+                phase1
+                    .apps
                     .iter()
-                    .filter_map(|hit| {
-                        app_hit_palette_item(hit, apps_by_id, app_palette_item)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let app_hits: Vec<&AppEntry> = if !phase1_app_items.is_empty() {
-            phase1_app_items
-                .iter()
-                .filter_map(|item| truthy(item.app_id.as_deref()).and_then(|id| apps_by_id.get(id).copied()))
-                .collect()
-        } else {
-            fuzzy_apps(apps, normalized, SEARCH_APPS_LIMIT, true)
+                    .filter_map(|hit| truthy(hit.app_id.as_deref()).and_then(|id| apps_by_id.get(id).copied()))
+                    .collect(),
+                best_score(&phase1.apps),
+            ),
+            None => {
+                let hits = search_apps(apps, &text, SEARCH_APPS_LIMIT);
+                let score = hits.first().map_or(0, |(_, score)| *score);
+                (hits.into_iter().map(|(app, _)| app).collect(), score)
+            }
         };
-        let mut app_paths: HashSet<String> = HashSet::new();
-        for entry in &app_hits {
-            if let Some(path) = truthy(entry.path.as_deref()) {
-                app_paths.insert(path.to_lowercase());
-            }
-        }
-        if let Some(phase1) = phase1 {
-            for hit in &phase1.apps {
-                if let Some(path) = truthy(hit.path.as_deref()) {
-                    app_paths.insert(path.to_lowercase());
-                }
-            }
-        }
+        let app_paths: HashSet<String> = app_hits
+            .iter()
+            .map(|entry| entry.path.as_deref())
+            .chain(phase1.iter().flat_map(|p| p.apps.iter().map(|hit| hit.path.as_deref())))
+            .filter_map(|path| truthy(path).map(str::to_lowercase))
+            .collect();
 
         let browse_phase1 = phase1.filter(|_| !file_path_browse);
-        let window_items: Vec<PaletteItem> =
-            browse_phase1.map(|p| p.windows.iter().map(window_palette_item).collect()).unwrap_or_default();
-        if !window_items.is_empty() {
-            out.push(Section::new("windows", "Open windows", window_items));
+        if let Some(phase1) = browse_phase1 {
+            let windows = phase1.windows.iter().map(window_palette_item).collect();
+            ranked.push(Place::of(best_score(&phase1.windows)), Section::new("windows", "Open windows", windows));
         }
 
         let power_plan_items: Vec<PaletteItem> =
             if !file_path_browse { power_plans.iter().map(power_plan_palette_item).collect() } else { Vec::new() };
         let power_plan_picker = power_plans.iter().any(|plan| plan.picker_intent);
-        if !power_plan_items.is_empty() && power_plan_picker {
-            out.push(Section::new("power-plans", "Power plans", power_plan_items.clone()));
+        if power_plan_picker {
+            ranked.push(Place::of(EXACT), Section::new("power-plans", "Power plans", power_plan_items.clone()));
         }
 
-        let quick_hits = fuzzy(quick_items, normalized, SEARCH_QUICK_LIMIT);
-        if !quick_hits.is_empty() {
-            out.push(Section::new("quick", "Quick Access", quick_hits.iter().map(|hit| hit.item.clone()).collect()));
-        }
+        let quick_hits = search_items(quick_items, &text, SEARCH_QUICK_LIMIT);
+        let quick_score = quick_hits.first().map_or(0, |(_, score)| *score);
+        ranked.push(
+            Place::of(quick_score),
+            Section::new("quick", "Quick Access", quick_hits.into_iter().map(|(item, _)| item.clone()).collect()),
+        );
 
-        let deduped_files: Vec<&FileEntry> =
-            file_results.iter().filter(|entry| !app_paths.contains(&entry.path.to_lowercase())).collect();
-        let file_items: Vec<PaletteItem> = if *file_result_query == search_query && !deduped_files.is_empty() {
-            deduped_files
-                .into_iter()
+        let file_items: Vec<PaletteItem> = if *file_result_query == search_query {
+            file_results
+                .iter()
+                .filter(|entry| !app_paths.contains(&entry.path.to_lowercase()))
                 .map(|entry| file_palette_item(entry, (*file_thumbnail)(&entry.path)))
                 .collect()
         } else {
             Vec::new()
         };
+        if file_path_browse {
+            ranked.push(Place::Top, Section::new("files", "Folder Contents", file_items.clone()));
+        }
 
-        if file_path_browse && !file_items.is_empty() {
-            out.push(Section::new("files", "Folder Contents", file_items.clone()));
-        }
-        let actions = |section: ActionSection| -> Vec<PaletteItem> {
-            browse_phase1
-                .map(|p| {
-                    p.actions
-                        .iter()
-                        .filter(|hit| ActionSection::of(hit.kind.as_str(), hit.source.as_deref(), hit.uri.as_deref()) == section)
-                        .map(action_palette_item)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let settings_items = actions(ActionSection::Settings);
-        let tool_items = actions(ActionSection::WindowsTools);
-        let command_items = actions(ActionSection::Commands);
         if let Some(apps_section) = build_apps_section(&app_hits, app_groups, SEARCH_APPS_LIMIT) {
-            out.push(apps_section);
-        } else if !phase1_app_items.is_empty() {
-            out.push(Section::new(
-                "apps",
-                "Apps",
-                phase1_app_items[..phase1_app_items.len().min(SEARCH_APPS_LIMIT)].to_vec(),
-            ));
+            ranked.push(Place::of(app_score), apps_section);
+        } else if let Some(phase1) = phase1 {
+            // Apps that Phase 1 knows and the palette's list does not have yet.
+            let items = phase1.apps.iter().filter_map(|hit| app_hit_palette_item(hit, apps_by_id, app_palette_item));
+            ranked.push(Place::of(app_score), Section::new("apps", "Apps", items.take(SEARCH_APPS_LIMIT).collect()));
         }
-        if !tool_items.is_empty() {
-            out.push(Section::new("tools", "Windows Tools", tool_items));
+        for (section, id, label) in [
+            (ActionSection::WindowsTools, "tools", "Windows Tools"),
+            (ActionSection::Commands, "commands", "Commands"),
+            (ActionSection::Settings, "settings", "Settings"),
+        ] {
+            let hits: Vec<&Phase1Hit> = browse_phase1
+                .iter()
+                .flat_map(|p| &p.actions)
+                .filter(|hit| {
+                    ActionSection::of(hit.kind.as_str(), hit.source.as_deref(), hit.uri.as_deref()) == section
+                })
+                .collect();
+            let place = Place::of(best_score(hits.iter().copied()));
+            ranked.push(place, Section::new(id, label, hits.into_iter().map(action_palette_item).collect()));
         }
-        if !command_items.is_empty() {
-            out.push(Section::new("commands", "Commands", command_items));
+        if !file_path_browse {
+            let whole_name = file_items.first().is_some_and(|item| is_whole_file_name(&text, &item.title));
+            let place = if whole_name { Place::WholeFileName } else { Place::Files };
+            ranked.push(place, Section::new("files", "Files & Folders", file_items));
         }
-        if !settings_items.is_empty() {
-            out.push(Section::new("settings", "Settings", settings_items));
+        if !power_plan_picker {
+            ranked.push(Place::Last, Section::new("power-plans", "Power plans", power_plan_items));
         }
-        if !file_path_browse && !file_items.is_empty() {
-            out.push(Section::new("files", "Files & Folders", file_items));
-        }
-        if !power_plan_items.is_empty() && !power_plan_picker {
-            out.push(Section::new("power-plans", "Power plans", power_plan_items));
-        }
+        out = ranked.in_order();
 
         let indexing_or_busy = files_busy || file_indexing.unwrap_or(false) || *file_index_ready == Some(false);
         if out.is_empty() && !indexing_or_busy && !files_error && !file_path_browse {
@@ -304,6 +281,66 @@ pub fn build_sections(sources: &PaletteSources) -> BuiltSections {
         .cloned()
         .collect();
     BuiltSections { sections, flat_items }
+}
+
+/// Where a section goes in the list of a typed query. Enter runs the first row,
+/// so the section with the best match goes first. Sections of one place keep the
+/// order in which they are added: a few points of score never move a section.
+///
+/// The files arrive after the other sections, when the user may already press
+/// Enter. So they stay below every section that names what was typed, and pass
+/// only weak matches, and only with a file of exactly that name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Last,
+    Files,
+    Guess,
+    Weak,
+    WholeFileName,
+    Word,
+    Start,
+    Whole,
+    Top,
+}
+
+impl Place {
+    fn of(score: i32) -> Self {
+        match MatchClass::of(score) {
+            MatchClass::Guess => Self::Guess,
+            MatchClass::Weak => Self::Weak,
+            MatchClass::Word => Self::Word,
+            MatchClass::Start => Self::Start,
+            MatchClass::Whole => Self::Whole,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RankedSections(Vec<(Place, Section)>);
+
+impl RankedSections {
+    /// Adds a section, unless it has no rows.
+    fn push(&mut self, place: Place, section: Section) {
+        let has_groups = section.groups.as_ref().is_some_and(|groups| !groups.is_empty());
+        if !section.items.is_empty() || has_groups {
+            self.0.push((place, section));
+        }
+    }
+
+    fn in_order(mut self) -> Vec<Section> {
+        self.0.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
+        self.0.into_iter().map(|(_, section)| section).collect()
+    }
+}
+
+fn best_score<'a>(hits: impl IntoIterator<Item = &'a Phase1Hit>) -> i32 {
+    hits.into_iter().map(|hit| hit.score).max().unwrap_or(0)
+}
+
+/// The query is the file's name, with or without its extension.
+fn is_whole_file_name(query: &Query, name: &str) -> bool {
+    let whole = |text: &str| query.score(text) == Some(EXACT);
+    whole(name) || name.rsplit_once('.').is_some_and(|(stem, _)| whole(stem))
 }
 
 fn order_sections(sections: Vec<Section>, requested_order: Option<&[String]>) -> Vec<Section> {
@@ -469,8 +506,20 @@ pub fn quick_access_palette_item(entry: &QuickAccessEntry) -> PaletteItem {
         RowAction::OpenPath { path: path.to_owned() },
     );
     item.subtitle = Some(entry.path.clone());
-    item.keywords =
-        Some(vec!["open".into(), "folder".into(), "files".into(), entry.kind.clone(), entry.path.clone()]);
+    // Short names people type; the path is no keyword, its folders ("Users")
+    // are in every item.
+    let short = match entry.kind.as_str() {
+        "documents" => "docs",
+        "pictures" => "pics",
+        _ => "",
+    };
+    item.keywords = Some(
+        ["open", "folder", "files", entry.kind.as_str(), short]
+            .into_iter()
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    );
     item.quick_access_kind = Some(entry.kind.clone());
     item.draggable = !path.is_empty();
     item.open_location = Some(RowAction::OpenPathLocation { path: path.to_owned() });
@@ -585,4 +634,110 @@ fn rehydrate(
         },
         file_thumbnail(path),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism_core::query::Phase1Kind;
+
+    fn hit(kind: Phase1Kind, title: &str, score: i32) -> Phase1Hit {
+        let uri = (kind == Phase1Kind::Action).then(|| format!("ms-settings:{title}"));
+        let app_id = (kind == Phase1Kind::App).then(|| title.to_owned());
+        Phase1Hit { id: format!("{}::{title}", kind.as_str()), kind, title: title.into(), score, app_id, uri, ..Default::default() }
+    }
+
+    fn quick(kind: &str, name: &str) -> PaletteItem {
+        let path = format!("C:\\Users\\demo\\{name}");
+        quick_access_palette_item(&QuickAccessEntry { name: name.into(), path, kind: kind.into() })
+    }
+
+    /// The rows of a typed query as "section: title".
+    fn rows(query: &str, phase1: &Phase1Response, files: &[&str]) -> Vec<String> {
+        let files: Vec<FileEntry> = files
+            .iter()
+            .map(|name| FileEntry { name: (*name).into(), path: format!("C:\\work\\{name}"), ..Default::default() })
+            .collect();
+        let built = build_sections(&PaletteSources {
+            query,
+            apps: &[],
+            apps_by_id: &HashMap::new(),
+            pinned_apps: Vec::new(),
+            quick_items: &[quick("desktop", "Desktop"), quick("documents", "Documents"), quick("pictures", "Pictures")],
+            quick_access_collapsed: false,
+            app_groups: &[],
+            section_order: None,
+            pinned_app_ids: &[],
+            history: &[],
+            existing_history_paths: &HashSet::new(),
+            file_thumbnail: &|_| None,
+            file_results: &files,
+            file_result_query: query,
+            file_path_browse: false,
+            files_busy: files.is_empty(),
+            files_error: false,
+            file_indexing: Some(false),
+            file_index_ready: Some(true),
+            phase1: Some(phase1),
+            power_plans: &[],
+        });
+        built.sections.iter().flat_map(|s| s.items.iter().map(move |item| format!("{}: {}", s.id, item.title))).collect()
+    }
+
+    fn reply(query: &str, apps: &[(&str, i32)], settings: &[(&str, i32)]) -> Phase1Response {
+        let hits = |kind, entries: &[(&str, i32)]| entries.iter().map(|(title, score)| hit(kind, title, *score)).collect();
+        Phase1Response {
+            query: query.into(),
+            apps: hits(Phase1Kind::App, apps),
+            actions: hits(Phase1Kind::Action, settings),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enter_runs_the_command_prompt_for_cmd() {
+        // Quick Access listed Desktop, Downloads, and Documents first: their
+        // paths have the letters c, m, d.
+        assert_eq!(rows("cmd", &reply("cmd", &[("Command Prompt", 899)], &[]), &[]), ["apps: Command Prompt"]);
+    }
+
+    #[test]
+    fn the_section_with_the_best_match_goes_first() {
+        let phase1 = reply("bluetooth", &[("Bluetooth File Transfer", 960)], &[("Bluetooth", 1_000)]);
+        assert_eq!(rows("bluetooth", &phase1, &[]), ["settings: Bluetooth", "apps: Bluetooth File Transfer"]);
+        // The same class of match keeps the usual order, whatever the points.
+        let phase1 = reply("disk", &[("Disk Cleanup", 920)], &[("Disks & volumes", 960)]);
+        assert_eq!(rows("disk", &phase1, &[]), ["apps: Disk Cleanup", "settings: Disks & volumes"]);
+        assert_eq!(rows("desk", &reply("desk", &[("Desktop Goose", 920)], &[]), &[])[0], "quick: Desktop");
+    }
+
+    #[test]
+    fn files_do_not_move_the_first_row_of_a_real_match() {
+        for (score, title) in [(1_000, "Notepad"), (920, "Notepad++"), (880, "Classic Notepad"), (899, "Editor")] {
+            let phase1 = reply("notepad", &[(title, score)], &[]);
+            assert_eq!(rows("notepad", &phase1, &["notepad", "notepad.exe"])[0], format!("apps: {title}"));
+        }
+    }
+
+    #[test]
+    fn a_file_of_exactly_that_name_passes_weak_matches() {
+        let weak = reply("hosts", &[], &[("Mobile hotspot settings", 490)]);
+        assert_eq!(rows("hosts", &weak, &["hosts"]), ["files: hosts", "settings: Mobile hotspot settings"]);
+        assert_eq!(rows("hosts", &weak, &["hosts.txt"])[0], "files: hosts.txt");
+        assert_eq!(rows("hosts", &weak, &["hosts-old"])[0], "settings: Mobile hotspot settings");
+    }
+
+    #[test]
+    fn a_reply_without_apps_lists_no_guesses() {
+        let app = AppEntry { name: "Event Viewer".into(), app_id: "eventvwr".into(), ..Default::default() };
+        assert_eq!(rows("env", &reply("env", &[], &[("Environment", 920)]), &[]), ["settings: Environment"]);
+        // While the reply is on the way, the palette searches its own list.
+        assert_eq!(search_apps(&[app], &Query::new("event"), 6).len(), 1);
+    }
+
+    #[test]
+    fn short_names_find_quick_access_folders() {
+        assert_eq!(rows("docs", &reply("docs", &[], &[]), &[]), ["quick: Documents"]);
+        assert_eq!(rows("pics", &reply("pics", &[], &[]), &[]), ["quick: Pictures"]);
+    }
 }

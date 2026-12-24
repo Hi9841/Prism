@@ -9,7 +9,9 @@ the selected file or folder and adds it to Recent. Before the first index finish
 
 - `file-results`: `report` shows 6 rows (files and the `Reports` folder) with parent paths.
 - `file-select-open`: Down then Enter records `open_path` for the second row.
-- `file-path-browse`: `C:\Users\demo\` shows matching Quick Access folders and FOLDER CONTENTS.
+- `file-path-browse`: `C:\Users\demo\` shows FOLDER CONTENTS only: Enter opens what the path names.
+- `file-exact-name`: a file of exactly the typed name goes above weak matches of other sections, and
+  below every row that starts a word with the query, so late file results do not move a real match.
 - `file-indexing`: with the index not ready, the search shows the indexing placeholder.
 - States not reached: a search error, thumbnails (the fixture has none), many pages of results.
 
@@ -26,8 +28,8 @@ Preconditions: `doctor: ready`.
   `file-results.png` shows `report.pdf` selected with "Drag to copy", then `report-final.docx`,
   `Reports` (folder icon), `report-data.xlsx`, `setup-report.exe`, `build-report.ps1`.
   `file-second.png` shows `report-final.docx` selected.
-- **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows QUICK
-  ACCESS (Music, Desktop, Pictures) and FOLDER CONTENTS (Desktop, Documents, `notes.txt`).
+- **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows
+  FOLDER CONTENTS (Desktop, Documents, `notes.txt`) and no Quick Access rows.
 - **Indexing.** Run `run file-search-indexing` (fixture `empty`). `indexing.png` shows "Searching
   local files..." and "The first file index finishes in the background".
 

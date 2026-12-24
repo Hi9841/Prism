@@ -74,15 +74,18 @@ impl Fixture {
         response
     }
 
+    /// The canned reply, or one for no query: then the palette searches the
+    /// fixture's apps itself, with the same scorer.
     pub fn phase1(&self, query: &str) -> Value {
         let key = query.trim().to_lowercase();
-        let mut response = self
-            .phase1
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| json!({"windows": [], "apps": [], "actions": []}));
-        response["query"] = json!(query);
-        response
+        match self.phase1.get(&key) {
+            Some(canned) => {
+                let mut response = canned.clone();
+                response["query"] = json!(query);
+                response
+            }
+            None => json!({"query": "", "windows": [], "apps": [], "actions": []}),
+        }
     }
 
     pub fn power_plans(&self, query: &str) -> Value {
