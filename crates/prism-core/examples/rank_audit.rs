@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use prism_core::apps::AppEntry;
 use prism_core::query::score::Query;
-use prism_core::query::{self, IntentStore, LaunchStore, Phase1Hit};
+use prism_core::query::{self, AppList, IntentStore, LaunchStore, Phase1Hit};
 
 struct Entry {
     title: String,
@@ -57,6 +57,7 @@ fn main() {
             prism_core::apps::scan(&cache).expect("scan").apps
         }
     };
+    let apps = AppList::new(apps);
     prism_core::settings_index::warm();
     prism_core::windows_tools::warm();
     let settings = prism_core::settings_index::cached().expect("settings");
@@ -65,22 +66,22 @@ fn main() {
 
     // id -> entry, for both sections.
     let mut by_id: HashMap<String, Entry> = HashMap::new();
-    for app in &apps {
+    for app in apps.iter() {
         by_id.insert(
             format!("app::{}", app.app_id),
             Entry { title: app.name.clone(), keywords: app.keywords.clone() },
         );
     }
     for s in settings.iter() {
-        by_id.insert(format!("action::{}", s.id), Entry { title: s.title.clone(), keywords: s.keywords().lines().map(String::from).collect() });
+        by_id.insert(format!("action::{}", s.id()), Entry { title: s.title().into(), keywords: s.keywords().lines().map(String::from).collect() });
     }
     for t in tools.iter() {
-        by_id.insert(format!("action::{}", t.id), Entry { title: t.title.clone(), keywords: t.keywords.clone() });
+        by_id.insert(format!("action::{}", t.id()), Entry { title: t.title().into(), keywords: t.keywords().lines().map(String::from).collect() });
     }
 
     // Keyword report: keywords shared by entries with different titles.
     let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for app in &apps {
+    for app in apps.iter() {
         for k in &app.keywords {
             shared.entry(k.to_lowercase()).or_default().insert(app.name.clone());
         }
@@ -97,8 +98,8 @@ fn main() {
     // Queries: every title, each word (3+ chars), and prefixes of each word.
     let mut queries = BTreeSet::new();
     let titles = apps.iter().map(|a| a.name.clone())
-        .chain(tools.iter().map(|t| t.title.clone()))
-        .chain(settings.iter().map(|s| s.title.clone()));
+        .chain(tools.iter().map(|t| t.title().to_string()))
+        .chain(settings.iter().map(|s| s.title().to_string()));
     for title in titles {
         let lower = title.to_lowercase();
         queries.insert(lower.clone());
@@ -156,7 +157,7 @@ fn main() {
             }
             // Entries pushed out of the list while a keyword-only hit stays.
             if section == "apps" && hits.len() == 6 {
-                for app in &apps {
+                for app in apps.iter() {
                     let id = format!("app::{}", app.app_id);
                     if shown.contains(id.as_str()) || hits.iter().any(|h| h.title == app.name) {
                         continue;

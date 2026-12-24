@@ -28,68 +28,22 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER, SM_TABLETPC};
 
+use crate::query::actions::{Action, ActionIndex, ActionKind, Target};
 use crate::win32::registry;
-use crate::windows_tools::{
-    expand_environment, is_windows_system_path, load_indirect_string, shell_execute, slug, system32_path,
-};
+use crate::windows_tools::{expand_environment, is_windows_system_path, load_indirect_string, slug, system32_path};
 
 /// The Windows Security host. Its deep links are page names for the
 /// `windowsdefender:` protocol, not command lines.
 const WINDOWS_SECURITY_HOST: &str = "{6E6DDBCB-9C89-434B-A994-D5F22239523B}";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingKind {
-    /// A Settings app page or a Windows Security page.
-    Page,
-    /// A classic Control Panel task.
-    Task,
-}
-
-#[derive(Clone, Debug)]
-pub struct SettingEntry {
-    pub id: String,
-    pub title: String,
-    pub subtitle: &'static str,
-    /// One keyword a line. The index has about 9,000, and each keystroke reads
-    /// them all: one text per entry spares a cache miss for each keyword.
-    keywords: Box<str>,
-    pub kind: SettingKind,
-    pub icon_key: &'static str,
-    target: Target,
-}
-
-impl SettingEntry {
-    /// The keywords, one a line.
-    pub fn keywords(&self) -> &str {
-        &self.keywords
-    }
-
-    /// The URI that opens a page, for display and copy. Tasks have none.
-    pub fn uri(&self) -> Option<&str> {
-        match (&self.target, self.kind) {
-            (Target::Uri(uri), SettingKind::Page) => Some(uri),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Target {
-    Uri(String),
-    Command {
-        file: String,
-        parameters: Option<String>,
-    },
-}
-
-static INDEX: OnceLock<Arc<Vec<SettingEntry>>> = OnceLock::new();
+static INDEX: OnceLock<Arc<ActionIndex>> = OnceLock::new();
 
 pub fn warm() {
     let _ = entries();
 }
 
 /// The index, or `None` while it is still being built.
-pub fn cached() -> Option<Arc<Vec<SettingEntry>>> {
+pub fn cached() -> Option<Arc<ActionIndex>> {
     INDEX.get().cloned()
 }
 
@@ -99,22 +53,19 @@ pub fn execute(id: &str) -> Option<Result<(), String>> {
         return None;
     }
     let entries = entries();
-    let Some(entry) = entries.iter().find(|entry| entry.id == id) else {
+    let Some(entry) = entries.find(id) else {
         return Some(Err(format!("unknown Windows setting '{id}'")));
     };
-    Some(match &entry.target {
-        Target::Uri(uri) => crate::windows_settings::open(uri),
-        Target::Command { file, parameters } => shell_execute(file, parameters.as_deref()),
-    })
+    Some(crate::windows_tools::open_target(&entry.target()))
 }
 
 const ID_PREFIX: &str = "settings-index::";
 
-fn entries() -> Arc<Vec<SettingEntry>> {
-    INDEX.get_or_init(|| Arc::new(load())).clone()
+fn entries() -> Arc<ActionIndex> {
+    INDEX.get_or_init(|| Arc::new(ActionIndex::new(load()))).clone()
 }
 
-fn load() -> Vec<SettingEntry> {
+fn load() -> Vec<Action> {
     let sources = index_files()
         .into_iter()
         .filter_map(|path| read_xml(&path))
@@ -293,7 +244,7 @@ fn decode_entities(value: &str) -> String {
 /// Turns records into searchable entries. Records whose condition fails on
 /// this PC, or that have no launch target, are left out, as the Start menu
 /// leaves them out.
-fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry> {
+fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<Action> {
     let replaced = replaced_by_feature(&records);
     let mut strings: HashMap<String, Option<String>> = HashMap::new();
     let mut resolve = |source: &str| -> Option<String> {
@@ -302,8 +253,7 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry>
             .or_insert_with(|| load_indirect_string(source))
             .clone()
     };
-    let mut entries: Vec<SettingEntry> = Vec::new();
-    let mut keyword_lists: Vec<Vec<String>> = Vec::new();
+    let mut entries: Vec<Action> = Vec::new();
     let mut by_title: HashMap<String, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         if replaced.contains(&index) {
@@ -343,28 +293,26 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry>
         // row and merge the keywords.
         let title_key = title.to_lowercase();
         if let Some(&existing) = by_title.get(&title_key) {
-            merge_keywords(&mut keyword_lists[existing], keywords);
+            merge_keywords(&mut entries[existing].keywords, keywords);
             continue;
         }
         let icon_key = match &target {
-            Target::Uri(uri) if kind == SettingKind::Page => page_icon_key(uri),
+            Target::Uri(uri) if kind == ActionKind::Page => page_icon_key(uri),
             _ => "control-panel",
         };
         by_title.insert(title_key, entries.len());
-        entries.push(SettingEntry {
+        let mut entry = Action {
+            kind,
             id: format!("{ID_PREFIX}{}", slug(&record.filename)),
             title,
-            subtitle,
-            keywords: Box::default(),
-            kind,
-            icon_key,
+            subtitle: subtitle.to_string(),
+            keywords: Vec::new(),
+            icon_key: icon_key.to_string(),
+            icon: None,
             target,
-        });
-        keyword_lists.push(Vec::new());
-        merge_keywords(&mut keyword_lists[entries.len() - 1], keywords);
-    }
-    for (entry, keywords) in entries.iter_mut().zip(keyword_lists) {
-        entry.keywords = keywords.join("\n").into();
+        };
+        merge_keywords(&mut entry.keywords, keywords);
+        entries.push(entry);
     }
     entries
 }
@@ -429,12 +377,12 @@ fn base_name(filename: &str) -> &str {
 fn target(
     record: &Record,
     conditions: &mut Conditions,
-) -> Option<(Target, SettingKind, &'static str)> {
+) -> Option<(Target, ActionKind, &'static str)> {
     let Some(link) = record.deep_link.as_deref() else {
         let id = record.policy_id.as_deref()?;
         return Some((
             Target::Uri(format!("ms-settings:{id}")),
-            SettingKind::Page,
+            ActionKind::Page,
             "Windows Settings",
         ));
     };
@@ -451,9 +399,9 @@ fn target(
         } else {
             format!("windowsdefender://{link}")
         };
-        return Some((Target::Uri(uri), SettingKind::Page, "Windows Security"));
+        return Some((Target::Uri(uri), ActionKind::Page, "Windows Security"));
     }
-    Some((command_target(link)?, SettingKind::Task, "Control Panel"))
+    Some((command_target(link)?, ActionKind::Task, "Control Panel"))
 }
 
 /// A Control Panel deep link: a canonical name (`Microsoft.PowerOptions\page`),

@@ -6,11 +6,13 @@
 
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use gpui::{App, Global};
 use prism_core::backend::backend;
+use prism_core::query::AppList;
 pub use prism_core::catalog::{FileStamp, Thumbnail};
 pub use prism_core::taskbar_customization::{CustomStartIcon, TaskbarSettings};
 use serde::de::DeserializeOwned;
@@ -248,16 +250,21 @@ fn command(cmd: &str, args: Value, live: impl Future<Output = BridgeResult<()>> 
     answer(|_| Ok(()), live)
 }
 
-/// The app list with its icons. Icons are `Arc<str>` so rebuilds share them.
-pub fn get_apps() -> Reply<Vec<AppEntry>> {
-    answer(|f| from_fixture(Value::Array(f.apps.clone())), async { backend().get_apps().await })
+/// The app list with its icons: the backend's own, not a copy.
+pub fn get_apps() -> Reply<Arc<AppList>> {
+    answer(fixture_apps, async { backend().get_apps().await })
 }
 
-pub fn refresh_apps() -> Reply<Vec<AppEntry>> {
+fn fixture_apps(fixture: &fixture::Fixture) -> BridgeResult<Arc<AppList>> {
+    let apps: Vec<AppEntry> = from_fixture(Value::Array(fixture.apps.clone()))?;
+    Ok(Arc::new(AppList::new(apps)))
+}
+
+pub fn refresh_apps() -> Reply<Arc<AppList>> {
     answer(
         |f| {
             fixture::record("refresh_apps", json!({}));
-            from_fixture(Value::Array(f.apps.clone()))
+            fixture_apps(f)
         },
         async { backend().refresh_apps().await },
     )

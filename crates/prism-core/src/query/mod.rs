@@ -4,21 +4,26 @@
 //! and the typed action catalog (plus Jev phrase mapping).
 //! Phase 2 is SQLite FTS5 file search and stays on `search_files`.
 
+pub(crate) mod actions;
+mod app_list;
 mod catalog;
 mod jev;
+mod keys;
 mod launches;
 mod open_windows;
 pub mod score;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
 use crate::apps::AppEntry;
-use crate::settings_index::SettingEntry;
-use crate::windows_tools::WindowsTool;
 use serde::{Deserialize, Serialize};
+use actions::{Action, ActionIndex, ActionKind, ActionMatch, Found, Target};
+use app_list::AppMatch;
+use keys::QueryKey;
 use score::MatchClass;
 
+pub use app_list::AppList;
 pub use jev::IntentStore;
 pub use launches::LaunchStore;
 pub use open_windows::list as list_open_windows;
@@ -30,10 +35,6 @@ const ACTION_LIMIT: usize = 16;
 /// Past this many rows, only titles that start with the query add rows: the
 /// settings index has long titles, and a common word is in dozens of them.
 const LOOSE_ACTION_LIMIT: usize = 8;
-/// Windows writes broad synonym lists for its settings ("screen saver" is a
-/// keyword of an energy page). A keyword hit stays below any title that has
-/// the words of the query (800 and up).
-const SETTING_KEYWORD_CAP: i32 = 799;
 /// A bare executable that no shortcut names (`updater`, `VSLauncher`) stays
 /// below every app whose title starts with the query, or whose own name does.
 const EXECUTABLE_CAP: i32 = 850;
@@ -117,7 +118,7 @@ pub fn empty_phase1(query: &str) -> Phase1Response {
 
 pub fn phase1(
     query: &str,
-    apps: &[AppEntry],
+    apps: &AppList,
     windows: &[OpenWindow],
     intent: &IntentStore,
     launches: &LaunchStore,
@@ -129,31 +130,30 @@ pub fn phase1(
     let query_lower = trimmed.to_lowercase();
     let intent_action_id = jev::resolve(&query_lower, intent).map(str::to_string);
 
-    // Prepared once: one keystroke scores it against every title and keyword.
+    // Prepared once: one keystroke scores it against every title and keyword
+    // that its key does not rule out.
     let prepared = score::Query::new(&query_lower);
+    let key = QueryKey::of(&prepared);
     let window_hits = open_windows::search(&prepared, windows, WINDOW_LIMIT)
         .into_iter()
         .map(|(window, score)| window_hit(window, score))
         .collect();
-    let mut ranked_apps = match_apps(apps, |app| app_score(&prepared, app));
-    let mut actions = match_actions(&prepared, false);
-    let mut best = best_score(&ranked_apps, &actions);
+    let sources: Vec<Arc<ActionIndex>> = ACTION_SOURCES.iter().filter_map(|source| (source.entries)()).collect();
+    let cap = |app: &AppEntry, score: i32| cap_app(&prepared, app, score);
+    let mut app_scores = apps.search(&prepared, &key, cap);
+    let mut actions = Found::default();
+    sources.iter().for_each(|source| source.search(&prepared, &key, &mut actions));
+    // The keywords of a setting never reach the limits that `best` is for.
+    let mut best = actions.best().max(app_scores.best());
     if best < TYPOS_BELOW && intent_action_id.is_none() {
-        for typo in match_apps(apps, |app| Some(cap_app(&prepared, app, prepared.typo_score(&app.name)?))) {
-            match ranked_apps.iter_mut().find(|hit| hit.app.normalized_name == typo.app.normalized_name) {
-                Some(hit) => hit.score = hit.score.max(typo.score),
-                None => ranked_apps.push(typo),
-            }
-        }
+        apps.search_typos(&prepared, &key, cap, &mut app_scores);
         // A title that matches both ways shows once, with the better score.
-        actions.extend(match_actions(&prepared, true));
-        best = best_score(&ranked_apps, &actions);
+        sources.iter().for_each(|source| source.search_typos(&prepared, &key, &mut actions));
+        best = actions.best().max(app_scores.best());
     }
-    if best >= score::WORD_MATCH {
-        ranked_apps.retain(|hit| hit.score >= NOISE_BELOW_WORD);
-        actions.retain(|hit| hit.score >= NOISE_BELOW_WORD);
-    }
-    let app_hits = rank_apps(ranked_apps, launches);
+    let least = if best >= score::WORD_MATCH { NOISE_BELOW_WORD } else { i32::MIN };
+    let app_hits = rank_apps(apps.matches(&app_scores).filter(|hit| hit.score >= least), launches);
+    let actions = std::iter::from_fn(|| actions.next(&prepared)).take_while(|found| found.score() >= least);
     let actions = rank_actions(actions, &app_hits, intent_action_id.as_deref());
 
     Phase1Response {
@@ -165,10 +165,6 @@ pub fn phase1(
     }
 }
 
-fn best_score(apps: &[AppMatch], actions: &[ActionMatch]) -> i32 {
-    apps.iter().map(|hit| hit.score).chain(actions.iter().map(|hit| hit.score)).max().unwrap_or(0)
-}
-
 /// A source of action hits. Phase 1 search, `execute` and the backend start
 /// all walk `ACTION_SOURCES`, so a new source is one entry there. The ids of
 /// the sources do not overlap (`settings.*`, `windows.*` / `control-panel::*`,
@@ -176,20 +172,23 @@ fn best_score(apps: &[AppMatch], actions: &[ActionMatch]) -> i32 {
 pub(crate) struct ActionSource {
     /// Builds the source's index at start, off the UI thread.
     pub(crate) warm: Option<fn()>,
-    /// Adds the source's hits for one query; with `true`, only the titles that
-    /// have it with a typing error.
-    search: fn(&score::Query, bool, &mut Vec<ActionMatch>),
+    /// The index, or `None` while it is still being built.
+    entries: fn() -> Option<Arc<ActionIndex>>,
     /// Runs the source's action `id`; `None` when `id` is not the source's.
     execute: fn(&str) -> Option<Result<(), String>>,
 }
 
 /// In search order: on an equal score and title, the earlier source's hit stays.
 pub(crate) const ACTION_SOURCES: [ActionSource; 3] = [
-    ActionSource { warm: None, search: search_catalog, execute: execute_catalog },
-    ActionSource { warm: Some(crate::windows_tools::warm), search: search_tools, execute: crate::windows_tools::execute },
+    ActionSource { warm: None, entries: catalog_entries, execute: execute_catalog },
+    ActionSource {
+        warm: Some(crate::windows_tools::warm),
+        entries: crate::windows_tools::cached,
+        execute: crate::windows_tools::execute,
+    },
     ActionSource {
         warm: Some(crate::settings_index::warm),
-        search: search_settings,
+        entries: crate::settings_index::cached,
         execute: crate::settings_index::execute,
     },
 ];
@@ -205,101 +204,21 @@ fn execute_catalog(action_id: &str) -> Option<Result<(), String>> {
     catalog::get(action_id).map(catalog::execute)
 }
 
-/// One entry of an action source that matches. The row is built only for the
-/// matches that show: a tool's icon is a data URL of some 10 KB.
-struct ActionMatch {
-    score: i32,
-    entry: ActionEntry,
-}
-
-enum ActionEntry {
-    Catalog(&'static catalog::TypedAction),
-    Tool(Arc<Vec<WindowsTool>>, usize),
-    Setting(Arc<Vec<SettingEntry>>, usize),
-}
-
-impl ActionEntry {
-    fn title(&self) -> &str {
-        match self {
-            Self::Catalog(action) => action.title,
-            Self::Tool(tools, index) => &tools[*index].title,
-            Self::Setting(settings, index) => &settings[*index].title,
-        }
-    }
-
-    /// The Settings page that the action opens.
-    fn page(&self) -> Option<&str> {
-        match self {
-            Self::Catalog(action) => action.uri,
-            Self::Tool(..) => None,
-            Self::Setting(settings, index) => settings[*index].uri(),
-        }
-    }
-
-    /// The curated actions go before the entries that Windows lists.
-    fn is_curated(&self) -> bool {
-        matches!(self, Self::Catalog(_))
-    }
-
-    fn is_tool(&self) -> bool {
-        matches!(self, Self::Tool(..))
-    }
-
-    fn hit(&self, score: i32) -> Phase1Hit {
-        match self {
-            Self::Catalog(action) => action_hit(action, score, false),
-            Self::Tool(tools, index) => tool_hit(&tools[*index], score),
-            Self::Setting(settings, index) => setting_hit(&settings[*index], score),
-        }
-    }
-}
-
-fn search_catalog(query: &score::Query, typos: bool, hits: &mut Vec<ActionMatch>) {
-    for action in catalog::ACTIONS {
-        let score = match typos {
-            true => query.typo_score(action.title),
-            false => query.score_with_keywords(action.title, action.keywords),
+fn catalog_entries() -> Option<Arc<ActionIndex>> {
+    static INDEX: LazyLock<Arc<ActionIndex>> = LazyLock::new(|| {
+        let action = |action: &catalog::TypedAction| Action {
+            kind: ActionKind::Curated,
+            id: action.id.to_string(),
+            title: action.title.to_string(),
+            subtitle: action.subtitle.to_string(),
+            keywords: action.keywords.iter().map(|word| word.to_string()).collect(),
+            icon_key: action.icon_key.to_string(),
+            icon: None,
+            target: Target::Catalog(action.uri.unwrap_or_default().to_string()),
         };
-        hits.extend(score.map(|score| ActionMatch { score, entry: ActionEntry::Catalog(action) }));
-    }
-}
-
-fn search_tools(query: &score::Query, typos: bool, hits: &mut Vec<ActionMatch>) {
-    let Some(tools) = crate::windows_tools::cached() else { return };
-    for (index, tool) in tools.iter().enumerate() {
-        let score = match typos {
-            true => query.typo_score(&tool.title),
-            false => query.score_with_keywords(&tool.title, &tool.keywords),
-        };
-        hits.extend(score.map(|score| ActionMatch { score, entry: ActionEntry::Tool(tools.clone(), index) }));
-    }
-}
-
-/// The settings index has whole sentences as titles ("Keep the mouse indicator
-/// on until I click or press Esc"). The first word of one is no name, as in
-/// "Google Keep".
-fn is_sentence(title: &str) -> bool {
-    title.split_whitespace().nth(4).is_some()
-}
-
-fn setting_score(query: &score::Query, setting: &SettingEntry) -> Option<i32> {
-    let mut title = query.score(&setting.title);
-    if is_sentence(&setting.title) {
-        title = title.map(|score| score.min(score::KEYWORD_CAP));
-    }
-    // A title that beats every keyword needs no walk through the list.
-    if title.is_some_and(|score| score >= SETTING_KEYWORD_CAP) {
-        return title;
-    }
-    title.max(query.best_keyword(setting.keywords()).map(|score| score.min(SETTING_KEYWORD_CAP)))
-}
-
-fn search_settings(query: &score::Query, typos: bool, hits: &mut Vec<ActionMatch>) {
-    let Some(settings) = crate::settings_index::cached() else { return };
-    for (index, setting) in settings.iter().enumerate() {
-        let score = if typos { query.typo_score(&setting.title) } else { setting_score(query, setting) };
-        hits.extend(score.map(|score| ActionMatch { score, entry: ActionEntry::Setting(settings.clone(), index) }));
-    }
+        Arc::new(ActionIndex::new(catalog::ACTIONS.iter().map(action).collect()))
+    });
+    Some(INDEX.clone())
 }
 
 pub fn accept_intent(query: &str, action_id: &str, store: &IntentStore) -> Result<(), String> {
@@ -310,58 +229,45 @@ pub fn focus_window(hwnd: i64) -> Result<(), String> {
     open_windows::focus(hwnd)
 }
 
-fn match_actions(query: &score::Query, typos: bool) -> Vec<ActionMatch> {
-    let mut matches = Vec::new();
-    for source in &ACTION_SOURCES {
-        (source.search)(query, typos, &mut matches);
-    }
-    matches
-}
-
-/// The rows of the matches, best first. `apps` are the app rows of the query.
-fn rank_actions(mut matches: Vec<ActionMatch>, apps: &[Phase1Hit], intent_id: Option<&str>) -> Vec<Phase1Hit> {
-    matches.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.entry.is_curated().cmp(&left.entry.is_curated()))
-            // The query is more of a short title than of a long one.
-            .then_with(|| left.entry.title().len().cmp(&right.entry.title().len()))
-            .then_with(|| left.entry.title().cmp(right.entry.title()))
-    });
+/// The rows of the matches (best first). `apps` are the app rows of the query.
+fn rank_actions<'a>(
+    matches: impl Iterator<Item = ActionMatch<'a>>,
+    apps: &[Phase1Hit],
+    intent_id: Option<&str>,
+) -> Vec<Phase1Hit> {
     // The settings index repeats some curated actions and tools ("Night
     // light", "Device Manager") and has more than one title for most pages
     // ("Display", "Display settings"); show each title and each page once, best
     // score first. A tool that has a Start Menu shortcut is in the Apps section already.
-    let app_titles: HashSet<String> = apps.iter().map(|app| app.title.to_lowercase()).collect();
-    let mut titles = HashSet::new();
-    let mut pages = HashSet::new();
+    let app_titles: Vec<String> = apps.iter().map(|app| app.title.to_lowercase()).collect();
+    let mut titles: Vec<String> = Vec::new();
+    let mut pages: Vec<&str> = Vec::new();
     let mut hits: Vec<Phase1Hit> = matches
-        .iter()
         .filter(|found| {
             let title = found.entry.title().to_lowercase();
-            !(found.entry.is_tool() && app_titles.contains(&title))
-                && titles.insert(title)
-                && found.entry.page().is_none_or(|page| pages.insert(page))
+            if found.entry.kind() == ActionKind::Tool && app_titles.contains(&title) || titles.contains(&title) {
+                return false;
+            }
+            titles.push(title);
+            let page = found.entry.page();
+            if page.is_some_and(|page| pages.contains(&page)) {
+                return false;
+            }
+            pages.extend(page);
+            true
         })
         .take(ACTION_LIMIT)
         .enumerate()
-        .take_while(|(row, found)| *row < LOOSE_ACTION_LIMIT || MatchClass::of(found.score) >= MatchClass::Start)
-        .map(|(_, found)| found.entry.hit(found.score))
+        .take_while(|(row, found)| *row < LOOSE_ACTION_LIMIT || MatchClass::of(found.score()) >= MatchClass::Start)
+        .map(|(_, found)| found.entry.hit(found.score()))
         .collect();
 
     if let Some(action) = intent_id.and_then(catalog::get) {
         hits.retain(|hit| hit.action_id.as_deref() != Some(action.id));
-        hits.insert(0, action_hit(action, INTENT_SCORE, true));
+        hits.insert(0, intent_hit(action));
         hits.truncate(ACTION_LIMIT);
     }
     hits
-}
-
-struct AppMatch<'a> {
-    app: &'a AppEntry,
-    source: i32,
-    score: i32,
 }
 
 /// True for a shortcut that removes an app ("Uninstall CMake", "EPSON L3150
@@ -382,51 +288,11 @@ fn cap_app(query: &score::Query, app: &AppEntry, score: i32) -> i32 {
     score.min(cap)
 }
 
-fn app_score(query: &score::Query, app: &AppEntry) -> Option<i32> {
-    query.score_with_keywords(&app.name, &app.keywords).map(|score| cap_app(query, app, score))
-}
-
-/// The apps that match, one for each name: Windows lists most apps in more
-/// than one place. The entry from the best source stands for the name, as in
-/// the palette's own app list, whichever of its entries matched best.
-fn match_apps(apps: &[AppEntry], score: impl Fn(&AppEntry) -> Option<i32>) -> Vec<AppMatch<'_>> {
-    let mut scores: HashMap<&str, i32> = HashMap::new();
-    for app in apps {
-        if let Some(score) = score(app) {
-            let best = scores.entry(app.normalized_name.as_str()).or_insert(score);
-            *best = score.max(*best);
-        }
-    }
-    let mut matches: Vec<AppMatch> = Vec::new();
-    if scores.is_empty() {
-        return matches;
-    }
-    let mut places: HashMap<&str, usize> = HashMap::new();
-    for app in apps {
-        let name = app.normalized_name.as_str();
-        let Some(&score) = scores.get(name) else { continue };
-        let source = prism_vocab::source_rank(&app.source);
-        match places.get(name) {
-            None => {
-                places.insert(name, matches.len());
-                matches.push(AppMatch { app, source, score });
-            }
-            Some(&place) if source > matches[place].source => {
-                (matches[place].app, matches[place].source) = (app, source);
-            }
-            Some(_) => {}
-        }
-    }
-    matches
-}
-
 /// Apps of one match class go by launch count first, then by score. A launched
 /// app never passes an app of a higher class.
-fn rank_apps(matches: Vec<AppMatch>, launches: &LaunchStore) -> Vec<Phase1Hit> {
-    let mut ranked: Vec<(MatchClass, u32, AppMatch)> = matches
-        .into_iter()
-        .map(|found| (MatchClass::of(found.score), launches.boost(&found.app.app_id), found))
-        .collect();
+fn rank_apps<'a>(matches: impl Iterator<Item = AppMatch<'a>>, launches: &LaunchStore) -> Vec<Phase1Hit> {
+    let mut ranked: Vec<(MatchClass, u32, AppMatch)> =
+        matches.map(|found| (MatchClass::of(found.score), launches.boost(&found.app.app_id), found)).collect();
     ranked.sort_by(|(left_class, left_boost, left), (right_class, right_boost, right)| {
         right_class
             .cmp(left_class)
@@ -448,64 +314,18 @@ fn rank_apps(matches: Vec<AppMatch>, launches: &LaunchStore) -> Vec<Phase1Hit> {
         .collect()
 }
 
-fn action_hit(action: &catalog::TypedAction, score: i32, from_intent: bool) -> Phase1Hit {
+/// The action that the wording asks for (`jev`).
+fn intent_hit(action: &catalog::TypedAction) -> Phase1Hit {
     Phase1Hit {
         id: format!("action::{}", action.id),
         kind: Phase1Kind::Action,
         title: action.title.to_string(),
-        subtitle: if from_intent {
-            format!("{} · from your wording", action.subtitle)
-        } else {
-            action.subtitle.to_string()
-        },
-        score,
-        app_id: None,
-        path: None,
-        hwnd: None,
+        subtitle: format!("{} · from your wording", action.subtitle),
+        score: INTENT_SCORE,
         action_id: Some(action.id.to_string()),
         uri: action.uri.map(str::to_string),
         icon_key: Some(action.icon_key.to_string()),
-        icon: None,
-        source: None,
-    }
-}
-
-fn tool_hit(tool: &crate::windows_tools::WindowsTool, score: i32) -> Phase1Hit {
-    Phase1Hit {
-        id: format!("action::{}", tool.id),
-        kind: Phase1Kind::Action,
-        title: tool.title.clone(),
-        subtitle: tool.subtitle.clone(),
-        score,
-        app_id: None,
-        path: None,
-        hwnd: None,
-        action_id: Some(tool.id.clone()),
-        uri: None,
-        icon_key: Some(tool.icon_key.to_string()),
-        icon: tool.icon.clone(),
-        source: Some(prism_vocab::WINDOWS_TOOL_SOURCE.to_string()),
-    }
-}
-
-fn setting_hit(setting: &crate::settings_index::SettingEntry, score: i32) -> Phase1Hit {
-    // Control Panel tasks list with the Windows tools; pages carry a URI and
-    // list under Settings.
-    let task = setting.kind == crate::settings_index::SettingKind::Task;
-    Phase1Hit {
-        id: format!("action::{}", setting.id),
-        kind: Phase1Kind::Action,
-        title: setting.title.clone(),
-        subtitle: setting.subtitle.to_string(),
-        score,
-        app_id: None,
-        path: None,
-        hwnd: None,
-        action_id: Some(setting.id.clone()),
-        uri: setting.uri().map(str::to_string),
-        icon_key: Some(setting.icon_key.to_string()),
-        icon: None,
-        source: task.then(|| prism_vocab::WINDOWS_TOOL_SOURCE.to_string()),
+        ..Default::default()
     }
 }
 
@@ -572,7 +392,13 @@ mod tests {
 
     fn search_apps(query: &str, apps: &[AppEntry], launches: &LaunchStore) -> Vec<Phase1Hit> {
         let query = score::Query::new(query);
-        rank_apps(match_apps(apps, |app| app_score(&query, app)), launches)
+        let apps = AppList::new(apps.to_vec());
+        let scores = apps.search(&query, &QueryKey::of(&query), |app, score| cap_app(&query, app, score));
+        rank_apps(apps.matches(&scores), launches)
+    }
+
+    fn phase1_apps(query: &str, apps: &[AppEntry]) -> Vec<Phase1Hit> {
+        phase1(query, &AppList::new(apps.to_vec()), &[], &IntentStore::new(), &LaunchStore::new()).apps
     }
 
     fn ranked(query: &str, apps: &[AppEntry], launches: &LaunchStore) -> Vec<String> {
@@ -656,7 +482,7 @@ mod tests {
             ("staem", "Steam"),
             ("notpad", "Notepad"),
         ] {
-            let found = phase1(query, &apps, &[], &IntentStore::new(), &LaunchStore::new()).apps;
+            let found = phase1_apps(query, &apps);
             assert_eq!(found.first().map(|hit| hit.title.as_str()), Some(first), "{query}");
         }
     }
@@ -665,8 +491,7 @@ mod tests {
     fn an_uninstaller_shows_when_it_is_asked_for() {
         let apps = [app("Uninstall Telegram", &["telegram desktop"]), app("Telegram", &[]), app("Revo Uninstaller", &[])];
         let titles = |query: &str| -> Vec<String> {
-            let found = phase1(query, &apps, &[], &IntentStore::new(), &LaunchStore::new());
-            found.apps.into_iter().map(|hit| hit.title).collect()
+            phase1_apps(query, &apps).into_iter().map(|hit| hit.title).collect()
         };
         assert_eq!(titles("telegram"), ["Telegram"]);
         assert_eq!(titles("uninstall telegram"), ["Uninstall Telegram"]);
@@ -698,7 +523,8 @@ mod tests {
 
     #[test]
     fn settings_show_the_page_once_and_no_unrelated_rows() {
-        let query = |text: &str| phase1(text, &[], &[], &IntentStore::new(), &LaunchStore::new()).actions;
+        let query =
+            |text: &str| phase1(text, &AppList::default(), &[], &IntentStore::new(), &LaunchStore::new()).actions;
         let titles = |text: &str| query(text).into_iter().map(|hit| hit.title).collect::<Vec<_>>();
         assert_eq!(titles("wifi")[0], "Wi-Fi");
         assert_eq!(titles("nightlight")[0], "Night Light");
@@ -716,7 +542,8 @@ mod tests {
     fn a_window_of_the_named_app_is_a_whole_match() {
         let window = |title: &str, process: &str| OpenWindow { hwnd: 1, title: title.into(), process_name: process.into() };
         let score = |query: &str, title: &str, process: &str| {
-            let hits = phase1(query, &[], &[window(title, process)], &IntentStore::new(), &LaunchStore::new()).windows;
+            let windows = [window(title, process)];
+            let hits = phase1(query, &AppList::default(), &windows, &IntentStore::new(), &LaunchStore::new()).windows;
             hits.first().map_or(MatchClass::Guess, |hit| MatchClass::of(hit.score))
         };
         assert_eq!(score("discord", "general - Discord", "Discord.exe"), MatchClass::Whole);

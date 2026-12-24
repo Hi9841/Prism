@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task, Timer};
 use prism_core::catalog::THUMBNAIL_BATCH_CAP;
 use prism_core::catalog::search::MAX_LIMIT as MAX_FILE_RESULTS;
+use prism_core::query::AppList;
 
 use crate::features::palette::sections::{
     BuiltSections, PaletteSources, Section, build_sections, history_file_path, is_clipboard_kind,
@@ -169,7 +170,7 @@ pub struct PaletteState {
     /// Set while the list waits for that reply: shows the list without it
     /// after `PHASE1_WAIT_MS`.
     list_wait: Option<Task<()>>,
-    apps: Vec<AppEntry>,
+    apps: Arc<AppList>,
     apps_revision: u64,
     apps_request_id: u64,
     pub apps_loaded: bool,
@@ -366,7 +367,7 @@ impl PaletteState {
             query: String::new(),
             list_query: String::new(),
             list_wait: None,
-            apps: Vec::new(),
+            apps: Arc::default(),
             apps_revision: 0,
             apps_request_id: 0,
             apps_loaded: false,
@@ -454,7 +455,7 @@ impl PaletteState {
         .detach();
     }
 
-    fn set_apps(&mut self, list: Vec<AppEntry>) {
+    fn set_apps(&mut self, list: Arc<AppList>) {
         self.apps = list;
         let mut visible = dedupe_apps(&self.apps);
         visible.sort_by(|a, b| locale_compare(&a.name, &b.name));

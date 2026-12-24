@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use crate::win32::WriteError;
@@ -25,7 +25,8 @@ const STARTUP_SHELL_RETRY_ATTEMPTS: usize = 480;
 const STARTUP_ALIGNMENT_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Backend {
-    apps_cache: Mutex<Option<Vec<apps::AppEntry>>>,
+    /// The last scan, shared with the UI.
+    apps_cache: Mutex<Option<Arc<query::AppList>>>,
     /// When the in-memory index was scanned. Compared with shortcut and
     /// install-folder mtimes so a long-running session can pick up new apps.
     apps_indexed_at: Mutex<Option<SystemTime>>,
@@ -133,13 +134,7 @@ impl Backend {
     fn warm_apps(&'static self) {
         crate::runtime::spawn(async move {
             let _scan_guard = self.apps_scan_lock.lock().await;
-            if self
-                .apps_cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.as_ref().map(|_| ()))
-                .is_some()
-            {
+            if self.app_list().is_some() {
                 return;
             }
             let cache_path = apps_cache_path();
@@ -151,15 +146,20 @@ impl Backend {
         });
     }
 
-    fn publish_app_index(&self, index: apps::AppIndex) -> Vec<apps::AppEntry> {
+    fn publish_app_index(&self, index: apps::AppIndex) -> Arc<query::AppList> {
         if let Ok(mut indexed_at) = self.apps_indexed_at.lock() {
             *indexed_at = Some(index.scanned_at);
         }
-        let apps = index.apps;
+        let apps = Arc::new(query::AppList::new(index.apps));
         if let Ok(mut cache) = self.apps_cache.lock() {
             *cache = Some(apps.clone());
         }
         apps
+    }
+
+    /// The last scan, or `None` while the first one runs.
+    fn app_list(&self) -> Option<Arc<query::AppList>> {
+        self.apps_cache.lock().ok()?.clone()
     }
 
     /// On palette open, rescan when a shortcut or install folder changed, or
@@ -200,21 +200,17 @@ impl Backend {
         &self,
         since: SystemTime,
     ) -> Result<bool, crate::runtime::JoinError> {
-        let files = self
-            .apps_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.as_deref().map(apps::watched_files))
-            .unwrap_or_default();
+        let apps = self.app_list();
         crate::runtime::spawn_blocking(move || {
+            let files = apps.map(|apps| apps::watched_files(&apps)).unwrap_or_default();
             apps::installs_changed_since(since) || apps::apps_updated_since(&files, since)
         })
         .await
     }
 
-    pub async fn get_apps(&self) -> Result<Vec<apps::AppEntry>, String> {
+    pub async fn get_apps(&self) -> Result<Arc<query::AppList>, String> {
         let timer = perf::start();
-        if let Some(list) = self.apps_cache.lock().map_err(|e| e.to_string())?.clone() {
+        if let Some(list) = self.app_list() {
             perf::finish(timer, "get_apps_cache", || format!("count={}", list.len()));
             return Ok(list);
         }
@@ -222,7 +218,7 @@ impl Backend {
         // should touch the filesystem and icon cache; waiters recheck the
         // populated in-memory cache after the first scan completes.
         let _scan_guard = self.apps_scan_lock.lock().await;
-        if let Some(list) = self.apps_cache.lock().map_err(|e| e.to_string())?.clone() {
+        if let Some(list) = self.app_list() {
             perf::finish(timer, "get_apps_cache_after_wait", || {
                 format!("count={}", list.len())
             });
@@ -238,7 +234,7 @@ impl Backend {
         Ok(list)
     }
 
-    pub async fn refresh_apps(&self) -> Result<Vec<apps::AppEntry>, String> {
+    pub async fn refresh_apps(&self) -> Result<Arc<query::AppList>, String> {
         let _scan_guard = self.apps_scan_lock.lock().await;
         let cache_path = apps_cache_path();
         let index = crate::runtime::spawn_blocking(move || {
@@ -252,17 +248,14 @@ impl Backend {
     }
 
     fn cached_app(&self, id: &str) -> Result<apps::AppEntry, String> {
-        let apps = self.apps_cache.lock().map_err(|e| e.to_string())?;
-        apps.as_ref()
-            .and_then(|list| list.iter().find(|a| a.app_id == id))
-            .cloned()
+        self.app_list()
+            .and_then(|list| list.iter().find(|app| app.app_id == id).cloned())
             .ok_or_else(|| "unknown app id".to_string())
     }
 
     pub async fn launch_app(&self, id: String) -> Result<(), String> {
         let timer = perf::start();
-        // Only launch apps that came from our own scan. The entry is cloned so
-        // the cache lock is released before ShellExecuteW, which can block.
+        // Only launch apps that came from our own scan.
         let entry = self.cached_app(&id)?;
         let detail = timer.map(|_| format!("name={};source={}", entry.name, entry.source));
         let result = crate::runtime::spawn_blocking(move || crate::launch::launch(&entry))
@@ -387,15 +380,8 @@ impl Backend {
     pub fn query_phase1(&self, query: String) -> query::Phase1Response {
         let timer = perf::start();
         let windows = query::list_open_windows();
-        let response = {
-            let apps_guard = self.apps_cache.lock().ok();
-            let apps = apps_guard
-                .as_ref()
-                .and_then(|guard| guard.as_ref())
-                .map(|list| list.as_slice())
-                .unwrap_or(&[]);
-            query::phase1(&query, apps, &windows, &self.intent, &self.launches)
-        };
+        let apps = self.app_list().unwrap_or_default();
+        let response = query::phase1(&query, &apps, &windows, &self.intent, &self.launches);
         perf::finish(timer, "query_phase1", || {
             format!(
                 "queryLength={};actions={};apps={};windows={}",

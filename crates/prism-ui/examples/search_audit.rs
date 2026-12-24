@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use prism_core::apps::AppEntry;
 use prism_core::catalog::FileIndex;
-use prism_core::query::{self, IntentStore, LaunchStore, OpenWindow, Phase1Response};
+use prism_core::query::{self, AppList, IntentStore, LaunchStore, OpenWindow, Phase1Response};
 use prism_ui::features::palette::sections::{BuiltSections, PaletteSources, build_sections, quick_access_palette_item};
 use prism_ui::lib::search::dedupe_apps;
 use prism_ui::lib::types::{FileEntry, PaletteItem, QuickAccessEntry};
@@ -27,7 +27,7 @@ use prism_ui::lib::types::{FileEntry, PaletteItem, QuickAccessEntry};
 const FILE_LIMIT: usize = 50;
 
 struct Data {
-    apps: Vec<AppEntry>,
+    apps: AppList,
     visible: Vec<AppEntry>,
     quick: Vec<PaletteItem>,
     windows: Vec<OpenWindow>,
@@ -84,7 +84,7 @@ fn load(folder: &str) -> Data {
         process_name: (*process).into(),
     })
     .collect();
-    Data { apps, visible, quick, windows, launches, intents: IntentStore::new(), files }
+    Data { apps: AppList::new(apps), visible, quick, windows, launches, intents: IntentStore::new(), files }
 }
 
 impl Data {
