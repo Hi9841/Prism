@@ -250,3 +250,6 @@
     for path drawing (one with 4x MSAA: 20 bytes a pixel together) are made by the first path that a
     window draws, not with the window. Prism draws no paths. And the device that proves that an adapter
     supports Direct3D 11 is the one that GPUI uses; before, it was dropped and made again.
+43. `src/timer.rs` `Timer`: on a Windows without the high-resolution waitable timer of patch 31, a thread
+    sleeps for each timer. Before, that case was a `smol::Timer`, which linked the async-io reactor into
+    every build for a Windows older than 10 1803.
