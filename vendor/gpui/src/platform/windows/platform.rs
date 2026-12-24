@@ -249,8 +249,26 @@ impl WindowsPlatform {
                 let vsync_provider = VSyncProvider::new();
                 // Prism patch 34: a device-lost recovery that has not finished.
                 let mut recovery_pending = false;
+                // PRISM PATCH 41: no vsync wakeups while no window is visible.
+                let mut awake_until = std::time::Instant::now() + WINDOW_SHOWN_GRACE;
                 loop {
-                    vsync_provider.wait_for_vsync();
+                    if take_window_shown() {
+                        awake_until = std::time::Instant::now() + WINDOW_SHOWN_GRACE;
+                    }
+                    let visible = {
+                        let Some(windows) = all_windows.upgrade() else {
+                            break;
+                        };
+                        let windows = windows.read();
+                        windows
+                            .iter()
+                            .any(|hwnd| unsafe { IsWindowVisible(hwnd.as_raw()) }.as_bool())
+                    };
+                    if visible || recovery_pending || std::time::Instant::now() < awake_until {
+                        vsync_provider.wait_for_vsync();
+                    } else {
+                        wait_for_window_shown();
+                    }
                     if recovery_pending || check_device_lost(&directx_device.device) {
                         recovery_pending = !handle_gpu_device_lost(
                             &mut directx_device,

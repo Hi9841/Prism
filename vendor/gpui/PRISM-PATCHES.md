@@ -237,3 +237,11 @@
     `DROPFILES.pFiles` = `0x14` as an `HDROP` handle and caused `0xc0000005` in
     `windows.storage.dll!DragQueryFileAorW` during outgoing `DoDragDrop`), check `TYMED_HGLOBAL`, and
     guard `ReleaseStgMedium` with a drop guard so early returns never leak the medium.
+41. (Patch 33 again, with the device-lost check of patch 34 kept while hidden.)
+    `src/platform/windows/vsync.rs` (`notify_window_shown`, `wait_for_window_shown`),
+    `src/platform/windows/platform.rs` `begin_vsync_thread`, and `src/platform/windows/events.rs`
+    (`WM_SHOWWINDOW`, `WM_WINDOWPOSCHANGED` with `SWP_SHOWWINDOW`): while no window is visible, the vsync
+    thread waits for a show signal (at most 1 s, then it checks for a lost device) and does not call
+    `DwmFlush` and `RedrawWindow` on each vertical blank. Patch 33 came out in 1.0.24 to find a palette
+    freeze. The freeze came back on 1.0.24 without it, and its cause was a full reload of the old file
+    index, so the patch was not at fault.
