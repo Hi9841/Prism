@@ -371,6 +371,15 @@ package = "gpui_sum_tree"
 
 [dependencies.taffy]
 version = "=0.9.0"
+default-features = false
+features = [
+    "std",
+    "taffy_tree",
+    "flexbox",
+    "block_layout",
+    "calc",
+    "content_size",
+]
 
 [dependencies.thiserror]
 version = "2.0.12"

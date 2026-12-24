@@ -278,4 +278,6 @@
     after the caller's closure is in functions without type parameters. It was in the app once for each of 130 callers.
 65. `src/element.rs` `Drawable`: the state of a drawn element that does not depend on its type is `DrawState`, with one
     copy of its code for all types. It stays in place: before, each phase moved it (about 1 KB) out and in again.
+66. `Cargo.toml` `taffy`, `src/style.rs`, `src/styled.rs`, `src/geometry.rs`, `src/taffy.rs`: no CSS grid. Prism had four
+    grids of equal columns; `gfx::columns` in prism-ui makes them from flex rows, with the same pixels.
 67. `Cargo.toml` `log`: `release_max_level_off`. Prism installs no logger, so nothing ever printed these messages.

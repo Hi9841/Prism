@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use gpui::{
     AnyElement, App, AssetSource, Bounds, BoxShadow, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Rems, Rgba, SharedString, Styled, Svg,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, RenderImage, Rems, Rgba, SharedString, Styled, Svg,
     Transformation, Window,
-    point, rems, svg,
+    div, point, rems, svg,
 };
 
 use crate::theme::hsla;
@@ -312,6 +312,22 @@ pub fn alpha(color: Rgba, a: f32) -> Hsla {
 
 pub fn into_any(element: impl IntoElement) -> AnyElement {
     element.into_any_element()
+}
+
+/// Rows of `columns` cells with equal widths, `gap` apart (CSS `repeat(columns, minmax(0, 1fr))`).
+pub fn columns(columns: usize, gap: Rems, cells: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    let cell = || div().flex_1().min_w_0();
+    let mut rows = div().flex().flex_col().w_full().gap(gap);
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        let mut row = div().flex().flex_none().gap(gap);
+        for _ in 0..columns {
+            // The empty cells of the last row keep its widths.
+            row = row.child(cell().children(cells.next()));
+        }
+        rows = rows.child(row);
+    }
+    rows
 }
 
 /// CSS `transform: scale(factor)` with a `transform-origin` given as fractions

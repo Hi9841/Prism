@@ -7,7 +7,7 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Length, Pixels, Point,
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
     point, quad, rems, size,
 };
@@ -265,17 +265,6 @@ pub struct Style {
     /// testing do not change.
     pub scale: Option<f32>,
 
-    /// The grid columns of this element
-    /// Equivalent to the Tailwind `grid-cols-<number>`
-    pub grid_cols: Option<u16>,
-
-    /// The row span of this element
-    /// Equivalent to the Tailwind `grid-rows-<number>`
-    pub grid_rows: Option<u16>,
-
-    /// The grid location of this element
-    pub grid_location: Option<GridLocation>,
-
     /// Whether to draw a red debugging outline around this element
     #[cfg(debug_assertions)]
     pub debug: bool,
@@ -295,13 +284,6 @@ impl Styled for Box<StyleRefinement> {
 impl Styled for StyleRefinement {
     fn style(&mut self) -> &mut StyleRefinement {
         self
-    }
-}
-
-impl StyleRefinement {
-    /// The grid location of this element
-    pub fn grid_location_mut(&mut self) -> &mut GridLocation {
-        self.grid_location.get_or_insert_default()
     }
 }
 
@@ -820,9 +802,6 @@ impl Default for Style {
             mouse_cursor: None,
             opacity: None,
             scale: None,
-            grid_rows: None,
-            grid_cols: None,
-            grid_location: None,
 
             #[cfg(debug_assertions)]
             debug: false,
@@ -1145,8 +1124,6 @@ pub enum Display {
     /// The children will follow the flexbox layout algorithm
     #[default]
     Flex,
-    /// The children will follow the CSS Grid layout algorithm
-    Grid,
     /// The children will not be laid out, and will follow absolute positioning
     None,
 }
@@ -1292,7 +1269,6 @@ impl From<Display> for taffy::style::Display {
         match value {
             Display::Block => Self::Block,
             Display::Flex => Self::Flex,
-            Display::Grid => Self::Grid,
             Display::None => Self::None,
         }
     }
