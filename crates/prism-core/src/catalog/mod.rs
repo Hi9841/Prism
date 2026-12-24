@@ -1262,7 +1262,9 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
             let _ = crate::runtime::spawn_blocking(move || reconcile_index.reconcile_volumes(volumes, false)).await;
             index.core.warming.store(false, Ordering::SeqCst);
 
-            if index.snapshot_due() {
+            // A save blocks the changes that arrive, and a waiting change blocks the
+            // searches: 0.2-0.5 s. It waits until the user is done with the palette.
+            if index.snapshot_due() && !crate::palette_window::is_prism_foreground() {
                 let save_index = index.clone();
                 let _ = crate::runtime::spawn_blocking(move || save_index.save_snapshot("timer", false)).await;
             }
