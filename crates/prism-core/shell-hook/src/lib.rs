@@ -1136,6 +1136,11 @@ unsafe fn refresh_icon_window() -> isize {
     }
     clear_icon_bitmap(window);
     let _ = SendMessageW(window, STM_SETIMAGE, IMAGE_BITMAP, bitmap as isize);
+    // The control shows its own copy of a bitmap with alpha, and `clear_icon_bitmap` frees only what the control
+    // has. Without this, each refresh leaked one bitmap into Explorer.
+    if SendMessageW(window, STM_GETIMAGE, IMAGE_BITMAP, 0) as Hbitmap != bitmap {
+        let _ = DeleteObject(bitmap);
+    }
     ICON_BITMAP.set(bitmap as usize);
     let _ = SetWindowPos(
         window,
