@@ -4,6 +4,8 @@
 //! `index_mem_bench <file-index.bin> <results.txt> [reps]`
 //! `index_mem_bench --generate <entries> <file-index.bin>`
 //! `index_mem_bench --delta <file-index.bin> [reps]`
+//! `index_mem_bench --convert <file-index.bin> <new folder>`
+//! `index_mem_bench --resident <file-index.bin or data folder>`
 //! `index_mem_bench --churn-saves <file-index.bin> <scratch folder> [saves]`
 //!
 //! Prints the store's own buffer total (`memory_bytes`), the process private
@@ -15,10 +17,15 @@
 //! replace an old one) and prints the store heap and the query time after each:
 //! the cost of a change overlay that is not merged yet.
 //!
-//! `--churn-saves` compacts the store (its base is then private memory, as in
-//! the app after a compaction) and saves it `saves` times while another thread
-//! applies one new file every 20 ms, as the journal reader of a busy PC does.
-//! After each save it prints the private memory and the file entries on disk.
+//! `--resident` prints the pages that a set of searches brings into memory.
+//!
+//! `INDEX_BENCH_QUERIES=<file>` replaces the built-in queries (one on each line).
+//!
+//! `--churn-saves` saves the store `saves` times to the change log and `saves`
+//! times to a new snapshot, while other threads apply one new file every 20 ms
+//! (as the journal reader of a busy PC does) and search. It prints the bytes,
+//! the memory, and the longest search and change during each save. Then it
+//! loads the store with a longer and longer log.
 
 use std::io::Write;
 use std::path::Path;
@@ -56,6 +63,32 @@ struct ProcessMemoryCounters {
 unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
     fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, size: u32) -> i32;
+    fn K32EmptyWorkingSet(process: isize) -> i32;
+    fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+}
+
+/// The most private bytes that this process had, in MiB.
+fn peak_private() -> f64 {
+    let mut counters = ProcessMemoryCounters::default();
+    let size = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    // SAFETY: a valid out pointer with its size.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    mib(counters.peak_pagefile_usage)
+}
+
+/// CPU cycles of all threads of this process. Other work on the PC does not count.
+fn process_cycles() -> u64 {
+    let mut cycles = 0u64;
+    // SAFETY: a valid out pointer.
+    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    assert!(ok != 0, "QueryProcessCycleTime failed");
+    cycles
+}
+
+/// Takes every page out of the working set, so that the next reads count.
+fn empty_working_set() {
+    // SAFETY: the pseudo handle of this process.
+    unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
 }
 
 /// (private bytes, working set) of this process, in MiB.
@@ -168,19 +201,82 @@ fn generate_synthetic(entries: usize, out_path: &Path) {
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let heap_before_save = store.memory_bytes() as f64 / 1_048_576.0;
     let save_started = Instant::now();
-    let bytes = store.save_and_map(out_path).expect("save synthetic snapshot");
+    let bytes = store.save(out_path).expect("save synthetic snapshot");
     let save_ms = save_started.elapsed().as_secs_f64() * 1000.0;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "generated {entries} entries (max record {record}): build {build_ms:.0} ms (heap {heap_before_save:.1} MiB), save_and_map {save_ms:.0} ms, total {total_ms:.0} ms"
+        "generated {entries} entries (max record {record}): build {build_ms:.0} ms (heap {heap_before_save:.1} MiB), save {save_ms:.0} ms, total {total_ms:.0} ms"
     );
     println!(
-        "snapshot {:.1} MiB ({:.1} B/entry); after save_and_map: store heap {:.2} MiB, mapped {:.1} MiB",
+        "snapshot {:.1} MiB ({:.1} B/entry)",
         bytes as f64 / 1_048_576.0,
         bytes as f64 / entries.max(1) as f64,
-        store.memory_bytes() as f64 / 1_048_576.0,
-        store.mapped_bytes() as f64 / 1_048_576.0,
     );
+}
+
+/// The queries of the bench, or the lines of the file in `INDEX_BENCH_QUERIES`.
+fn queries() -> Vec<String> {
+    match std::env::var("INDEX_BENCH_QUERIES") {
+        Ok(path) => {
+            let text = std::fs::read_to_string(path).expect("query file");
+            text.lines().filter(|line| !line.trim().is_empty()).map(str::to_lowercase).collect()
+        }
+        Err(_) => QUERIES.iter().map(|query| query.to_lowercase()).collect(),
+    }
+}
+
+/// The pages that searches bring into memory: loads as the app does, empties
+/// the working set, then runs each query one time.
+fn resident(folder_or_file: &Path) {
+    let store = if folder_or_file.is_dir() {
+        FileStore::load_fast_in(folder_or_file).expect("load").0
+    } else {
+        FileStore::load_fast(folder_or_file).expect("load")
+    };
+    let never = || false;
+    // The pool threads and the matcher tables are not pages of the index.
+    let _ = store.candidates(&NameQuery::new("zzqqxx", &["zzqqxx"]), 8, true, &never);
+    empty_working_set();
+    let (private_before, ws_before) = process_memory();
+    let queries = queries();
+    for (done, query) in queries.iter().enumerate() {
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        std::hint::black_box(store.candidates(&NameQuery::new(query, &tokens), 8, true, &never));
+        if [1, 5, 40, queries.len()].contains(&(done + 1)) {
+            let (private, ws) = process_memory();
+            println!(
+                "after {:>4} queries: working set +{:.1} MiB, private +{:.1} MiB (mapped {:.1} MiB)",
+                done + 1,
+                ws - ws_before,
+                private - private_before,
+                mib(store.mapped_bytes())
+            );
+        }
+    }
+}
+
+/// Loads a snapshot of any format and saves it in `folder` in the present one.
+fn convert(snapshot: &Path, folder: &Path) {
+    let (started, cycles) = (Instant::now(), process_cycles());
+    let store = FileStore::load_fast(snapshot).expect("load");
+    println!(
+        "load {:.0} ms, {:.0} M cycles, private {:.1} MiB, peak {:.1} MiB",
+        started.elapsed().as_secs_f64() * 1000.0,
+        (process_cycles() - cycles) as f64 / 1e6,
+        process_memory().0,
+        peak_private()
+    );
+    let started = Instant::now();
+    let (path, bytes) = store.save_and_map_in(folder).expect("save");
+    println!(
+        "saved {bytes} bytes in {:.0} ms, private {:.1} MiB: {}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        process_memory().0,
+        path.display()
+    );
+    let started = Instant::now();
+    FileStore::verify_snapshot(&path).expect("verify");
+    println!("verified in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
 }
 
 /// The cost of the change overlay, by its size.
@@ -236,11 +332,11 @@ fn delta_cost(snapshot: &Path, reps: usize) {
     }
 }
 
-/// Saves while changes arrive. The base has to leave the private heap.
+/// Saves while changes arrive and searches run: small saves, then full ones.
 fn churn_saves(snapshot: &Path, scratch: &Path, saves: usize) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     std::fs::create_dir_all(scratch).expect("scratch folder");
-    let store = FileStore::load(snapshot).expect("load snapshot");
+    let store = FileStore::load_fast(snapshot).expect("load snapshot");
     let meta = store.volumes().into_iter().next().expect("one volume");
     let slot = store.volume_slot(&meta.volume_id).expect("slot");
     let churn_file = |n: u64| {
@@ -255,42 +351,80 @@ fn churn_saves(snapshot: &Path, scratch: &Path, saves: usize) {
             link: false,
         })
     };
-    store.apply(slot, &[churn_file(0)]);
-    store.compact().expect("a compaction");
-    println!("after a compaction: private {:.1} MiB, store heap {:.1} MiB", process_memory().0, mib(store.memory_bytes()));
-    let (stop, applied) = (AtomicBool::new(false), AtomicU64::new(1));
+    let apply = |from: u64, count: u64| {
+        store.apply(slot, &(from..from + count).map(churn_file).collect::<Vec<_>>());
+    };
+    store.save_and_map_in(scratch).expect("first save");
+    println!("start: private {:.1} MiB, store heap {:.1} MiB", process_memory().0, mib(store.memory_bytes()));
+    let (stop, applied) = (AtomicBool::new(false), AtomicU64::new(0));
+    let (longest_apply, longest_search) = (AtomicU64::new(0), AtomicU64::new(0));
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
-                store.apply(slot, &[churn_file(applied.load(Ordering::Relaxed))]);
-                applied.fetch_add(1, Ordering::Relaxed);
+                // One file every 20 ms, as on a busy PC.
+                let started = Instant::now();
+                apply(applied.fetch_add(1, Ordering::Relaxed), 1);
+                longest_apply.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
-        for save in 1..=saves {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                std::hint::black_box(store.candidates(&NameQuery::new("cargo", &["cargo"]), 8, true, &|| false));
+                longest_search.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        for save in 0..2 * saves {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            longest_apply.store(0, Ordering::Relaxed);
+            longest_search.store(0, Ordering::Relaxed);
             let started = Instant::now();
-            store.save_and_map_in(scratch).expect("save");
+            let (what, bytes) = if save < saves {
+                let saved = store.save_in(scratch).expect("save");
+                (if saved.full { "FULL" } else { "log" }, saved.bytes)
+            } else {
+                ("full", store.save_and_map_in(scratch).expect("save").1)
+            };
             println!(
-                "save {save}: {:.0} ms, private {:.1} MiB, store heap {:.1} MiB, mapped {:.1} MiB",
+                "{what} save: {bytes} bytes in {:.1} ms, private {:.1} MiB, peak {:.1} MiB; longest search {:.1} ms, longest change {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0,
                 process_memory().0,
-                mib(store.memory_bytes()),
-                mib(store.mapped_bytes()),
+                peak_private(),
+                longest_search.load(Ordering::Relaxed) as f64 / 1000.0,
+                longest_apply.load(Ordering::Relaxed) as f64 / 1000.0,
             );
         }
         stop.store(true, Ordering::Relaxed);
     });
     // No change may get lost: the live store and a reload after a last save
     // both hold every churn file.
-    let wanted = applied.load(Ordering::Relaxed) as usize;
+    let wanted = applied.load(Ordering::Relaxed);
     let count = |store: &FileStore| {
-        store.paths_below(&meta.mount_path).iter().filter(|(path, _)| path.contains("churn-save-")).count()
+        store.paths_below(&meta.mount_path).iter().filter(|(path, _)| path.contains("churn-save-")).count() as u64
     };
-    let live = count(&store);
-    let (path, _) = store.save_and_map_in(scratch).expect("last save");
-    let reloaded = count(&FileStore::load(&path).expect("reload"));
+    store.save_in(scratch).expect("last save");
+    let (live, reloaded) = (count(&store), count(&FileStore::load_fast_in(scratch).expect("reload").0));
     println!("churn files: applied {wanted}, live {live}, reloaded {reloaded}");
     assert!(live == wanted && reloaded == wanted, "changes were lost");
+
+    // A large log: what a start costs.
+    for changes in [1_000u64, 10_000, 60_000] {
+        apply(applied.load(Ordering::Relaxed), changes);
+        applied.fetch_add(changes, Ordering::Relaxed);
+        let saved = store.save_in(scratch).expect("save");
+        let (started, private) = (Instant::now(), process_memory().0);
+        let loaded = FileStore::load_fast_in(scratch).expect("reload").0;
+        println!(
+            "{changes} more changes: saved {} bytes ({}), loads in {:.1} ms with {} in the overlay, private +{:.1} MiB",
+            saved.bytes,
+            if saved.full { "full" } else { "log" },
+            started.elapsed().as_secs_f64() * 1000.0,
+            loaded.overlay_len(),
+            process_memory().0 - private
+        );
+    }
 }
 
 fn mib(bytes: usize) -> f64 {
@@ -309,6 +443,15 @@ fn main() {
     if first == "--delta" {
         let snapshot = args.next().expect("missing snapshot path");
         delta_cost(Path::new(&snapshot), args.next().map_or(9, |r| r.parse().expect("reps is a number")));
+        return;
+    }
+    if first == "--convert" {
+        let snapshot = args.next().expect("missing snapshot path");
+        convert(Path::new(&snapshot), Path::new(&args.next().expect("missing folder")));
+        return;
+    }
+    if first == "--resident" {
+        resident(Path::new(&args.next().expect("missing snapshot path")));
         return;
     }
     if first == "--churn-saves" {
@@ -379,20 +522,27 @@ fn main() {
 
     let never = || false;
     let mut out = std::fs::File::create(&results).expect("create results file");
+    let queries = queries();
     let mut medians = Vec::new();
-    for query in QUERIES {
+    let mut bests = 0.0;
+    let mut cycles = 0u64;
+    for query in &queries {
         let lower = query.to_lowercase();
         let tokens: Vec<&str> = lower.split_whitespace().collect();
         let parsed = NameQuery::new(&lower, &tokens);
         let mut times = Vec::with_capacity(reps);
         let mut last = None;
+        let mut best_cycles = u64::MAX;
         for _ in 0..reps {
-            let started = Instant::now();
+            let (started, before) = (Instant::now(), process_cycles());
             let found = store.candidates(&parsed, 8, true, &never);
             times.push(started.elapsed().as_secs_f64() * 1000.0);
+            best_cycles = best_cycles.min(process_cycles() - before);
             last = Some(found);
         }
+        cycles += best_cycles;
         times.sort_by(f64::total_cmp);
+        bests += times[0];
         let median = times[times.len() / 2];
         medians.push(median);
         let found = last.expect("at least one rep");
@@ -408,5 +558,9 @@ fn main() {
         }
     }
     let total: f64 = medians.iter().sum();
-    println!("queries {} median sum {total:.1} ms", QUERIES.len());
+    println!(
+        "queries {}: sum of medians {total:.1} ms, of best runs {bests:.1} ms, {:.1} M cycles",
+        queries.len(),
+        cycles as f64 / 1e6
+    );
 }

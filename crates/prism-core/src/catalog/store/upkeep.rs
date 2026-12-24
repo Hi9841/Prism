@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::base::Source;
 use super::{FileStore, FsNode, Segment, VolumeSlot, FLAG_DEAD, FLAG_DIRECTORY, FLAG_EXCLUDED, NONE, ROOT_ENTRY};
 use crate::catalog::exclusions::{is_neighbor, Exclusions, Folder, CACHE_TAG_FILE};
 
@@ -54,13 +55,14 @@ impl FileStore {
         let Some(segment) = inner.segment(slot) else {
             return vec![RecordState::default(); records.len()];
         };
+        let cache_tag = segment.find_name(&CACHE_TAG_FILE.to_ascii_lowercase());
         let state = |&record: &u64| {
             let Some(entry) = segment.entry_of(record) else { return RecordState::default() };
             let live = segment.flags_of(entry as usize) & FLAG_DEAD == 0;
             RecordState {
                 seq: (live && entry != ROOT_ENTRY).then(|| segment.seq_of(entry as usize)),
                 open: live && segment.accepts(entry),
-                cache_tag: segment.display_name(entry as usize).eq_ignore_ascii_case(CACHE_TAG_FILE),
+                cache_tag: cache_tag == Some(segment.name_of(entry as usize)),
             }
         };
         records.iter().map(state).collect()
@@ -75,53 +77,48 @@ impl FileStore {
     /// Drops everything below excluded folders from memory, and marks the volume
     /// as up to date with the list of this fingerprint.
     pub fn finish_exclusions(&self, slot: VolumeSlot, fingerprint: u64) {
-        self.compact_slot(slot);
-        if let Some(segment) = self.write().segment_mut(slot) {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.compact_segments(|segment| segment.slot == slot);
+        let mut inner = self.write();
+        if let Some(segment) = inner.segment_mut(slot) {
             segment.meta.exclusions = fingerprint;
-            self.bump_mutation();
+            // Only a snapshot holds the fingerprint, not its change log.
+            inner.on_disk = None;
         }
+        drop(inner);
         self.dirty.store(true, super::AtomicOrdering::Release);
     }
 }
 
 impl Segment {
     /// The visible entries with this lowercase name.
-    fn entries_named<'a>(&'a self, lower: &str) -> impl Iterator<Item = u32> + 'a {
-        let name = self.base.find_name(lower).or_else(|| self.delta.names_map.get(lower).copied());
-        let mut next = name.map_or(NONE, |name| self.name_head(name as usize));
-        let mut left = self.entries();
-        std::iter::from_fn(move || {
-            while next != NONE && left > 0 {
-                left -= 1;
-                let entry = next;
-                next = self.next_of(entry as usize);
-                if self.flags_of(entry as usize) & FLAG_DEAD == 0 && self.parent_alive(entry as usize) {
-                    return Some(entry);
-                }
-            }
-            None
-        })
+    fn entries_named(&self, lower: &str) -> impl Iterator<Item = u32> + '_ {
+        let entries = self.find_name(lower).map(|name| self.entries_of(name as usize));
+        entries.into_iter().flatten().filter(|&entry| self.is_visible(entry))
+    }
+
+    fn is_visible(&self, entry: u32) -> bool {
+        self.flags_of(entry as usize) & FLAG_DEAD == 0 && self.parent_alive(entry as usize)
     }
 
     /// The folders that have an entry like `wanted` (see `is_neighbor`).
     fn folders_with(&self, wanted: &str) -> HashSet<u32> {
-        let parents = |name: &str| {
-            self.entries_named(name).map(|entry| self.parent_of(entry as usize)).collect::<Vec<_>>()
-        };
+        let parent = |entry: u32| self.parent_of(entry as usize);
         if !wanted.starts_with('*') {
-            return parents(wanted).into_iter().collect();
+            return self.entries_named(wanted).map(parent).collect();
         }
+        let mut names = self.names();
         (0..self.name_count())
-            .map(|name| self.name_str(name))
-            .filter(|name| is_neighbor(wanted, name))
-            .flat_map(parents)
+            .filter(|&name| is_neighbor(wanted, names.text(name)))
+            .flat_map(|name| self.entries_of(name))
+            .filter(|&entry| self.is_visible(entry))
+            .map(parent)
             .collect()
     }
 
     fn compare_exclusions(&self, rules: &Exclusions) -> ListChange {
         let mut record_of = vec![NONE; self.entries()];
-        let (keys, vals) = self.merged_records();
-        for (record, entry) in keys.into_iter().zip(vals) {
+        for (record, entry) in self.records() {
             if let Some(held) = record_of.get_mut(entry as usize) {
                 *held = record;
             }
@@ -131,7 +128,7 @@ impl Segment {
             record: u64::from(record_of[entry as usize]),
             seq: self.seq_of(entry as usize),
             parent_record: u64::from(record_of[self.parent_of(entry as usize) as usize]),
-            name: self.display_name(entry as usize).to_string(),
+            name: self.exact_name(entry as usize),
             is_dir: true,
             excluded,
             link: false,
@@ -180,7 +177,7 @@ impl Segment {
         for entry in 1..self.entries() as u32 {
             if self.flags_of(entry as usize) & (FLAG_EXCLUDED | FLAG_DEAD) == FLAG_EXCLUDED
                 && known(entry)
-                && self.parent_alive(entry as usize)
+                && self.is_visible(entry)
                 && !asks(entry, &|folder| rules.is_excluded(folder))
             {
                 change.show.push(FolderAt { node: node(entry, false), path: self.path_of(entry) });

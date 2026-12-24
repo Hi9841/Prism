@@ -67,20 +67,16 @@ const WALK_INTERVAL_MAX: Duration = Duration::from_secs(12 * 60 * 60);
 /// The pause after a walk is at least this many times the walk: a large network
 /// drive is not read all day.
 const WALK_REST_FACTOR: u32 = 50;
-/// The snapshot is written at most this often while many entries change.
-const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// This many overlay items (about 3,000 files) are many changes. With fewer,
-/// the save waits: it writes the whole file, 100 MB or more, and the next start
-/// reads the few changes from the journal anyway.
-const SNAPSHOT_MIN_OVERLAY: usize = 8_192;
-/// The snapshot is written at most this often for few changes, or for a
-/// journal cursor that moved with no entry change.
-const QUIET_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// After a compaction the whole index is private memory. A save moves it to
-/// the mapped file, so it comes this soon.
-const OWNED_BASE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
+/// Changes are saved at most this often. A save adds them to the change log:
+/// a few KB, with no lock while it writes (see `store::persist`).
+const SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// A journal cursor that moved with no entry change is saved this often.
+const QUIET_SAVE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// After a walk the whole index is private memory. A save moves it to a mapped
+/// file, so it comes this soon.
+const OWNED_BASE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// More private memory than an overlay takes: the store holds an owned base.
-const OWNED_BASE_BYTES: usize = 32 * 1024 * 1024;
+const OWNED_BASE_BYTES: usize = 12 * 1024 * 1024;
 /// The reader gives its cursor to the store at most this often when no
 /// change comes with it.
 const CURSOR_PUBLISH_GAP: Duration = Duration::from_secs(5);
@@ -451,7 +447,7 @@ impl FileIndex {
     // Snapshot
     // -----------------------------------------------------------------------
 
-    /// Writes the snapshot file. With `only_if_changed` it does nothing when
+    /// Saves the store. With `only_if_changed` it does nothing when
     /// neither an entry nor a checkpoint changed since the last save. Call it
     /// on a thread that may block.
     fn save_snapshot(&self, why: &str, only_if_changed: bool) {
@@ -470,12 +466,13 @@ impl FileIndex {
         self.core.cursor_moved.store(false, Ordering::SeqCst);
         let dir = self.app_data_dir();
         let started = Instant::now();
-        match store.save_and_map_in(&dir) {
-            Ok((_, bytes)) => {
+        match store.save_in(&dir) {
+            Ok(saved) => {
                 *self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                let what = if saved.full { "snapshot" } else { "changes" };
                 eprintln!(
-                    "[Prism Catalog] snapshot saved ({why}): {} MB in {} ms",
-                    bytes / 1_048_576,
+                    "[Prism Catalog] {what} saved ({why}): {} KB in {} ms",
+                    saved.bytes.div_ceil(1024),
                     started.elapsed().as_millis()
                 );
             }
@@ -496,7 +493,7 @@ impl FileIndex {
             return false;
         }
         let since_save = self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-        since_save >= save_interval(dirty, store.overlay_len(), store.memory_bytes())
+        since_save >= save_interval(dirty, store.memory_bytes())
     }
 
     // -----------------------------------------------------------------------
@@ -1048,13 +1045,13 @@ fn walk_pause(took: Duration, failures: u32) -> Duration {
 }
 
 /// How old the last save has to be before the next one.
-fn save_interval(dirty: bool, overlay: usize, private_bytes: usize) -> Duration {
+fn save_interval(dirty: bool, private_bytes: usize) -> Duration {
     if dirty && private_bytes >= OWNED_BASE_BYTES {
-        OWNED_BASE_SNAPSHOT_INTERVAL
-    } else if dirty && overlay >= SNAPSHOT_MIN_OVERLAY {
-        SNAPSHOT_INTERVAL
+        OWNED_BASE_SAVE_INTERVAL
+    } else if dirty {
+        SAVE_INTERVAL
     } else {
-        QUIET_SNAPSHOT_INTERVAL
+        QUIET_SAVE_INTERVAL
     }
 }
 
@@ -1117,8 +1114,8 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
             .await;
             index.core.warming.store(false, Ordering::SeqCst);
 
-            // A save blocks the changes that arrive, and a waiting change blocks the
-            // searches: 0.2-0.5 s. It waits until the user is done with the palette.
+            // A new snapshot takes about a second of one core. It waits until the
+            // user is done with the palette.
             if index.snapshot_due() && !crate::palette_window::is_prism_foreground() {
                 let save_index = index.clone();
                 let _ = crate::runtime::spawn_blocking(move || save_index.save_snapshot("timer", false)).await;
@@ -1330,11 +1327,10 @@ mod tests {
     }
 
     #[test]
-    fn a_save_waits_for_changes_that_are_worth_the_write() {
-        assert_eq!(save_interval(true, 20, 4_096), QUIET_SNAPSHOT_INTERVAL);
-        assert_eq!(save_interval(true, SNAPSHOT_MIN_OVERLAY, 1 << 20), SNAPSHOT_INTERVAL);
-        assert_eq!(save_interval(true, 0, 100 << 20), OWNED_BASE_SNAPSHOT_INTERVAL);
-        assert_eq!(save_interval(false, 0, 0), QUIET_SNAPSHOT_INTERVAL);
+    fn a_save_comes_soon_for_an_index_in_private_memory() {
+        assert_eq!(save_interval(true, 6 << 20), SAVE_INTERVAL);
+        assert_eq!(save_interval(true, 34 << 20), OWNED_BASE_SAVE_INTERVAL);
+        assert_eq!(save_interval(false, 0), QUIET_SAVE_INTERVAL);
     }
 
     #[test]
@@ -1512,15 +1508,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_that_moved_makes_a_snapshot_due_only_after_an_hour() {
+    fn a_cursor_that_moved_alone_is_saved_after_the_quiet_interval() {
         let index = FileIndex::default();
-        let ago = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
-        let Some(old) = ago(61) else { return };
-        let recent = ago(30).unwrap_or_else(Instant::now);
+        let Some(old) = Instant::now().checked_sub(QUIET_SAVE_INTERVAL) else { return };
+        let recent = old + Duration::from_secs(60);
         // Nothing changed: never due.
         *index.core.last_save.lock().unwrap() = old;
         assert!(!index.snapshot_due());
-        // The cursor moved: due when the last save is over an hour old.
+        // The cursor moved: due when the last save is old enough.
         index.core.cursor_moved.store(true, Ordering::SeqCst);
         assert!(index.snapshot_due());
         *index.core.last_save.lock().unwrap() = recent;

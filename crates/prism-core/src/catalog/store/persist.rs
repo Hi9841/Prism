@@ -1,61 +1,79 @@
-//! Failure-safe snapshot persistence for `FileStore`.
+//! Saves and loads a `FileStore`.
 //!
-//! Production persistence (`save_and_map_in` / `load_fast_in`) uses immutable
-//! generation files (`file-index.<pid>-<gen>.bin`) published via an atomic
-//! `file-index.current` pointer file:
-//! - Live segments are NEVER dropped before the replacement generation is
-//!   written, synced, and mapped.
-//! - Each save streams once under a shared read lock (no write-lock retry loops);
-//!   changes that arrive meanwhile are logged and replayed on the mapped copy
-//!   before it goes live, and `dirty` stays set for the next save.
-//! - Swapped segments match live slots by `volume_id`, never by position.
-//! - Legacy `file-index.bin` files are seamlessly loaded when `file-index.current`
-//!   is absent and retired after the first generation save.
+//! In the data folder:
+//! - `file-index.<pid>-<n>.bin`: a snapshot (`catalog::snapshot`). It never
+//!   changes after it is published.
+//! - `file-index.<pid>-<n>.log`: the changes after that snapshot (`log`).
+//! - `file-index.current`: the name of the snapshot to load.
+//!
+//! `save_in` adds the new changes to the log: a few KB. When the overlay or
+//! the log is large, or the bases are not the ones of the snapshot, it writes a
+//! new snapshot. It merges and writes that from copies, without a lock, so
+//! searches and changes go on. Then the live segments switch to the new file.
+//!
+//! A stop at any point leaves a state that loads:
+//! - in the middle of a log frame: the frames before it count;
+//! - before `file-index.current` is replaced: the old snapshot and its log;
+//! - after that: the new snapshot. Its log does not exist yet, and the log of
+//!   the old one is ignored, by its name and by the id in its header.
+//!
+//! The journal gives the changes after the loaded cursor again.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::RwLockWriteGuard;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
-use super::{FileStore, Inner, Segment, VolumeSlot};
+use super::{log, FileStore, Inner, Segment, VolumeSlot, MAX_OVERLAY};
 use crate::catalog::snapshot;
 
+/// The snapshot of Prism 1.0.29 to 1.0.31.
 pub const SNAPSHOT_FILE: &str = "file-index.bin";
 pub const SNAPSHOT_CURRENT_FILE: &str = "file-index.current";
-const SNAPSHOT_GEN_PREFIX: &str = "file-index.";
-const SNAPSHOT_GEN_SUFFIX: &str = ".bin";
+const PREFIX: &str = "file-index.";
+/// A longer log makes a save write a new snapshot. `MAX_OVERLAY` changes take
+/// about 3 MB; a log is longer when the same files change again and again.
+const MAX_LOG_BYTES: u64 = 8 << 20;
 
-static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn next_generation_name() -> String {
-    let gen_id = GENERATION_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-    format!("{SNAPSHOT_GEN_PREFIX}{}-{gen_id}{SNAPSHOT_GEN_SUFFIX}", std::process::id())
+/// What the files hold that the live segments map.
+pub(super) struct OnDisk {
+    snapshot: PathBuf,
+    id: u64,
+    /// The good part of the log.
+    log_len: u64,
 }
 
-fn is_valid_snapshot_filename(name: &str) -> bool {
-    if name.is_empty() || name.contains(['\\', '/', ':']) || name.contains("..") {
-        return false;
-    }
-    name == SNAPSHOT_FILE
-        || (name.starts_with(SNAPSHOT_GEN_PREFIX) && name.ends_with(SNAPSHOT_GEN_SUFFIX))
+/// What a save wrote.
+#[derive(Clone, Debug)]
+pub struct Saved {
+    pub snapshot: PathBuf,
+    pub bytes: u64,
+    /// A new snapshot, not an addition to the log.
+    pub full: bool,
 }
 
-/// Resolves the active snapshot file in `dir`: checks `file-index.current`
-/// first, then falls back to legacy `file-index.bin`.
+fn log_of(snapshot: &Path) -> PathBuf {
+    snapshot.with_extension("log")
+}
+
+/// A name and an id that no other save has.
+fn next_generation() -> (String, u64) {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let (process, count) = (std::process::id(), COUNTER.fetch_add(1, AtomicOrdering::Relaxed));
+    let now = UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos() as u64);
+    (format!("{PREFIX}{process}-{count}.bin"), (now ^ u64::from(process) << 40 ^ count).max(1))
+}
+
+fn is_index_file(name: &str) -> bool {
+    let plain = !name.contains(['\\', '/', ':']) && !name.contains("..");
+    plain && name.starts_with(PREFIX) && (name.ends_with(".bin") || name.ends_with(".log"))
+}
+
+/// The snapshot to load from `dir`.
 pub fn active_snapshot_path(dir: &Path) -> Option<PathBuf> {
-    let pointer = dir.join(SNAPSHOT_CURRENT_FILE);
-    if let Ok(text) = std::fs::read_to_string(&pointer) {
-        let name = text.trim();
-        if is_valid_snapshot_filename(name) {
-            let candidate = dir.join(name);
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    let legacy = dir.join(SNAPSHOT_FILE);
-    legacy.exists().then_some(legacy)
+    let current = std::fs::read_to_string(dir.join(SNAPSHOT_CURRENT_FILE)).ok();
+    let named = current.as_deref().map(str::trim).filter(|name| is_index_file(name)).map(|name| dir.join(name));
+    named.into_iter().chain([dir.join(SNAPSHOT_FILE)]).find(|path| path.exists())
 }
 
 /// Returns `true` if `dir` contains any snapshot pointer or legacy snapshot file.
@@ -63,403 +81,210 @@ pub fn has_snapshot_in(dir: &Path) -> bool {
     dir.join(SNAPSHOT_CURRENT_FILE).exists() || dir.join(SNAPSHOT_FILE).exists()
 }
 
-/// Best-effort deletion of retired `file-index.*.bin` and legacy `file-index.bin`
-/// files in `dir`, keeping `keep` (and any file still locked by another handle).
-fn prune_stale_generations(dir: &Path, keep: &Path) {
-    let keep_name = keep.file_name();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name_os = entry.file_name();
-        if Some(name_os.as_os_str()) == keep_name {
-            continue;
-        }
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        if is_valid_snapshot_filename(name) {
+/// Deletes the index files in `dir` other than `snapshot` and its log. A file
+/// that is still mapped stays until the next time.
+fn remove_old_files(dir: &Path, snapshot: &Path) {
+    let keep = [snapshot.to_path_buf(), log_of(snapshot)];
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.file_name().to_str().is_some_and(is_index_file) && !keep.contains(&entry.path());
+        if old {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-fn replace_file_retry(temp: &Path, destination: &Path) -> Result<(), String> {
-    let mut last_err = String::new();
-    for attempt in 0..4 {
-        match crate::win32::replace_file(temp, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_err = error;
-                if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-                }
-            }
-        }
+impl Inner {
+    /// The files in `dir` that the next changes can be added to.
+    fn log_in(&self, dir: &Path) -> Option<&OnDisk> {
+        let small = |segment: &Segment| segment.delta.len() <= MAX_OVERLAY && !segment.has_many_hidden();
+        self.on_disk
+            .as_ref()
+            .filter(|files| files.snapshot.parent() == Some(dir) && files.log_len <= MAX_LOG_BYTES)
+            .filter(|_| self.segments().all(small))
     }
-    Err(last_err)
-}
 
-/// What a save remembers of a live segment and the file does not hold.
-pub(super) struct SavedSegment {
-    id: u64,
-    deleted: usize,
-    all_ancestors_live: bool,
-}
-
-impl SavedSegment {
-    pub(super) fn of(segment: &Segment) -> Self {
-        Self { id: segment.id, deleted: segment.deleted, all_ancestors_live: segment.all_ancestors_live }
+    /// Log frames of the changes since the last save. They count as saved now.
+    fn take_frames(&mut self) -> Vec<u8> {
+        let mut frames = Vec::new();
+        for (volume, segment) in self.segs.iter_mut().flatten().enumerate() {
+            let cursor = (segment.meta.journal_id, segment.meta.next_usn);
+            let changes = std::mem::take(&mut segment.pending.changes);
+            if changes.is_empty() && cursor == segment.pending.saved {
+                continue;
+            }
+            segment.pending.saved = cursor;
+            let (journal_id, next_usn) = cursor;
+            log::Frame { volume: volume as u32, journal_id, next_usn, changes: &changes }.put(&mut frames);
+        }
+        frames
     }
 }
 
 impl FileStore {
-    /// Streams one immutable generation file into `dir`, opens and maps it
-    /// while live segments stay intact, atomically updates `file-index.current`,
-    /// swaps live segments to the new mapping with the changes that arrived
-    /// meanwhile replayed on it, and deletes retired generation files.
-    ///
-    /// The swap must not depend on a quiet moment: a busy volume changes during
-    /// nearly every save, and until a swap succeeds the base of a compacted
-    /// segment (about 100 MiB for 2.4 M entries) stays in private memory.
-    pub fn save_and_map_in(&self, dir: &Path) -> Result<(PathBuf, u64), String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create snapshot folder: {e}"))?;
-        let gen_name = next_generation_name();
-        let gen_path = dir.join(&gen_name);
-
+    /// Saves what changed since the last save, in the cheapest way.
+    pub fn save_in(&self, dir: &Path) -> Result<Saved, String> {
         let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = self.add_to_log(dir) {
+            return Ok(saved);
+        }
+        self.write_snapshot_in(dir)
+    }
 
-        // The logs start and the snapshot is taken under one lock, so a change
-        // is either in the file or in a log, never in both.
-        let (written, snapshot) = {
+    /// Writes a new snapshot of everything into `dir` and maps it. Returns its
+    /// path and length.
+    pub fn save_and_map_in(&self, dir: &Path) -> Result<(PathBuf, u64), String> {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_snapshot_in(dir).map(|saved| (saved.snapshot, saved.bytes))
+    }
+
+    /// `None`: a new snapshot is needed.
+    fn add_to_log(&self, dir: &Path) -> Option<Saved> {
+        let (snapshot, id, log_len, frames) = {
             let mut inner = self.write();
+            let files = inner.log_in(dir)?;
+            let (snapshot, id, log_len) = (files.snapshot.clone(), files.id, files.log_len);
             self.dirty.store(false, AtomicOrdering::Release);
-            for segment in inner.segs.iter_mut().flatten() {
-                segment.save_log = Some(Vec::new());
-            }
-            let inner = RwLockWriteGuard::downgrade(inner);
-            let segments: Vec<&Segment> = inner.segments().collect();
-            let snapshot: HashMap<String, SavedSegment> = segments
-                .iter()
-                .map(|seg| (seg.meta.volume_id.clone(), SavedSegment::of(seg)))
-                .collect();
-            (snapshot::write_stream(&gen_path, &segments), snapshot)
+            (snapshot, id, log_len, inner.take_frames())
         };
-        let published = written.and_then(|bytes| {
-            let fresh = snapshot::read_fast(&gen_path)?;
-            crate::win32::write_atomic_synced(&dir.join(SNAPSHOT_CURRENT_FILE), gen_name.as_bytes())
-                .map_err(|error| error.to_string())?;
-            Ok((bytes, fresh))
-        });
-        let (bytes, fresh_segments) = match published {
-            Ok(published) => published,
-            Err(error) => {
-                for segment in self.write().segs.iter_mut().flatten() {
-                    segment.save_log = None;
-                }
-                let _ = std::fs::remove_file(&gen_path);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-        drop(self.adopt_saved_segments(fresh_segments, &snapshot, gen_path.clone()));
-        prune_stale_generations(dir, &gen_path);
-        Ok((gen_path, bytes))
-    }
-
-    /// Puts each saved segment in place of the live segment it was made from,
-    /// with the changes since then replayed. A live segment that a compaction
-    /// or a new walk replaced meanwhile stays, and the store is dirty again.
-    /// Returns the old segments, to be dropped outside the lock.
-    pub(super) fn adopt_saved_segments(
-        &self,
-        fresh_segments: Vec<Segment>,
-        snapshot: &HashMap<String, SavedSegment>,
-        mapped_path: PathBuf,
-    ) -> Vec<Segment> {
-        let mut retired = Vec::with_capacity(fresh_segments.len());
-        let mut behind = false;
+        if frames.is_empty() {
+            return Some(Saved { snapshot, bytes: 0, full: false });
+        }
+        let added = log::append(&log_of(&snapshot), id, log_len, &frames);
         let mut inner = self.write();
-        for mut fresh in fresh_segments {
-            let live = snapshot.get(&fresh.meta.volume_id).and_then(|saved| {
-                let live = inner.segs.iter_mut().flatten().find(|live| live.id == saved.id)?;
-                Some((saved, live))
-            });
-            let Some((saved, live)) = live else {
-                behind = true;
-                continue;
-            };
-            // The new id makes a compaction that runs now obsolete: it was
-            // built from the arrays that go away here.
-            fresh.id = self.new_id();
-            fresh.slot = live.slot;
-            fresh.meta = live.meta.clone();
-            fresh.deleted = saved.deleted;
-            fresh.all_ancestors_live = saved.all_ancestors_live;
-            for change in live.save_log.take().unwrap_or_default() {
-                behind |= fresh.apply_one(&change);
+        // A volume can be new since the lock above. Then the files are not
+        // those of the live segments any more.
+        let files = inner.on_disk.as_mut()?;
+        match added {
+            Ok(log_len) => {
+                files.log_len = log_len;
+                Some(Saved { snapshot, bytes: frames.len() as u64, full: false })
             }
-            retired.push(std::mem::replace(live, fresh));
+            Err(error) => {
+                eprintln!("[Prism Catalog] {error}; writing a new snapshot");
+                // The changes of the frames are only in the live segments now.
+                inner.on_disk = None;
+                None
+            }
         }
-        for live in inner.segs.iter_mut().flatten() {
-            live.save_log = None;
-        }
-        inner.mapped_path = Some(mapped_path);
-        self.bump_mutation();
-        if behind {
-            self.dirty.store(true, AtomicOrdering::Release);
-        }
-        retired
     }
 
-    /// Sub-millisecond startup load of the active snapshot generation in `dir`.
-    /// Returns the loaded store and the exact mapped file path for background
-    /// `verify_snapshot`.
+    /// The caller holds `saving`.
+    fn write_snapshot_in(&self, dir: &Path) -> Result<Saved, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create snapshot folder: {e}"))?;
+        // Another process with this process id can have left a file.
+        let (path, name, id) = std::iter::repeat_with(next_generation)
+            .map(|(name, id)| (dir.join(&name), name, id))
+            .find(|(path, ..)| !path.exists())
+            .ok_or("no free snapshot name")?;
+        self.dirty.store(false, AtomicOrdering::Release);
+        // The pending changes start again for the new file: until it is there,
+        // nothing can be added to the log of the old one.
+        self.write().on_disk = None;
+        let frozen = self.freeze(|_| true);
+        let written = write_snapshot(&path, id, &frozen).and_then(|bytes| {
+            let mapped = snapshot::read(&path)?.volumes;
+            let current = dir.join(SNAPSHOT_CURRENT_FILE);
+            crate::win32::write_atomic_synced(&current, name.as_bytes()).map_err(|error| error.to_string())?;
+            Ok((bytes, mapped))
+        });
+        let (bytes, mapped) = written.inspect_err(|_| {
+            for segment in self.write().segs.iter_mut().flatten() {
+                segment.pending = Default::default();
+            }
+            let _ = std::fs::remove_file(&path);
+            self.dirty.store(true, AtomicOrdering::Release);
+        })?;
+
+        let mut old = Vec::with_capacity(frozen.len());
+        {
+            let mut inner = self.write();
+            for (frozen, (_, base)) in frozen.iter().zip(mapped) {
+                old.extend(inner.renew(frozen, Arc::new(base)));
+            }
+            // Changes since `freeze` are in the pending list again.
+            let behind = inner.segments().any(|segment| !segment.pending.changes.is_empty());
+            // The log can follow when the file has the live volumes, in order.
+            let same = inner.segments().map(|segment| segment.id).eq(frozen.iter().map(|segment| segment.id));
+            if same {
+                inner.on_disk = Some(OnDisk { snapshot: path.clone(), id, log_len: 0 });
+            }
+            if behind || !same {
+                self.dirty.store(true, AtomicOrdering::Release);
+            }
+        }
+        // Without the old mappings the old files can go.
+        drop((old, frozen));
+        remove_old_files(dir, &path);
+        Ok(Saved { snapshot: path, bytes, full: true })
+    }
+
+    /// Loads the active snapshot of `dir` and its change log. It reads the
+    /// table of the snapshot only, so the caller lets `verify_snapshot` check
+    /// the returned path in the background.
     pub fn load_fast_in(dir: &Path) -> Result<(FileStore, PathBuf), String> {
-        let path = active_snapshot_path(dir).ok_or_else(|| "no snapshot file".to_string())?;
+        let path = active_snapshot_path(dir).ok_or("no snapshot file")?;
         let store = Self::load_fast(&path)?;
-        prune_stale_generations(dir, &path);
+        remove_old_files(dir, &path);
         Ok((store, path))
     }
 
-    /// Streams the snapshot to a unique temp file and atomically replaces `path`
-    /// without remapping the live store. If this store already maps `path`,
-    /// switches live segments through the new file safely without ever leaving
-    /// the live catalog empty.
-    pub fn save(&self, path: &Path) -> Result<u64, String> {
-        self.save_to_path(path, false)
-    }
-
-    /// Streams the snapshot to `path` and switches all live segments to
-    /// zero-copy memory-mapped backing on `path`. Never drops live segments
-    /// before a usable mapped replacement exists.
-    pub fn save_and_map(&self, path: &Path) -> Result<u64, String> {
-        self.save_to_path(path, true)
-    }
-
-    fn save_to_path(&self, path: &Path, remap: bool) -> Result<u64, String> {
-        let seq_before = self.mutation_seq.load(AtomicOrdering::Acquire);
-        self.dirty.store(false, AtomicOrdering::Release);
-        let temp = crate::win32::unique_temp_path(path);
-
-        let (written, mapped_same, snapshot_meta) = {
-            let inner = self.read();
-            let segments: Vec<&Segment> = inner.segments().collect();
-            let meta: HashMap<String, (usize, bool)> = segments
-                .iter()
-                .map(|seg| (seg.meta.volume_id.clone(), (seg.deleted, seg.all_ancestors_live)))
-                .collect();
-            let same = inner.mapped_path.as_deref() == Some(path);
-            (snapshot::write_stream(&temp, &segments), same, meta)
-        };
-        let bytes = match written {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-
-        if !remap && !mapped_same {
-            return match replace_file_retry(&temp, path) {
-                Ok(()) => Ok(bytes),
-                Err(error) => {
-                    let _ = std::fs::remove_file(&temp);
-                    self.dirty.store(true, AtomicOrdering::Release);
-                    Err(error)
-                }
-            };
-        }
-
-        if !mapped_same {
-            // `path` is not currently mapped by this store, so replace it while
-            // live segments stay intact, then open and swap.
-            if let Err(error) = replace_file_retry(&temp, path) {
-                let _ = std::fs::remove_file(&temp);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-            let fresh_segments = match snapshot::read_fast(path) {
-                Ok(segs) => segs,
-                Err(error) => {
-                    self.dirty.store(true, AtomicOrdering::Release);
-                    return Err(error);
-                }
-            };
-            let (old_segs, swapped) = {
-                let mut inner = self.write();
-                if self.mutation_seq.load(AtomicOrdering::Acquire) != seq_before {
-                    (Vec::new(), false)
-                } else {
-                    let old = self.swap_mapped_segments(
-                        &mut inner,
-                        fresh_segments,
-                        &snapshot_meta,
-                        path.to_path_buf(),
-                    );
-                    (old, true)
-                }
-            };
-            drop(old_segs);
-            if !swapped {
-                self.dirty.store(true, AtomicOrdering::Release);
-            }
-            return Ok(bytes);
-        }
-
-        // Replacing our own mapped single file on Windows: first map `&temp` and
-        // swap live segments onto `&temp` so `path` is released while the catalog
-        // stays 100% live, then copy `&temp` onto `path` and re-anchor on `path`.
-        let temp_segments = match snapshot::read_fast(&temp) {
-            Ok(segs) => segs,
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp);
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-        let (old_segs, seq_after_temp) = {
-            let mut inner = self.write();
-            if self.mutation_seq.load(AtomicOrdering::Acquire) != seq_before {
-                self.dirty.store(true, AtomicOrdering::Release);
-                drop(inner);
-                drop(temp_segments);
-                let _ = std::fs::remove_file(&temp);
-                return Err("save deferred by concurrent updates".into());
-            }
-            let old = self.swap_mapped_segments(
-                &mut inner,
-                temp_segments,
-                &snapshot_meta,
-                temp.clone(),
-            );
-            (old, self.mutation_seq.load(AtomicOrdering::Acquire))
-        };
-        // Drop old mappings so Windows unlocks `path`. Live store now reads `&temp`.
-        drop(old_segs);
-
-        let stage = crate::win32::unique_temp_path(path);
-        let replaced = std::fs::copy(&temp, &stage)
-            .map_err(|e| format!("copy snapshot: {e}"))
-            .and_then(|_| replace_file_retry(&stage, path));
-        if let Err(error) = replaced {
-            let _ = std::fs::remove_file(&stage);
-            self.dirty.store(true, AtomicOrdering::Release);
-            return Err(error);
-        }
-
-        let final_segments = match snapshot::read_fast(path) {
-            Ok(segs) => segs,
-            Err(error) => {
-                self.dirty.store(true, AtomicOrdering::Release);
-                return Err(error);
-            }
-        };
-        let (old_temp_segs, reanchored) = {
-            let mut inner = self.write();
-            if self.mutation_seq.load(AtomicOrdering::Acquire) != seq_after_temp {
-                (Vec::new(), false)
-            } else {
-                let old = self.swap_mapped_segments(
-                    &mut inner,
-                    final_segments,
-                    &snapshot_meta,
-                    path.to_path_buf(),
-                );
-                (old, true)
-            }
-        };
-        if reanchored {
-            drop(old_temp_segs);
-            let _ = std::fs::remove_file(&temp);
-        } else {
-            self.dirty.store(true, AtomicOrdering::Release);
-        }
-        Ok(bytes)
-    }
-
-    /// Replaces live segments with `fresh_segments`, matching existing slots by
-    /// `volume_id` rather than positional zip so volume ordering can never mismatch.
-    fn swap_mapped_segments(
-        &self,
-        inner: &mut Inner,
-        fresh_segments: Vec<Segment>,
-        snapshot_meta: &HashMap<String, (usize, bool)>,
-        mapped_path: PathBuf,
-    ) -> Vec<Option<Segment>> {
-        let old_segs = std::mem::take(&mut inner.segs);
-        let mut slot_by_vol: HashMap<String, VolumeSlot> = HashMap::new();
-        for seg in old_segs.iter().flatten() {
-            slot_by_vol.insert(seg.meta.volume_id.clone(), seg.slot);
-        }
-        let max_slot = slot_by_vol
-            .values()
-            .map(|&s| usize::from(s) + 1)
-            .max()
-            .unwrap_or(0)
-            .max(fresh_segments.len());
-        inner.segs.resize_with(max_slot, || None);
-
-        for mut seg in fresh_segments {
-            let slot = slot_by_vol
-                .get(&seg.meta.volume_id)
-                .copied()
-                .unwrap_or_else(|| {
-                    let free = inner.segs.iter().position(Option::is_none).unwrap_or_else(|| {
-                        inner.segs.push(None);
-                        inner.segs.len() - 1
-                    });
-                    VolumeSlot::try_from(free).expect("fewer than 65536 volumes")
-                });
-            let (deleted, all_ancestors_live) = snapshot_meta
-                .get(&seg.meta.volume_id)
-                .copied()
-                .unwrap_or((0, false));
-            seg.slot = slot;
-            // Fresh id invalidates any concurrent compaction whose base/log no longer match.
-            seg.id = self.new_id();
-            seg.deleted = deleted;
-            seg.all_ancestors_live = all_ancestors_live;
-            inner.segs[usize::from(slot)] = Some(seg);
-        }
-        inner.mapped_path = Some(mapped_path);
-        self.bump_mutation();
-        old_segs
-    }
-
-    /// Maps and fully verifies a v6 snapshot file with zero heap copies of the base arrays.
-    pub fn load(path: &Path) -> Result<FileStore, String> {
-        let segments = snapshot::read(path)?;
-        Self::from_loaded_segments(path, segments)
-    }
-
-    /// Sub-millisecond cold startup load: validates header, volume count,
-    /// metadata, `len_offsets`, section alignment/bounds, and trailer without
-    /// faulting payload pages. Pair with asynchronous `verify_snapshot`.
+    /// Loads a snapshot file and its change log. See `load_fast_in`.
     pub fn load_fast(path: &Path) -> Result<FileStore, String> {
-        let segments = snapshot::read_fast(path)?;
-        Self::from_loaded_segments(path, segments)
+        let file = snapshot::read(path)?;
+        let store = FileStore::new();
+        // The arrays of a file in an old format are private memory now.
+        let converted = file.id == 0;
+        let mut inner = store.write();
+        for (slot, (meta, base)) in file.volumes.into_iter().enumerate() {
+            let mut segment = Segment::new(store.new_id(), meta, Arc::new(base));
+            segment.slot = VolumeSlot::try_from(slot).map_err(|_| "too many volumes")?;
+            inner.segs.push(Some(segment));
+        }
+        if !converted {
+            let log_len = log::read(&log_of(path), file.id, |frame| {
+                let Some(segment) = inner.segs.get_mut(frame.volume as usize).and_then(Option::as_mut) else {
+                    return;
+                };
+                let mut rest = frame.changes;
+                while let Some(change) = log::take_change(&mut rest) {
+                    segment.apply(&change);
+                }
+                (segment.meta.journal_id, segment.meta.next_usn) = (frame.journal_id, frame.next_usn);
+            });
+            inner.on_disk = Some(OnDisk { snapshot: path.to_path_buf(), id: file.id, log_len });
+            for segment in inner.segs.iter_mut().flatten() {
+                segment.pending.on = true;
+                segment.pending.saved = (segment.meta.journal_id, segment.meta.next_usn);
+            }
+        }
+        drop(inner);
+        store.dirty.store(converted, AtomicOrdering::Release);
+        Ok(store)
     }
 
-    /// Runs full CRC32, UTF-8, and structural verification on `path` using a
-    /// temporary mapping that is immediately unmapped on return.
+    /// `load_fast` of a snapshot that is checked first.
+    pub fn load(path: &Path) -> Result<FileStore, String> {
+        snapshot::verify_file(path)?;
+        Self::load_fast(path)
+    }
+
+    /// Reads the whole snapshot file and checks it. (The change log is checked
+    /// frame by frame when it is loaded.)
     pub fn verify_snapshot(path: &Path) -> Result<(), String> {
         snapshot::verify_file(path)
     }
 
-    fn from_loaded_segments(path: &Path, segments: Vec<Segment>) -> Result<FileStore, String> {
-        let store = FileStore::new();
-        {
-            let mut inner = store.write();
-            for mut segment in segments {
-                segment.id = store.new_id();
-                segment.slot = VolumeSlot::try_from(inner.segs.len())
-                    .map_err(|_| "too many volumes".to_string())?;
-                inner.segs.push(Some(segment));
-            }
-            inner.mapped_path = Some(path.to_path_buf());
-        }
-        Ok(store)
+    /// Writes a snapshot of everything to a new file. The live store does not
+    /// map it, and the next `save_in` does not follow it.
+    pub fn save(&self, path: &Path) -> Result<u64, String> {
+        let frozen: Vec<Segment> = self.read().segments().map(Segment::frozen).collect();
+        write_snapshot(path, next_generation().1, &frozen)
     }
+}
+
+/// Merges the segments and writes them to a new file. Returns its length.
+fn write_snapshot(path: &Path, id: u64, segments: &[Segment]) -> Result<u64, String> {
+    let bases = segments.iter().map(Segment::merged).collect::<Result<Vec<_>, _>>()?;
+    let volumes: Vec<_> = segments.iter().map(|segment| &segment.meta).zip(bases.iter().map(Arc::as_ref)).collect();
+    snapshot::write(path, id, &volumes)
 }

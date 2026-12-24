@@ -27,9 +27,6 @@ codegen-units = 1
 [profile.release.package.prism-core]
 opt-level = 3
 
-[profile.release.package.neo_frizbee]
-opt-level = 3
-
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"

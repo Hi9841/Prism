@@ -488,6 +488,11 @@ impl Backend {
             .unwrap_or_default()
     }
 
+    /// The file rows whose file is gone.
+    pub async fn gone_paths(&self, paths: Vec<String>) -> Vec<String> {
+        crate::runtime::spawn_blocking(move || catalog::search::gone_paths(paths)).await.unwrap_or_default()
+    }
+
     pub async fn existing_paths(&self, paths: Vec<String>) -> Vec<String> {
         crate::runtime::spawn_blocking(move || filter_existing_paths(paths))
             .await

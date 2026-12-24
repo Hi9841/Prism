@@ -16,6 +16,9 @@ use prism_core::catalog::search::ranked_rows;
 use prism_core::catalog::store::FileStore;
 use prism_core::catalog::types::CandidateEntry;
 
+/// The rows that the palette asks for first.
+const PAGE: usize = 30;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
@@ -175,23 +178,13 @@ fn typing(store: &FileStore, rounds: usize) {
     for _ in 0..rounds {
         for (key, least) in keys.iter().zip(&mut least) {
             let (started, before) = (Instant::now(), cycles());
-            std::hint::black_box(ranked(store, key, 50));
+            std::hint::black_box(ranked(store, key, PAGE));
             least.0 = least.0.min(started.elapsed().as_secs_f64() * 1e6);
             least.1 = least.1.min(cycles() - before);
         }
     }
     for (key, (time, cycles)) in keys.iter().zip(&least) {
-        use prism_core::catalog::store::{BLOCKS, DISTANCES, ENTRIES, LOOKUPS, READS};
-        use std::sync::atomic::Ordering::Relaxed;
-        let all = [&READS, &BLOCKS, &LOOKUPS, &ENTRIES, &DISTANCES];
-        let before = all.map(|count| count.load(Relaxed));
-        std::hint::black_box(ranked(store, key, 50));
-        let now = all.map(|count| count.load(Relaxed));
-        let count = |at: usize| now[at] - before[at];
-        println!(
-            "{key:<22}{time:>9.1} us{:>9} kcycles  reads {:>6} blocks {:>6} lookups {:>4} entries {:>6} dist {:>6}",
-            cycles / 1_000, count(0), count(1), count(2), count(3), count(4)
-        );
+        println!("{key:<22}{time:>9.1} us{:>9} kcycles", cycles / 1_000);
     }
     let mut times: Vec<f64> = least.iter().map(|least| least.0).collect();
     let mut costs: Vec<u64> = least.iter().map(|least| least.1).collect();
@@ -224,58 +217,15 @@ fn main() {
             let mut out = std::io::BufWriter::new(std::fs::File::create(args.get(3).expect(USAGE)).expect("create"));
             for query in queries.lines() {
                 writeln!(out, "### {query}").expect("write");
-                for row in ranked(&store, query, number(4, 50)) {
+                for row in ranked(&store, query, number(4, PAGE)) {
                     writeln!(out, "{}\t{}\t{}", row.score, u8::from(row.is_directory), row.display_path).expect("write");
                 }
             }
         }
-        "parts" => {
-            use prism_core::catalog::store::TIMES;
-            use std::sync::atomic::Ordering::Relaxed;
-            for text in &args[2..] {
-                let mut least = [usize::MAX; 9];
-                for _ in 0..200 {
-                    TIMES.iter().for_each(|time| time.store(0, Relaxed));
-                    let started = Instant::now();
-                    std::hint::black_box(ranked(&store, text, 50));
-                    let all = started.elapsed().as_nanos() as usize;
-                    for at in 0..8 { least[at] = least[at].min(TIMES[at].load(Relaxed)); }
-                    least[8] = least[8].min(all);
-                }
-                let us = least.map(|ns| ns as f64 / 1000.0);
-                println!("{text:<18} starts {:.1} inside {:.1} scattered {:.1} unordered {:.1} typos {:.1} rank {:.1} rows {:.1} | all {:.1}", us[0], us[1], us[2], us[3], us[4], us[5], us[6], us[8]);
-            }
-        }
-        "count" => {
-            use prism_core::catalog::store::{BLOCKS, DISTANCES, ENTRIES, LOOKUPS, READS};
-            use std::sync::atomic::Ordering::Relaxed;
-            let text = std::fs::read_to_string(args.get(2).expect(USAGE)).expect("read the queries");
-            let step = number(3, 7);
-            let all = [&READS, &BLOCKS, &LOOKUPS, &ENTRIES, &DISTANCES];
-            let mut rows: Vec<([usize; 5], &str)> = Vec::new();
-            let typed: Vec<&str> = TYPED.iter().flat_map(|text| (2..=text.len()).map(move |end| &text[..end])).collect();
-            for (label, queries) in [("typed", typed), ("generated", text.lines().step_by(step).collect())] {
-                rows.clear();
-                for query in queries {
-                    let before = all.map(|count| count.load(Relaxed));
-                    std::hint::black_box(ranked(&store, query, 50));
-                    rows.push((std::array::from_fn(|at| all[at].load(Relaxed) - before[at]), query));
-                }
-                // 13 ns to decode a name in order, 100 ns to get to a block.
-                let mut costs: Vec<usize> = rows.iter().map(|(count, _)| count[0] * 13 + count[1] * 100 + count[2] * 300).collect();
-                costs.sort_unstable();
-                println!("{label:<10} modelled decode us: mean {} median {} p75 {} p90 {} p99 {}", costs.iter().sum::<usize>() / costs.len() / 1000,
-                    costs[costs.len() / 2] / 1000, costs[costs.len() * 3 / 4] / 1000, costs[costs.len() * 9 / 10] / 1000, costs[costs.len() * 99 / 100] / 1000);
-                if std::env::var_os("BRIEF").is_some() { continue; }
-                for (at, name) in ["reads", "blocks", "lookups", "entries", "distances"].iter().enumerate() {
-                    rows.sort_by_key(|row| row.0[at]);
-                    let at_share = |share: usize| rows[(rows.len() - 1) * share / 100].0[at];
-                    let mean = rows.iter().map(|row| row.0[at]).sum::<usize>() / rows.len();
-                    println!("{label:<10}{name:<10} mean {mean:>6} median {:>6} p75 {:>6} p90 {:>6} p99 {:>6}  worst {:?}",
-                        at_share(50), at_share(75), at_share(90), at_share(99),
-                        rows.iter().rev().take(6).map(|row| (row.1, row.0[at])).collect::<Vec<_>>());
-                }
-            }
+        "convert" => {
+            // Into a folder; the name of the file ends with the pointer file.
+            let (path, bytes) = store.save_and_map_in(Path::new(args.get(2).expect(USAGE))).expect("save");
+            println!("{} ({bytes} bytes)", path.display());
         }
         "times" => {
             // Every `step`th query: microseconds and kilocycles, the least of three runs.
@@ -284,7 +234,7 @@ fn main() {
                 let mut least = (f64::MAX, u64::MAX);
                 for _ in 0..3 {
                     let (started, before) = (Instant::now(), cycles());
-                    std::hint::black_box(ranked(&store, query, 50));
+                    std::hint::black_box(ranked(&store, query, PAGE));
                     least.0 = least.0.min(started.elapsed().as_secs_f64() * 1e6);
                     least.1 = least.1.min(cycles() - before);
                 }

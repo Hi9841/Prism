@@ -2,8 +2,6 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use rayon::prelude::*;
-
 use super::store::{FileStore, IndexCandidates, NameQuery};
 use super::types::{
     CandidateEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse,
@@ -15,14 +13,6 @@ const DEFAULT_LIMIT: usize = 10;
 /// time and raises its limit as the user scrolls, up to this cap.
 pub const MAX_LIMIT: usize = 500;
 
-/// The store ranks 15 candidates for each result asked of it: the spare ones
-/// stand in for files that are gone. A small page needs that margin; a page of
-/// 50 or more does not, and each candidate costs its full path.
-const FULL_MARGIN_ROWS: usize = 6;
-
-/// Path checks in one parallel task: a check takes 20 to 100 us.
-const PATH_CHECKS_PER_TASK: usize = 4;
-
 pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
@@ -31,6 +21,8 @@ pub fn path_depth(path: &str) -> usize {
     path.bytes().filter(|&b| b == b'\\' || b == b'/').count()
 }
 
+/// Answers a typed text: the entries of a folder for a path, else the best rows
+/// of the index. An index row can be of a file that is gone (see [`gone_paths`]).
 #[allow(clippy::too_many_arguments)]
 pub fn search_with_generation(
     query: &str,
@@ -43,104 +35,48 @@ pub fn search_with_generation(
     indexing: bool,
     ready: bool,
 ) -> FileSearchResponse {
-    let query_trimmed = query.trim();
+    let query = query.trim();
     let limit = clamp_limit(limit);
-
-    if is_cancelled(search_generation, generation) {
-        return response(
-            Vec::new(),
-            ready,
-            indexing,
-            false,
-            volumes,
-            total_indexed,
-            None,
-        );
+    let answer = |items, path_browse, error| FileSearchResponse {
+        items,
+        ready,
+        indexing,
+        path_browse,
+        volumes: volumes.to_vec(),
+        total_indexed,
+        error,
+    };
+    let is_cancelled = || search_generation.load(AtomicOrdering::Acquire) != generation;
+    if is_cancelled() {
+        return answer(Vec::new(), false, None);
     }
-
-    if let Some(result) = browse_path_with_errors(query_trimmed, limit) {
+    if let Some(result) = browse_path_with_errors(query, limit) {
         return match result {
-            Ok(items) => response(items, ready, indexing, true, volumes, total_indexed, None),
-            Err(message) => response(
-                Vec::new(),
-                ready,
-                indexing,
-                true,
-                volumes,
-                total_indexed,
-                Some(FileSearchError {
-                    kind: FileSearchErrorKind::DirectoryAccess,
-                    message,
-                }),
-            ),
+            Ok(items) => answer(items, true, None),
+            Err(message) => {
+                let kind = FileSearchErrorKind::DirectoryAccess;
+                answer(Vec::new(), true, Some(FileSearchError { kind, message }))
+            }
         };
     }
-
-    if query_trimmed.chars().count() < 2 {
-        return response(
-            Vec::new(),
-            ready,
-            indexing,
-            false,
-            volumes,
-            total_indexed,
-            None,
-        );
+    if query.chars().count() < 2 {
+        return answer(Vec::new(), false, None);
     }
-
-    let cancelled = || is_cancelled(search_generation, generation);
-    let ranked = ranked_rows(store, query_trimmed, limit, &cancelled);
-
-    // Verify disk existence only for the items we are about to return. A row
-    // can briefly outlive its file (the journal reader removes it within seconds),
-    // so the guarantee stays: results never point at missing files. The checks
-    // are most of the time of a search, and each waits for the file system, so
-    // the page is checked at once; more rows only stand in for missing files.
-    let mut items: Vec<FileEntry> = Vec::with_capacity(limit);
-    let mut ranked = ranked.into_iter();
-    while items.len() < limit {
-        if cancelled() {
-            return response(
-                Vec::new(),
-                ready,
-                indexing,
-                false,
-                volumes,
-                total_indexed,
-                None,
-            );
-        }
-        let page: Vec<CandidateEntry> = ranked.by_ref().take(limit - items.len()).collect();
-        if page.is_empty() {
-            break;
-        }
-        let checked: Vec<Option<FileEntry>> = page
-            .into_par_iter()
-            .with_min_len(PATH_CHECKS_PER_TASK)
-            .map(|item| {
-                let exists = !cancelled() && Path::new(&item.display_path).exists();
-                if super::catalog_debug_enabled() && item.lower_name == file_words(query_trimmed) {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "search_path_check",
-                            "query": query_trimmed,
-                            "display_path": item.display_path,
-                            "path_exists": exists,
-                            "accepted": exists,
-                        })
-                    );
-                }
-                exists.then(|| file_entry(item))
-            })
-            .collect();
-        items.extend(checked.into_iter().flatten());
-    }
-
-    response(items, ready, indexing, false, volumes, total_indexed, None)
+    let rows = ranked_rows(store, query, limit, &is_cancelled);
+    answer(rows.into_iter().map(file_entry).collect(), false, None)
 }
 
-/// The best rows for a typed text, without a check that they exist on disk.
+/// The paths that have no file or folder.
+///
+/// The index follows the journal of a volume within about a second, and a
+/// volume without a journal only from walk to walk, so a row can outlive its
+/// file. A check costs about 25 us, more than a tenth of a whole search, so the
+/// caller checks the rows that it shows and not the others.
+pub fn gone_paths(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|path| !Path::new(path).exists()).collect()
+}
+
+/// The best rows for a typed text.
 pub fn ranked_rows(
     store: &FileStore,
     query: &str,
@@ -207,30 +143,6 @@ fn cmp_lowercase(a: &str, b: &str) -> Ordering {
             .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
     }
     a.to_lowercase().cmp(&b.to_lowercase())
-}
-
-fn is_cancelled(search_generation: &AtomicU64, generation: u64) -> bool {
-    search_generation.load(AtomicOrdering::Acquire) != generation
-}
-
-fn response(
-    items: Vec<FileEntry>,
-    ready: bool,
-    indexing: bool,
-    path_browse: bool,
-    volumes: &[VolumeCoverage],
-    total_indexed: u64,
-    error: Option<FileSearchError>,
-) -> FileSearchResponse {
-    FileSearchResponse {
-        items,
-        ready,
-        indexing,
-        path_browse,
-        volumes: volumes.to_vec(),
-        total_indexed,
-        error,
-    }
 }
 
 /// `target_score` from which a token matches strongly: the substring tier and

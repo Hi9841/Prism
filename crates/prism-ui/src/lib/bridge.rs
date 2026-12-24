@@ -311,6 +311,15 @@ pub fn search_files(query: String, limit: usize) -> Reply<FileSearchResponse> {
     })
 }
 
+/// The file rows whose file is gone.
+pub fn gone_files(paths: Vec<String>) -> Reply<Vec<String>> {
+    let canned = paths.clone();
+    answer_infallible(
+        move |f| canned.into_iter().filter(|path| f.gone_files.contains(path)).collect(),
+        async move { backend().gone_paths(paths).await },
+    )
+}
+
 pub fn file_index_status() -> Reply<FileSearchResponse> {
     answer(|f| from_fixture(f.search_files("")), async { backend().file_index_status().await })
 }
