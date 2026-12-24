@@ -3,12 +3,17 @@
 //!
 //! `index_mem_bench <file-index.bin> <results.txt> [reps]`
 //! `index_mem_bench --generate <entries> <file-index.bin>`
+//! `index_mem_bench --delta <file-index.bin> [reps]`
 //! `index_mem_bench --churn-saves <file-index.bin> <scratch folder> [saves]`
 //!
 //! Prints the store's own buffer total (`memory_bytes`), the process private
 //! bytes and working set after the load, and the median candidate time per
 //! query over `reps` rounds. Writes the ranked candidates of each query to
 //! `results.txt`, so two builds can be compared line by line.
+//!
+//! `--delta` applies growing batches of changes (half new files, half files that
+//! replace an old one) and prints the store heap and the query time after each:
+//! the cost of a change overlay that is not merged yet.
 //!
 //! `--churn-saves` compacts the store (its base is then private memory, as in
 //! the app after a compaction) and saves it `saves` times while another thread
@@ -178,6 +183,59 @@ fn generate_synthetic(entries: usize, out_path: &Path) {
     );
 }
 
+/// The cost of the change overlay, by its size.
+fn delta_cost(snapshot: &Path, reps: usize) {
+    let store = FileStore::load(snapshot).expect("load snapshot");
+    let meta = store.volumes().into_iter().next().expect("one volume");
+    let slot = store.volume_slot(&meta.volume_id).expect("slot");
+    let folders: Vec<u64> = (0..4_000_000).step_by(37).filter(|&r| store.accepts_children(slot, r)).collect();
+    let mut applied = 0u64;
+    for target in [0u64, 4_000, 8_000, 16_000, 32_000, 64_000] {
+        let started = Instant::now();
+        while applied < target {
+            let batch: Vec<FsChange> = (applied..(applied + 100).min(target))
+                .map(|n| {
+                    // An even number is a new record, an odd number takes a used one.
+                    let record = if n % 2 == 0 { (1 << 26) + n } else { 50_000 + n * 61 };
+                    let name = if n % 3 == 0 { format!("overlay-{n:06}.o") } else { format!("mod{}.rs", n % 50) };
+                    FsChange::Upsert(FsNode {
+                        record,
+                        seq: u16::MAX,
+                        parent_record: folders[n as usize % folders.len()],
+                        name,
+                        is_dir: false,
+                        excluded: false,
+                        link: false,
+                    })
+                })
+                .collect();
+            applied += batch.len() as u64;
+            store.apply(slot, &batch);
+        }
+        let apply_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut total = 0.0;
+        for query in QUERIES {
+            let tokens: Vec<&str> = query.split_whitespace().collect();
+            let parsed = NameQuery::new(query, &tokens);
+            let mut times: Vec<f64> = (0..reps)
+                .map(|_| {
+                    let started = Instant::now();
+                    std::hint::black_box(store.candidates(&parsed, 8, true, &|| false));
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            // The best run: other work on the machine only makes a run slower.
+            times.sort_by(f64::total_cmp);
+            total += times[0];
+        }
+        println!(
+            "{applied:>6} changes: applied in {apply_ms:6.0} ms, store heap {:5.1} MiB, {} queries (best runs) {total:.1} ms",
+            mib(store.memory_bytes()),
+            QUERIES.len()
+        );
+    }
+}
+
 /// Saves while changes arrive. The base has to leave the private heap.
 fn churn_saves(snapshot: &Path, scratch: &Path, saves: usize) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -246,6 +304,11 @@ fn main() {
         let count: usize = args.next().expect("missing entry count").parse().expect("count is a number");
         let out = args.next().expect("missing output snapshot path");
         generate_synthetic(count, Path::new(&out));
+        return;
+    }
+    if first == "--delta" {
+        let snapshot = args.next().expect("missing snapshot path");
+        delta_cost(Path::new(&snapshot), args.next().map_or(9, |r| r.parse().expect("reps is a number")));
         return;
     }
     if first == "--churn-saves" {

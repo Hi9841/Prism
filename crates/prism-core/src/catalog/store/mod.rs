@@ -54,8 +54,12 @@ const MIN_CANDIDATES: usize = 150;
 /// `MIN_COMPACT_TOMBSTONES`.
 const COMPACT_SHARE: usize = 8;
 const MIN_COMPACT_TOMBSTONES: usize = 10_000;
-/// Compacts automatically when live journal overrides grow large.
-const MAX_DELTA_OVERRIDES: usize = 16_384;
+/// Compacts automatically when live journal overrides grow large. A save merges
+/// the overrides as well, for less: a compaction rebuilds the whole base in
+/// private memory (about 100 MiB, 1-2 s of CPU). So this limit is only for a
+/// burst that is faster than the saves. At this size the overlay takes about
+/// 6 MiB and does not slow a search down (`index_mem_bench --delta`).
+const MAX_DELTA_OVERRIDES: usize = 1 << 18;
 /// Subsequence stage probes only the first four tokens.
 const PROBE_TOKENS: usize = 4;
 
@@ -1532,6 +1536,11 @@ impl FileStore {
     /// Zero for a clean memory-mapped snapshot.
     pub fn memory_bytes(&self) -> usize {
         self.read().segments().map(Segment::heap_bytes).sum()
+    }
+
+    /// The size of the change overlay: what the next save merges into the file.
+    pub fn overlay_len(&self) -> usize {
+        self.read().segments().map(|segment| segment.delta.parent.len() + segment.delta.override_count()).sum()
     }
 
     /// File-backed memory-mapped bytes held by the store.
