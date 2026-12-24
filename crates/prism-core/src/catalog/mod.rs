@@ -26,7 +26,7 @@ pub mod walk;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -73,8 +73,12 @@ const QUIET_SAVE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// After a walk the whole index is private memory. A save moves it to a mapped
 /// file, so it comes this soon.
 const OWNED_BASE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
-/// More private memory than an overlay takes: the store holds an owned base.
-const OWNED_BASE_BYTES: usize = 12 * 1024 * 1024;
+/// So much of the index in private memory is worth that early save. New and
+/// changed entries (about 120 bytes each) do not count: they stay there anyway.
+const OWNED_BASE_BYTES: usize = 1024 * 1024;
+/// After a save that failed, the next one waits twice as long each time, up to
+/// this. On a full disk each try writes many MB before it fails.
+const FAILED_SAVE_INTERVAL_MAX: Duration = Duration::from_secs(60 * 60);
 /// The reader gives its cursor to the store at most this often when no
 /// change comes with it.
 const CURSOR_PUBLISH_GAP: Duration = Duration::from_secs(5);
@@ -245,7 +249,10 @@ struct Core {
     /// A journal checkpoint moved since the last save, with no entry change.
     cursor_moved: AtomicBool,
     save_lock: Mutex<()>,
+    /// When the last save ended, well or not.
     last_save: Mutex<Instant>,
+    /// Saves that failed since the last good one.
+    failed_saves: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -270,6 +277,7 @@ impl Default for FileIndex {
                 cursor_moved: AtomicBool::new(false),
                 save_lock: Mutex::new(()),
                 last_save: Mutex::new(Instant::now()),
+                failed_saves: AtomicU32::new(0),
             }),
         }
     }
@@ -423,6 +431,14 @@ impl FileIndex {
         });
     }
 
+    /// `rebuild` after the index file was found damaged. The next start must not
+    /// use that file, also when this run ends before the walks do: a bad sector
+    /// that is read through the map ends the process.
+    fn rebuild_damaged(&self) {
+        store::forget_snapshot_in(&self.app_data_dir());
+        self.rebuild();
+    }
+
     /// Saves the snapshot when something changed. Call it before the process
     /// exits, off the UI thread. It stops the volume threads first, so the
     /// checkpoints stay as they are.
@@ -464,9 +480,11 @@ impl FileIndex {
         self.core.cursor_moved.store(false, Ordering::SeqCst);
         let dir = self.app_data_dir();
         let started = Instant::now();
-        match store.save_in(&dir) {
+        let result = store.save_in(&dir);
+        *self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        match result {
             Ok(saved) => {
-                *self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                self.core.failed_saves.store(0, Ordering::SeqCst);
                 let what = if saved.full { "snapshot" } else { "changes" };
                 eprintln!(
                     "[Prism Catalog] {what} saved ({why}): {} KB in {} ms",
@@ -476,6 +494,7 @@ impl FileIndex {
             }
             Err(error) => {
                 self.core.cursor_moved.store(true, Ordering::SeqCst);
+                self.core.failed_saves.fetch_add(1, Ordering::SeqCst);
                 eprintln!("[Prism Catalog] cannot save the snapshot ({why}): {error}");
             }
         }
@@ -491,7 +510,8 @@ impl FileIndex {
             return false;
         }
         let since_save = self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-        since_save >= save_interval(dirty, store.memory_bytes())
+        let failures = self.core.failed_saves.load(Ordering::SeqCst);
+        since_save >= save_interval(dirty, store.owned_base_bytes(), failures)
     }
 
     // -----------------------------------------------------------------------
@@ -644,7 +664,7 @@ impl FileIndex {
         };
         match journal {
             Some(journal) => self.journal_loop(ctl, &journal, force),
-            None => self.walk_loop(ctl),
+            None => self.walk_loop(ctl, force),
         }
     }
 
@@ -748,8 +768,20 @@ impl FileIndex {
     // Walk volumes
     // -----------------------------------------------------------------------
 
+    /// The next walk that ends well replaces the entries of the volume, also
+    /// when it finds the same names: a rebuild has to repair damaged ones.
+    fn forget_last_walk(&self, ctl: &VolumeCtl) {
+        let store = self.store();
+        if let Some(slot) = store.volume_slot(&ctl.volume_id) {
+            store.set_checkpoint(slot, 0, 0);
+        }
+    }
+
     /// A volume with no journal: walk now, and again after `walk_pause`.
-    fn walk_loop(&self, ctl: &VolumeCtl) {
+    fn walk_loop(&self, ctl: &VolumeCtl, force: bool) {
+        if force {
+            self.forget_last_walk(ctl);
+        }
         let mut failures = 0;
         loop {
             let started = Instant::now();
@@ -793,7 +825,7 @@ impl FileIndex {
                 Err(JournalError::NotActive(message)) => {
                     // The journal was deleted: this volume can only be walked.
                     eprintln!("[Prism Catalog] {}: {message}", ctl.mount_text);
-                    self.walk_loop(ctl);
+                    self.walk_loop(ctl, force);
                     return;
                 }
                 Err(error) => {
@@ -1043,14 +1075,15 @@ fn walk_pause(took: Duration, failures: u32) -> Duration {
 }
 
 /// How old the last save has to be before the next one.
-fn save_interval(dirty: bool, private_bytes: usize) -> Duration {
-    if dirty && private_bytes >= OWNED_BASE_BYTES {
+fn save_interval(dirty: bool, owned_base: usize, failures: u32) -> Duration {
+    let interval = if dirty && owned_base >= OWNED_BASE_BYTES {
         OWNED_BASE_SAVE_INTERVAL
     } else if dirty {
         SAVE_INTERVAL
     } else {
         QUIET_SAVE_INTERVAL
-    }
+    };
+    (interval * 2u32.pow(failures.min(8))).min(FAILED_SAVE_INTERVAL_MAX)
 }
 
 /// Where a journal reader starts.
@@ -1095,7 +1128,7 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
                     eprintln!(
                         "[Prism Catalog] background snapshot verification failed, rebuilding: {error}"
                     );
-                    verify_index.rebuild();
+                    verify_index.rebuild_damaged();
                 }
             });
         }
@@ -1112,6 +1145,11 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
             .await;
             index.core.warming.store(false, Ordering::SeqCst);
 
+            // A save or a merge met a damaged file.
+            if index.store().take_damaged() {
+                eprintln!("[Prism Catalog] the index file is damaged, building again");
+                index.rebuild_damaged();
+            }
             // A new snapshot takes about a second of one core. It waits until the
             // user is done with the palette.
             if index.snapshot_due() && !crate::palette_window::is_prism_foreground() {
@@ -1303,9 +1341,16 @@ mod tests {
 
     #[test]
     fn a_save_comes_soon_for_an_index_in_private_memory() {
-        assert_eq!(save_interval(true, 6 << 20), SAVE_INTERVAL);
-        assert_eq!(save_interval(true, 34 << 20), OWNED_BASE_SAVE_INTERVAL);
-        assert_eq!(save_interval(false, 0), QUIET_SAVE_INTERVAL);
+        assert_eq!(save_interval(true, 0, 0), SAVE_INTERVAL);
+        assert_eq!(save_interval(true, 12 << 20, 0), OWNED_BASE_SAVE_INTERVAL);
+        assert_eq!(save_interval(false, 0, 0), QUIET_SAVE_INTERVAL);
+    }
+
+    #[test]
+    fn saves_that_fail_come_less_and_less_often() {
+        let minutes = |failures| save_interval(true, 12 << 20, failures).as_secs() / 60;
+        assert_eq!([0, 1, 2, 3, 5, 6, 40, u32::MAX].map(minutes), [1, 2, 4, 8, 32, 60, 60, 60]);
+        assert_eq!(save_interval(false, 0, 1), FAILED_SAVE_INTERVAL_MAX);
     }
 
     #[test]
@@ -1519,6 +1564,100 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(walk().is_err());
         assert_eq!(store.live_count(slot), 2);
+    }
+
+    /// F6. A damaged base of a walk volume: the check fails, `rebuild` walks, the
+    /// names are the same, and the damaged base stays.
+    #[test]
+    fn f6_a_rebuild_repairs_a_volume_with_no_journal() {
+        let root = data_dir("f6-volume").canonicalize().unwrap();
+        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        for folder in ["one", "two"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            (0..40).for_each(|n| std::fs::write(root.join(folder).join(format!("{folder}-{n}.txt")), "").unwrap());
+        }
+        let ctl = VolumeCtl {
+            volume_id: "vol-usb".into(),
+            mount_text: mount_text(&root),
+            mount: root.clone(),
+            ntfs: false,
+            stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
+            shared: RunShared::new(),
+        };
+        let data = data_dir("f6-data");
+        let index = start(&data);
+        let walk = |index: &FileIndex| {
+            index.walk_into_store(&ctl, index.volume_meta(&ctl, VolumeBackend::Walk, 0), true, false)
+        };
+        assert!(matches!(walk(&index), Ok(Walked::Replaced(_))));
+        index.save_snapshot("test", false);
+        let good = index.store().paths_below("");
+        drop(index);
+        let path = store::active_snapshot_path(&data).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // One bit that keeps the number of entries and changes a path.
+        let damaged = (40..bytes.len()).step_by(29).find(|&at| {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let Ok(store) = FileStore::load_fast(&path) else { return false };
+            let paths = store.paths_below("");
+            paths.len() == good.len() && paths != good
+        });
+        assert!(damaged.is_some(), "a place to damage");
+        let index = start(&data);
+        assert!(FileStore::verify_snapshot(&path).is_err(), "the check finds it");
+        // A walk that is not forced sees the same names.
+        assert!(matches!(walk(&index), Ok(Walked::Same)));
+        // `rebuild` starts the walk thread again, which does this:
+        index.forget_last_walk(&ctl);
+        assert!(matches!(walk(&index), Ok(Walked::Replaced(_))));
+        let after = index.store().paths_below("");
+        index.store().save_and_map_in(&data).expect("a full save");
+        let next = store::active_snapshot_path(&data).unwrap();
+        println!("check after the next full save: {:?}", FileStore::verify_snapshot(&next));
+        assert!(after == good, "the damaged base stays");
+    }
+
+    /// F7. A save that fails is due again at once, and it writes everything.
+    #[test]
+    fn f7_a_save_that_fails_waits_before_the_next_try() {
+        let dir = data_dir("f7");
+        let index = start(&dir);
+        let meta = VolumeMeta {
+            volume_id: "v".into(),
+            mount_path: "C:\\".into(),
+            root_record: 5,
+            backend: VolumeBackend::Journal,
+            journal_id: 1,
+            next_usn: 1,
+            exclusions: 0,
+        };
+        let store = index.store();
+        let files: Vec<FsNode> = (100..5_000).map(|n| node(n, 5, &format!("file-{n}.txt"), false, false)).collect();
+        let slot = store.replace_volume(meta, files);
+        index.save_snapshot("test", false);
+        // From now on no new snapshot can be published (the disk is full, or the
+        // pointer is read-only).
+        let pointer = dir.join(SNAPSHOT_CURRENT_FILE);
+        std::fs::remove_file(&pointer).unwrap();
+        std::fs::create_dir(&pointer).unwrap();
+        // This save asks for a new snapshot: the log is gone.
+        store.apply(slot, &[FsChange::Remove { record: 100, seq: 1 }]);
+        index.save_snapshot("log", false);
+        let files = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path());
+        let log = files.into_iter().find(|path| path.extension().is_some_and(|kind| kind == "log"));
+        std::fs::remove_file(log.expect("the log")).unwrap();
+        store.apply(slot, &[FsChange::Remove { record: 101, seq: 1 }]);
+        let Some(old) = Instant::now().checked_sub(SAVE_INTERVAL) else { return };
+        *index.core.last_save.lock().unwrap() = old;
+        let mut tries = 0;
+        while tries < 5 && index.snapshot_due() {
+            index.save_snapshot("timer", false);
+            tries += 1;
+        }
+        assert!(tries < 2, "{tries} full writes one after the other: only the 15 s of the loop are between them");
     }
 
     #[test]

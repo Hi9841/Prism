@@ -22,6 +22,7 @@ mod v6;
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ const VERSION: u32 = 7;
 const HEADER_BYTES: usize = 40;
 const MAX_VOLUMES: u32 = 256;
 const WRITE_BUFFER_BYTES: usize = 1 << 18;
+const READ_BUFFER_BYTES: usize = 1 << 18;
 
 /// The arrays of a base, in file order.
 fn sections(base: &Base) -> [&[u8]; 18] {
@@ -60,6 +62,11 @@ fn sections(base: &Base) -> [&[u8]; 18] {
         base.records.pages.as_bytes(),
         base.records.entries.bytes.as_bytes(),
     ]
+}
+
+/// The arrays of a mapped base still have the checksums of the file.
+pub(super) fn is_intact(base: &Base) -> bool {
+    base.crcs.is_empty() || sections(base).iter().zip(&base.crcs).all(|(section, &crc)| crc32fast::hash(section) == crc)
 }
 
 // ---------------------------------------------------------------------------
@@ -213,12 +220,32 @@ pub(super) struct Snapshot {
     pub(super) volumes: Vec<(VolumeMeta, Base)>,
 }
 
-fn map(path: &Path) -> Result<Arc<Mmap>, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
+fn map(file: &File) -> Result<Arc<Mmap>, String> {
     // SAFETY: Prism never changes a snapshot file after it is published: a
     // save writes a new one.
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|error| format!("map the snapshot: {error}"))?;
+    let mmap = unsafe { Mmap::map(file) }.map_err(|error| format!("map the snapshot: {error}"))?;
     Ok(Arc::new(mmap))
+}
+
+fn open(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|error| error.to_string())
+}
+
+/// The crc32 of a part of a file, read without the map: a bad sector is an
+/// error here. Through the map it ends the process.
+fn crc_of(file: &File, mut offset: u64, mut length: u64) -> Result<u32, String> {
+    let mut buffer = vec![0; READ_BUFFER_BYTES.min(length as usize)];
+    let mut crc = crc32fast::Hasher::new();
+    while length > 0 {
+        let wanted = buffer.len().min(length as usize);
+        let read = file.seek_read(&mut buffer[..wanted], offset).map_err(|error| format!("read the snapshot: {error}"))?;
+        if read == 0 {
+            return Err("the file is truncated".into());
+        }
+        crc.update(&buffer[..read]);
+        (offset, length) = (offset + read as u64, length - read as u64);
+    }
+    Ok(crc.finalize())
 }
 
 fn version_of(mmap: &Mmap) -> Result<u32, String> {
@@ -232,22 +259,28 @@ fn version_of(mmap: &Mmap) -> Result<u32, String> {
 /// Maps a snapshot. It checks the table only (see the module text). A v6 file
 /// is checked and converted: its arrays are then private memory.
 pub(super) fn read(path: &Path) -> Result<Snapshot, String> {
-    let mmap = map(path)?;
+    let file = open(path)?;
+    let mmap = map(&file)?;
     match version_of(&mmap)? {
-        VERSION => read_v7(&mmap, false),
-        6 => v6::convert(&mmap),
+        VERSION => read_v7(&mmap, None),
+        6 => {
+            // The conversion reads all of it through the map.
+            crc_of(&file, 0, mmap.len() as u64)?;
+            v6::convert(&mmap)
+        }
         _ => Err("an unknown file index version".into()),
     }
 }
 
 /// Reads the whole file and checks it, with a mapping of its own.
 pub(super) fn verify_file(path: &Path) -> Result<(), String> {
-    let mmap = map(path)?;
+    let file = open(path)?;
+    let mmap = map(&file)?;
     if version_of(&mmap)? == 6 {
         // `read` checked it when it converted it.
         return Ok(());
     }
-    for (meta, base) in read_v7(&mmap, true)?.volumes {
+    for (meta, base) in read_v7(&mmap, Some(&file))?.volumes {
         base.verify(meta.root_record)?;
     }
     Ok(())
@@ -259,7 +292,9 @@ struct Sections<'a, 't> {
     mmap: &'a Arc<Mmap>,
     /// The sections end here.
     end: usize,
-    check: bool,
+    /// The file, to check the checksums.
+    check: Option<&'a File>,
+    crcs: Vec<u32>,
 }
 
 impl Sections<'_, '_> {
@@ -269,14 +304,17 @@ impl Sections<'_, '_> {
         let length = usize::try_from(length).map_err(|_| "a section is outside the file")?;
         let end = offset.checked_add(length).filter(|&end| end <= self.end);
         let end = end.ok_or("a section is outside the file")?;
-        if self.check && crc32fast::hash(&self.mmap[offset..end]) != crc {
-            return Err("a checksum does not match".into());
+        if let Some(file) = self.check {
+            if crc_of(file, offset as u64, (end - offset) as u64)? != crc {
+                return Err("a checksum does not match".into());
+            }
         }
+        self.crcs.push(crc);
         Buf::mapped(self.mmap, offset, length)
     }
 }
 
-fn read_v7(mmap: &Arc<Mmap>, check: bool) -> Result<Snapshot, String> {
+fn read_v7(mmap: &Arc<Mmap>, check: Option<&File>) -> Result<Snapshot, String> {
     let mut header = Cursor(mmap.get(12..HEADER_BYTES).ok_or("the file is truncated")?);
     let (reserved, id, offset) = (header.u32()?, header.u64()?, header.u64()?);
     let (length, crc) = (header.size()?, header.u32()?);
@@ -306,7 +344,7 @@ fn read_v7(mmap: &Arc<Mmap>, check: bool) -> Result<Snapshot, String> {
     Ok(Snapshot { id, volumes })
 }
 
-fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: bool) -> Result<Base, String> {
+fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: Option<&File>) -> Result<Base, String> {
     let (names, trained_on) = (table.size()?, table.u32()?);
     let (entries, parent_width) = (table.size()?, table.u32()?);
     let (kind_width, seq_width) = (table.u32()?, table.u32()?);
@@ -318,7 +356,7 @@ fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: bool) 
     let flags = table.take(2 * kinds)?.as_chunks::<2>().0.iter().map(|&flags| u16::from_le_bytes(flags)).collect();
     let (len_offsets, cased_before) = (table.offsets()?, table.offsets()?);
     let symbols = Symbols::from_bytes(table.take(SYMBOL_BYTES)?).ok_or("the symbol table is wrong")?;
-    let mut sections = Sections { table, mmap, end, check };
+    let mut sections = Sections { table, mmap, end, check, crcs: Vec::new() };
     // The order of `sections()`: the fields of a struct are read in the order
     // that they are written here.
     Ok(Base {
@@ -350,5 +388,6 @@ fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: bool) 
             let pages = sections.next()?;
             RecordMap::new(pages, Packed::new(sections.next()?, record_width, records)?)?
         },
+        crcs: sections.crcs,
     })
 }

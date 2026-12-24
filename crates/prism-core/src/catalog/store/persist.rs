@@ -17,14 +17,17 @@
 //! - after that: the new snapshot. Its log does not exist yet, and the log of
 //!   the old one is ignored, by its name and by the id in its header.
 //!
+//! A save that fails changes nothing: the old snapshot and its log go on, and
+//! the changes stay in the list for the next save (`Pending`).
+//!
 //! The journal gives the changes after the loaded cursor again.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
-use super::{log, FileStore, Inner, Segment, VolumeSlot, MAX_OVERLAY};
+use super::{log, Base, FileStore, Inner, Segment, VolumeSlot, MAX_OVERLAY};
 use crate::catalog::snapshot;
 
 /// The snapshot of Prism 1.0.29 to 1.0.31.
@@ -33,7 +36,10 @@ pub const SNAPSHOT_CURRENT_FILE: &str = "file-index.current";
 const PREFIX: &str = "file-index.";
 /// A longer log makes a save write a new snapshot. `MAX_OVERLAY` changes take
 /// about 3 MB; a log is longer when the same files change again and again.
-const MAX_LOG_BYTES: u64 = 8 << 20;
+pub(super) const MAX_LOG_BYTES: u64 = 8 << 20;
+/// The pauses before the pointer file is replaced again: a virus scanner or a
+/// backup can hold it for a moment.
+const POINTER_RETRIES_MS: [u64; 4] = [10, 20, 30, 40];
 
 /// What the files hold that the live segments map.
 pub(super) struct OnDisk {
@@ -64,6 +70,20 @@ fn next_generation() -> (String, u64) {
     (format!("{PREFIX}{process}-{count}.bin"), (now ^ u64::from(process) << 40 ^ count).max(1))
 }
 
+/// Replaces `file-index.current` in one step.
+fn write_pointer(dir: &Path, name: &str) -> Result<(), String> {
+    let write = || crate::win32::write_atomic_synced(&dir.join(SNAPSHOT_CURRENT_FILE), name.as_bytes());
+    let mut written = write();
+    for pause in POINTER_RETRIES_MS {
+        if written.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        written = write();
+    }
+    written.map_err(|error| format!("replace {SNAPSHOT_CURRENT_FILE}: {error}"))
+}
+
 fn is_index_file(name: &str) -> bool {
     let plain = !name.contains(['\\', '/', ':']) && !name.contains("..");
     plain && name.starts_with(PREFIX) && (name.ends_with(".bin") || name.ends_with(".log"))
@@ -81,12 +101,22 @@ pub fn has_snapshot_in(dir: &Path) -> bool {
     dir.join(SNAPSHOT_CURRENT_FILE).exists() || dir.join(SNAPSHOT_FILE).exists()
 }
 
-/// Deletes the index files in `dir` other than `snapshot` and its log. A file
-/// that is still mapped stays until the next time.
+/// The next start builds the index again. The live store goes on.
+pub fn forget_snapshot_in(dir: &Path) {
+    for name in [SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// Deletes the index files in `dir` other than `snapshot` and its log, and what
+/// a stop during `write_pointer` left. A file that is still mapped stays until
+/// the next time.
 fn remove_old_files(dir: &Path, snapshot: &Path) {
     let keep = [snapshot.to_path_buf(), log_of(snapshot)];
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = entry.file_name().to_str().is_some_and(is_index_file) && !keep.contains(&entry.path());
+        let temporary = |name: &str| name.starts_with(SNAPSHOT_CURRENT_FILE) && name.ends_with(".tmp");
+        let ours = |name: &str| is_index_file(name) || temporary(name);
+        let old = entry.file_name().to_str().is_some_and(ours) && !keep.contains(&entry.path());
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -96,28 +126,48 @@ fn remove_old_files(dir: &Path, snapshot: &Path) {
 impl Inner {
     /// The files in `dir` that the next changes can be added to.
     fn log_in(&self, dir: &Path) -> Option<&OnDisk> {
-        let small = |segment: &Segment| segment.delta.len() <= MAX_OVERLAY && !segment.has_many_hidden();
+        let small = |segment: &Segment| {
+            segment.pending.on && segment.delta.len() <= MAX_OVERLAY && !segment.has_many_hidden()
+        };
         self.on_disk
             .as_ref()
             .filter(|files| files.snapshot.parent() == Some(dir) && files.log_len <= MAX_LOG_BYTES)
             .filter(|_| self.segments().all(small))
     }
 
-    /// Log frames of the changes since the last save. They count as saved now.
-    fn take_frames(&mut self) -> Vec<u8> {
-        let mut frames = Vec::new();
-        for (volume, segment) in self.segs.iter_mut().flatten().enumerate() {
-            let cursor = (segment.meta.journal_id, segment.meta.next_usn);
-            let changes = std::mem::take(&mut segment.pending.changes);
-            if changes.is_empty() && cursor == segment.pending.saved {
+    /// Log frames of the changes since the last save.
+    fn frames(&self) -> Frames {
+        let mut frames = Frames::default();
+        for (volume, segment) in self.segments().enumerate() {
+            let (journal_id, next_usn) = (segment.meta.journal_id, segment.meta.next_usn);
+            let changes = &segment.pending.changes[..];
+            if changes.is_empty() && (journal_id, next_usn) == segment.pending.saved {
                 continue;
             }
-            segment.pending.saved = cursor;
-            let (journal_id, next_usn) = cursor;
-            log::Frame { volume: volume as u32, journal_id, next_usn, changes: &changes }.put(&mut frames);
+            log::Frame { volume: volume as u32, journal_id, next_usn, changes }.put(&mut frames.bytes);
+            frames.of.push((segment.id, changes.len(), (journal_id, next_usn)));
         }
         frames
     }
+
+    /// The log has these frames now.
+    fn frames_are_saved(&mut self, frames: &Frames) {
+        for &(id, length, cursor) in &frames.of {
+            let segment = self.segs.iter_mut().flatten().find(|segment| segment.id == id);
+            // With `on` off the list is empty, and a new snapshot comes next.
+            if let Some(pending) = segment.map(|segment| &mut segment.pending).filter(|pending| pending.on) {
+                pending.changes = pending.changes.split_off(length);
+                pending.saved = cursor;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Frames {
+    bytes: Vec<u8>,
+    /// Per frame: the segment, the length of its changes, and the cursor.
+    of: Vec<(u64, usize, (u64, i64))>,
 }
 
 impl FileStore {
@@ -140,29 +190,26 @@ impl FileStore {
     /// `None`: a new snapshot is needed.
     fn add_to_log(&self, dir: &Path) -> Option<Saved> {
         let (snapshot, id, log_len, frames) = {
-            let mut inner = self.write();
+            let inner = self.write();
             let files = inner.log_in(dir)?;
-            let (snapshot, id, log_len) = (files.snapshot.clone(), files.id, files.log_len);
             self.dirty.store(false, AtomicOrdering::Release);
-            (snapshot, id, log_len, inner.take_frames())
+            (files.snapshot.clone(), files.id, files.log_len, inner.frames())
         };
-        if frames.is_empty() {
-            return Some(Saved { snapshot, bytes: 0, full: false });
+        let bytes = frames.bytes.len() as u64;
+        if bytes == 0 {
+            return Some(Saved { snapshot, bytes, full: false });
         }
-        let added = log::append(&log_of(&snapshot), id, log_len, &frames);
-        let mut inner = self.write();
-        // A volume can be new since the lock above. Then the files are not
-        // those of the live segments any more.
-        let files = inner.on_disk.as_mut()?;
-        match added {
+        match log::append(&log_of(&snapshot), id, log_len, &frames.bytes) {
             Ok(log_len) => {
-                files.log_len = log_len;
-                Some(Saved { snapshot, bytes: frames.len() as u64, full: false })
+                let mut inner = self.write();
+                inner.frames_are_saved(&frames);
+                // A volume can be new since the lock above. Then the files are
+                // not those of the live segments any more.
+                inner.on_disk.as_mut()?.log_len = log_len;
+                Some(Saved { snapshot, bytes, full: false })
             }
             Err(error) => {
                 eprintln!("[Prism Catalog] {error}; writing a new snapshot");
-                // The changes of the frames are only in the live segments now.
-                inner.on_disk = None;
                 None
             }
         }
@@ -177,20 +224,22 @@ impl FileStore {
             .find(|(path, ..)| !path.exists())
             .ok_or("no free snapshot name")?;
         self.dirty.store(false, AtomicOrdering::Release);
-        // The pending changes start again for the new file: until it is there,
-        // nothing can be added to the log of the old one.
-        self.write().on_disk = None;
+        // While this runs, `None` tells that a volume came or went.
+        let before = self.write().on_disk.take();
         let frozen = self.freeze(|_| true);
-        let written = write_snapshot(&path, id, &frozen).and_then(|bytes| {
-            let mapped = snapshot::read(&path)?.volumes;
-            let current = dir.join(SNAPSHOT_CURRENT_FILE);
-            crate::win32::write_atomic_synced(&current, name.as_bytes()).map_err(|error| error.to_string())?;
-            Ok((bytes, mapped))
-        });
+        let written = merge_all(&frozen)
+            .inspect_err(|_| self.damaged.store(true, AtomicOrdering::Release))
+            .and_then(|bases| write_snapshot(&path, id, &frozen, &bases))
+            .and_then(|bytes| Ok((bytes, snapshot::read(&path)?.volumes)))
+            .and_then(|written| write_pointer(dir, &name).map(|()| written));
         let (bytes, mapped) = written.inspect_err(|_| {
-            for segment in self.write().segs.iter_mut().flatten() {
-                segment.pending = Default::default();
+            let mut inner = self.write();
+            inner.thaw();
+            // The old snapshot and its log are as good as before.
+            if inner.is_same_as(&frozen) {
+                inner.on_disk = before;
             }
+            drop(inner);
             let _ = std::fs::remove_file(&path);
             self.dirty.store(true, AtomicOrdering::Release);
         })?;
@@ -201,10 +250,11 @@ impl FileStore {
             for (frozen, (_, base)) in frozen.iter().zip(mapped) {
                 old.extend(inner.renew(frozen, Arc::new(base)));
             }
+            inner.thaw();
             // Changes since `freeze` are in the pending list again.
             let behind = inner.segments().any(|segment| !segment.pending.changes.is_empty());
-            // The log can follow when the file has the live volumes, in order.
-            let same = inner.segments().map(|segment| segment.id).eq(frozen.iter().map(|segment| segment.id));
+            // The log can follow when the live segments map the file, in order.
+            let same = old.len() == frozen.len() && inner.is_same_as(&frozen);
             if same {
                 inner.on_disk = Some(OnDisk { snapshot: path.clone(), id, log_len: 0 });
             }
@@ -241,14 +291,13 @@ impl FileStore {
             inner.segs.push(Some(segment));
         }
         if !converted {
-            let log_len = log::read(&log_of(path), file.id, |frame| {
+            let log_len = log::read(&log_of(path), file.id, |frame, changes| {
                 let Some(segment) = inner.segs.get_mut(frame.volume as usize).and_then(Option::as_mut) else {
                     return;
                 };
-                let mut rest = frame.changes;
-                while let Some(change) = log::take_change(&mut rest) {
-                    segment.apply(&change);
-                }
+                changes.iter().for_each(|change| {
+                    segment.apply(change);
+                });
                 (segment.meta.journal_id, segment.meta.next_usn) = (frame.journal_id, frame.next_usn);
             });
             inner.on_disk = Some(OnDisk { snapshot: path.to_path_buf(), id: file.id, log_len });
@@ -270,8 +319,10 @@ impl FileStore {
 
     /// Reads the whole snapshot file and checks it. (The change log is checked
     /// frame by frame when it is loaded.)
+    ///
+    /// A file that is gone is no error: a save has replaced it since the start,
+    /// and that save checked it before it used it (`Segment::merged`).
     pub fn verify_snapshot(path: &Path) -> Result<(), String> {
-        // A save can have replaced the file since the start.
         if !path.exists() {
             return Ok(());
         }
@@ -282,13 +333,16 @@ impl FileStore {
     /// map it, and the next `save_in` does not follow it.
     pub fn save(&self, path: &Path) -> Result<u64, String> {
         let frozen: Vec<Segment> = self.read().segments().map(Segment::frozen).collect();
-        write_snapshot(path, next_generation().1, &frozen)
+        write_snapshot(path, next_generation().1, &frozen, &merge_all(&frozen)?)
     }
 }
 
-/// Merges the segments and writes them to a new file. Returns its length.
-fn write_snapshot(path: &Path, id: u64, segments: &[Segment]) -> Result<u64, String> {
-    let bases = segments.iter().map(Segment::merged).collect::<Result<Vec<_>, _>>()?;
+fn merge_all(segments: &[Segment]) -> Result<Vec<Arc<Base>>, String> {
+    segments.iter().map(Segment::merged).collect()
+}
+
+/// Writes the merged segments to a new file. Returns its length.
+fn write_snapshot(path: &Path, id: u64, segments: &[Segment], bases: &[Arc<Base>]) -> Result<u64, String> {
     let volumes: Vec<_> = segments.iter().map(|segment| &segment.meta).zip(bases.iter().map(Arc::as_ref)).collect();
     snapshot::write(path, id, &volumes)
 }

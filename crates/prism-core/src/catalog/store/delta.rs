@@ -202,9 +202,9 @@ impl Delta {
     }
 
     /// Adds a lowercase name that the base does not have. Returns its number
-    /// in the overlay.
+    /// in the overlay. A base takes no empty name.
     pub(super) fn intern_name(&mut self, lower: &str) -> Option<u32> {
-        if lower.len() > MAX_NAME_BYTES {
+        if lower.is_empty() || lower.len() > MAX_NAME_BYTES {
             return None;
         }
         let number = self.names.intern(lower)?;

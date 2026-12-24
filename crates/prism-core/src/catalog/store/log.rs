@@ -147,18 +147,31 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Gives every good frame of the log of snapshot `id` to `apply`. Returns the
-/// length of the good part: 0 when there is no log for this snapshot.
-pub(super) fn read(path: &Path, id: u64, mut apply: impl FnMut(Frame<'_>)) -> u64 {
+/// Every change of a frame. `None` when a part of it is not a change.
+fn all_changes(mut input: &[u8]) -> Option<Vec<FsChange>> {
+    let mut changes = Vec::new();
+    while !input.is_empty() {
+        changes.push(take_change(&mut input)?);
+    }
+    Some(changes)
+}
+
+/// Gives every good frame of the log of snapshot `id` to `apply`, with its
+/// changes. Returns the length of the good part: 0 when there is no log for
+/// this snapshot.
+pub(super) fn read(path: &Path, id: u64, mut apply: impl FnMut(&Frame<'_>, &[FsChange])) -> u64 {
     let mut data = Vec::new();
     let opened = File::open(path).and_then(|file| file.take(MAX_READ).read_to_end(&mut data));
     let Some(mut rest) = opened.ok().and_then(|_| data.strip_prefix(&header(id)[..])) else {
         return 0;
     };
+    let mut good = rest;
     while let Some(frame) = Frame::take(&mut rest) {
-        apply(frame);
+        let Some(changes) = all_changes(frame.changes) else { break };
+        apply(&frame, &changes);
+        good = rest;
     }
-    (data.len() - rest.len()) as u64
+    (data.len() - good.len()) as u64
 }
 
 fn header(id: u64) -> [u8; HEADER_BYTES] {
