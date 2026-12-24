@@ -16,10 +16,10 @@ and its drawing, which is the part of the latency that Prism decides. Marks in t
 layout, drawing, and everything that the input starts. `--dpi` simulates the display scale (96 = 100%, 192 =
 200%, a window of 1280 physical pixels), and `--cores` limits the process to that many processor cores.
 `exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
-exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds.
+exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds, and in the best round.
 
 The phase `steady scroll` sends small wheel steps every 15 ms, as a touchpad does, so the list moves all the time and
-each refresh of the display needs a new frame. `missed` counts the refreshes that got none.
+each refresh of the display needs a new frame. The table lists the refreshes that got none, for each round.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ def phases(scale: float, words: str = "") -> list[tuple[str, int, list[dict]]]:
         ("scroll", SCROLLS, [s for i in range(SCROLLS) for s in (
             {"wheel": [x, y, 300 if i % 2 == 0 else -300]}, {"wait": 220})]),
         ("steady scroll", STEADY, [
-            {"wheel": [x, y, delta], "times": STEADY // 2, "every": 15} for delta in (12, -12)] + [{"wait": 300}]),
+            {"wheel": [x, y, delta], "times": STEADY // 2, "every": 15} for delta in (4, -4)] + [{"wait": 300}]),
         ("typing", 6, [s for c in "report" for s in ({"type": c}, {"wait": 160})] + [{"wait": 100}]),
         ("menu", 1, [{"key": "shift-f10"}, {"wait": 400}, {"key": "escape"}, {"wait": 300}]),
         ("settings", 1, [{"click": [593 * scale, 44 * scale]}, {"wait": 700}, {"key": "escape"}, {"wait": 300}]),
@@ -127,12 +127,15 @@ def main() -> None:
                 frames = sorted(t for result in results for t in result[name][0]) or [0.0]
                 waits = sorted(t for result in results for t in result[name][1]) or [0.0]
                 cycles = [result[name][2] for result in results]
-                gaps = [(b - a) / period for result in results for a, b in zip(result[name][3], result[name][3][1:])]
-                missed, needed = sum(max(0, round(gap) - 1) for gap in gaps), sum(gaps)
-                steady = f"  missed {missed} of {needed:.0f} refreshes;" if name == "steady scroll" and needed else ""
+                # A busy machine only adds time: the round with the least of it says the most about the build.
+                best = sorted(min((result[name][0] for result in results), key=sum)) or [0.0]
+                misses = [sum(max(0, round((b - a) / period) - 1) for a, b in zip(shown, shown[1:]))
+                          for shown in (result[name][3] for result in results)]
+                steady = f"  refreshes without a frame {sorted(misses)};" if name == "steady scroll" else ""
                 label = Path(exe.split("@")[0]).stem + "".join("@" + s for s in exe.split("@")[1:])
                 print(f"  {name:13} {label:34} {len(frames) / args.rounds:5.0f} frames, median {statistics.median(frames):6.2f}"
                       f"  p95 {frames[int(len(frames) * 0.95)]:6.2f}  max {frames[-1]:6.2f} ms;"
+                      f"  best round {statistics.median(best):.2f}, p95 {best[int(len(best) * 0.95)]:.2f}, max {best[-1]:.2f};"
                       f"{steady}  input to frame {statistics.median(waits):5.1f} (max {waits[-1]:5.1f}) ms;"
                       f"  {statistics.median(cycles):7.1f} ({min(cycles):.1f}-{max(cycles):.1f}) Mcycles an input")
 
