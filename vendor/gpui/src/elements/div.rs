@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::util::ResultExt;
 use crate::{
     AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global, GlobalElementId,
@@ -40,9 +41,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use crate::util::ResultExt;
-
-use super::ImageCacheProvider;
 
 const DRAG_THRESHOLD: f64 = 2.;
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
@@ -90,20 +88,32 @@ impl<T: 'static> DragMoveEvent<T> {
     }
 }
 
+/// Only a list too long for the memory can panic here, so this does not unwind, and the views that add listeners need
+/// no cleanup code for it.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn add_listener<T>(listeners: &mut Vec<T>, listener: T) {
+    listeners.push(listener);
+}
+
 impl Interactivity {
     /// Create an `Interactivity`, capturing the caller location in debug mode.
+    #[cfg_attr(any(feature = "inspector", debug_assertions), track_caller)]
+    pub fn new() -> Box<Interactivity> {
+        Box::new(Self::inline())
+    }
+
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
-    pub fn new() -> Interactivity {
+    fn inline() -> Interactivity {
         Interactivity {
             source_location: Some(core::panic::Location::caller()),
             ..Default::default()
         }
     }
 
-    /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(not(any(feature = "inspector", debug_assertions)))]
-    pub fn new() -> Interactivity {
+    fn inline() -> Interactivity {
         Interactivity::default()
     }
 
@@ -129,15 +139,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_down_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == button
                     && hitbox.is_hovered(window)
                 {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse down event for any button, during the capture phase
@@ -148,12 +160,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_down_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse down event for any button, during the bubble phase
@@ -164,12 +178,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_down_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse up event for the given button, during the bubble phase
@@ -181,15 +197,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_up_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == button
                     && hitbox.is_hovered(window)
                 {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse up event for any button, during the capture phase
@@ -200,12 +218,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_up_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse up event for any button, during the bubble phase
@@ -216,12 +236,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_up_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse down event, on any button, during the capture phase,
@@ -233,12 +255,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_down_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture && !hitbox.contains(&window.mouse_position()) {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse up event, for the given button, during the capture phase,
@@ -251,15 +275,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_up_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture
                     && event.button == button
                     && !hitbox.is_hovered(window)
                 {
                     (listener)(event, window, cx);
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse move event, during the bubble phase
@@ -270,12 +296,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_move_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_move_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to the mouse drag event of the given type. Note that this
@@ -291,8 +319,9 @@ impl Interactivity {
     ) where
         T: 'static,
     {
-        self.mouse_move_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.mouse_move_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture
                     && let Some(drag) = &cx.active_drag
                     && drag.value.as_ref().type_id() == TypeId::of::<T>()
@@ -308,7 +337,8 @@ impl Interactivity {
                         cx,
                     );
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to scroll wheel events during the bubble phase
@@ -319,12 +349,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.scroll_wheel_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
+        add_listener(
+            &mut self.scroll_wheel_listeners,
+            Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     (listener)(event, window, cx);
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to an action dispatch during the capture phase
@@ -335,17 +367,20 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) {
-        self.action_listeners.push((
-            TypeId::of::<A>(),
-            Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
-                if phase == DispatchPhase::Capture {
-                    (listener)(action, window, cx)
-                } else {
-                    cx.propagate();
-                }
-            }),
-        ));
+        add_listener(
+            &mut self.action_listeners,
+            (
+                TypeId::of::<A>(),
+                Box::new(move |action, phase, window, cx| {
+                    let action = action.downcast_ref().unwrap();
+                    if phase == DispatchPhase::Capture {
+                        (listener)(action, window, cx)
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            ),
+        );
     }
 
     /// Bind the given callback to an action dispatch during the bubble phase
@@ -353,15 +388,18 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
-        self.action_listeners.push((
-            TypeId::of::<A>(),
-            Box::new(move |action, phase, window, cx| {
-                let action = action.downcast_ref().unwrap();
-                if phase == DispatchPhase::Bubble {
-                    (listener)(action, window, cx)
-                }
-            }),
-        ));
+        add_listener(
+            &mut self.action_listeners,
+            (
+                TypeId::of::<A>(),
+                Box::new(move |action, phase, window, cx| {
+                    let action = action.downcast_ref().unwrap();
+                    if phase == DispatchPhase::Bubble {
+                        (listener)(action, window, cx)
+                    }
+                }),
+            ),
+        );
     }
 
     /// Bind the given callback to an action dispatch, based on a dynamic action parameter
@@ -376,14 +414,17 @@ impl Interactivity {
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
         let action = action.boxed_clone();
-        self.action_listeners.push((
-            (*action).type_id(),
-            Box::new(move |_, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    (listener)(&*action, window, cx)
-                }
-            }),
-        ));
+        add_listener(
+            &mut self.action_listeners,
+            (
+                (*action).type_id(),
+                Box::new(move |_, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        (listener)(&*action, window, cx)
+                    }
+                }),
+            ),
+        );
     }
 
     /// Bind the given callback to key down events during the bubble phase
@@ -394,12 +435,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
-            .push(Box::new(move |event, phase, window, cx| {
+        add_listener(
+            &mut self.key_down_listeners,
+            Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     (listener)(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to key down events during the capture phase
@@ -410,12 +453,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
-            .push(Box::new(move |event, phase, window, cx| {
+        add_listener(
+            &mut self.key_down_listeners,
+            Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to key up events during the bubble phase
@@ -423,12 +468,14 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
-        self.key_up_listeners
-            .push(Box::new(move |event, phase, window, cx| {
+        add_listener(
+            &mut self.key_up_listeners,
+            Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     listener(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to key up events during the capture phase
@@ -439,12 +486,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_up_listeners
-            .push(Box::new(move |event, phase, window, cx| {
+        add_listener(
+            &mut self.key_up_listeners,
+            Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
                 }
-            }));
+            }),
+        );
     }
 
     /// Bind the given callback to modifiers changing events.
@@ -455,10 +504,10 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.modifiers_changed_listeners
-            .push(Box::new(move |event, window, cx| {
-                listener(event, window, cx)
-            }));
+        add_listener(
+            &mut self.modifiers_changed_listeners,
+            Box::new(move |event, window, cx| listener(event, window, cx)),
+        );
     }
 
     /// Bind the given callback to drop events of the given type, whether or not the drag started on this element
@@ -466,12 +515,15 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_drop<T: 'static>(&mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) {
-        self.drop_listeners.push((
-            TypeId::of::<T>(),
-            Box::new(move |dragged_value, window, cx| {
-                listener(dragged_value.downcast_ref().unwrap(), window, cx);
-            }),
-        ));
+        add_listener(
+            &mut self.drop_listeners,
+            (
+                TypeId::of::<T>(),
+                Box::new(move |dragged_value, window, cx| {
+                    listener(dragged_value.downcast_ref().unwrap(), window, cx);
+                }),
+            ),
+        );
     }
 
     /// Use the given predicate to determine whether or not a drop event should be dispatched to this element
@@ -491,9 +543,10 @@ impl Interactivity {
     where
         Self: Sized,
     {
-        self.click_listeners.push(Rc::new(move |event, window, cx| {
-            listener(event, window, cx)
-        }));
+        add_listener(
+            &mut self.click_listeners,
+            Rc::new(move |event, window, cx| listener(event, window, cx)),
+        );
     }
 
     /// On drag initiation, this callback will be used to create a new view to render the dragged value for a
@@ -673,12 +726,12 @@ pub trait InteractiveElement: Sized {
     }
 
     /// Apply the given style to this element when the mouse hovers over it
-    fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+    fn hover(mut self, f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>) -> Self {
         debug_assert!(
             self.interactivity().hover_style.is_none(),
             "hover style already set"
         );
-        self.interactivity().hover_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().hover_style = Some(f(Box::default()));
         self
     }
 
@@ -686,11 +739,11 @@ pub trait InteractiveElement: Sized {
     fn group_hover(
         mut self,
         group_name: impl Into<SharedString>,
-        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
+        f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>,
     ) -> Self {
         self.interactivity().group_hover_style = Some(GroupStyle {
             group: group_name.into(),
-            style: Box::new(f(StyleRefinement::default())),
+            style: f(Box::default()),
         });
         self
     }
@@ -963,13 +1016,13 @@ pub trait InteractiveElement: Sized {
     fn group_drag_over<S: 'static>(
         mut self,
         group_name: impl Into<SharedString>,
-        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
+        f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>,
     ) -> Self {
         self.interactivity().group_drag_over_styles.push((
             TypeId::of::<S>(),
             GroupStyle {
                 group: group_name.into(),
-                style: Box::new(f(StyleRefinement::default())),
+                style: f(Box::default()),
             },
         ));
         self
@@ -1023,21 +1076,21 @@ pub trait InteractiveElement: Sized {
 
     /// Set the given styles to be applied when this element, specifically, is focused.
     /// Requires that the element is focusable. Elements can be made focusable using [`InteractiveElement::track_focus`].
-    fn focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    fn focus(mut self, f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>) -> Self
     where
         Self: Sized,
     {
-        self.interactivity().focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().focus_style = Some(f(Box::default()));
         self
     }
 
     /// Set the given styles to be applied when this element is inside another element that is focused.
     /// Requires that the element is focusable. Elements can be made focusable using [`InteractiveElement::track_focus`].
-    fn in_focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    fn in_focus(mut self, f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>) -> Self
     where
         Self: Sized,
     {
-        self.interactivity().in_focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().in_focus_style = Some(f(Box::default()));
         self
     }
 }
@@ -1092,11 +1145,11 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     }
 
     /// Set the given styles to be applied when this element is active.
-    fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    fn active(mut self, f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>) -> Self
     where
         Self: Sized,
     {
-        self.interactivity().active_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().active_style = Some(f(Box::default()));
         self
     }
 
@@ -1104,14 +1157,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     fn group_active(
         mut self,
         group_name: impl Into<SharedString>,
-        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
+        f: impl FnOnce(Box<StyleRefinement>) -> Box<StyleRefinement>,
     ) -> Self
     where
         Self: Sized,
     {
         self.interactivity().group_active_style = Some(GroupStyle {
             group: group_name.into(),
-            style: Box::new(f(StyleRefinement::default())),
+            style: f(Box::default()),
         });
         self
     }
@@ -1227,20 +1280,22 @@ pub(crate) type ActionListener =
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
-    Div {
-        interactivity: Interactivity::new(),
+    Div(Box::new(DivParts {
+        interactivity: Interactivity::inline(),
         children: SmallVec::default(),
         prepaint_listener: None,
-        image_cache: None,
-    }
+    }))
 }
 
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
-pub struct Div {
+///
+/// It is one pointer: each call of the builder API moves the element, and a view makes hundreds of such calls.
+pub struct Div(Box<DivParts>);
+
+struct DivParts {
     interactivity: Interactivity,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
-    image_cache: Option<Box<dyn ImageCacheProvider>>,
 }
 
 impl Div {
@@ -1250,13 +1305,7 @@ impl Div {
         mut self,
         listener: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.prepaint_listener = Some(Box::new(listener));
-        self
-    }
-
-    /// Add an image cache at the location of this div in the element tree.
-    pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(Box::new(cache));
+        self.0.prepaint_listener = Some(Box::new(listener));
         self
     }
 }
@@ -1287,20 +1336,31 @@ pub struct DivInspectorState {
 
 impl Styled for Div {
     fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.interactivity.base_style
+        &mut self.0.interactivity.base_style
     }
 }
 
 impl InteractiveElement for Div {
     fn interactivity(&mut self) -> &mut Interactivity {
-        &mut self.interactivity
+        &mut self.0.interactivity
     }
 }
 
 impl ParentElement for Div {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children
+        self.0
+            .children
             .extend(elements.into_iter().map(StackSafe::new))
+    }
+
+    fn add_child(&mut self, child: AnyElement) {
+        /// One copy for all views. Only a list too long for the memory can panic here, so this does not unwind.
+        #[inline(never)]
+        #[allow(improper_ctypes_definitions)]
+        extern "C" fn push(div: &mut DivParts, child: AnyElement) {
+            div.children.push(StackSafe::new(child));
+        }
+        push(&mut self.0, child);
     }
 }
 
@@ -1309,11 +1369,11 @@ impl Element for Div {
     type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
-        self.interactivity.element_id.clone()
+        self.0.interactivity.element_id.clone()
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        self.interactivity.source_location()
+        self.0.interactivity.source_location()
     }
 
     #[stacksafe]
@@ -1324,30 +1384,24 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let this = &mut *self.0;
         let mut child_layout_ids = SmallVec::new();
-        let image_cache = self
-            .image_cache
-            .as_mut()
-            .map(|provider| provider.provide(window, cx));
-
-        let layout_id = window.with_image_cache(image_cache, |window| {
-            self.interactivity.request_layout(
-                global_id,
-                inspector_id,
-                window,
-                cx,
-                |style, window, cx| {
-                    window.with_text_style(style.text_style().cloned(), |window| {
-                        child_layout_ids = self
-                            .children
-                            .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
-                            .collect::<SmallVec<_>>();
-                        window.request_layout(style, child_layout_ids.iter().copied(), cx)
-                    })
-                },
-            )
-        });
+        let layout_id = this.interactivity.request_layout(
+            global_id,
+            inspector_id,
+            window,
+            cx,
+            |style, window, cx| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    child_layout_ids = this
+                        .children
+                        .iter_mut()
+                        .map(|child| child.request_layout(window, cx))
+                        .collect::<SmallVec<_>>();
+                    window.request_layout(style, child_layout_ids.iter().copied(), cx)
+                })
+            },
+        );
 
         (layout_id, DivFrameState { child_layout_ids })
     }
@@ -1362,7 +1416,8 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
-        let has_prepaint_listener = self.prepaint_listener.is_some();
+        let this = &mut *self.0;
+        let has_prepaint_listener = this.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
         } else {
@@ -1371,12 +1426,12 @@ impl Element for Div {
 
         let mut child_min = point(Pixels::MAX, Pixels::MAX);
         let mut child_max = Point::default();
-        if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
+        if let Some(handle) = this.interactivity.scroll_anchor.as_ref() {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
         let content_size = if request_layout.child_layout_ids.is_empty() {
             bounds.size
-        } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+        } else if let Some(scroll_handle) = this.interactivity.tracked_scroll_handle.as_ref() {
             let mut state = scroll_handle.0.borrow_mut();
             state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
@@ -1399,11 +1454,11 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
-        if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+        if let Some(scroll_handle) = this.interactivity.tracked_scroll_handle.as_ref() {
             scroll_handle.scroll_to_active_item();
         }
 
-        self.interactivity.prepaint(
+        this.interactivity.prepaint(
             global_id,
             inspector_id,
             bounds,
@@ -1417,12 +1472,12 @@ impl Element for Div {
                 }
 
                 window.with_element_offset(scroll_offset, |window| {
-                    for child in &mut self.children {
+                    for child in &mut this.children {
                         child.prepaint(window, cx);
                     }
                 });
 
-                if let Some(listener) = self.prepaint_listener.as_ref() {
+                if let Some(listener) = this.prepaint_listener.as_ref() {
                     listener(children_bounds, window, cx);
                 }
 
@@ -1442,31 +1497,25 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let image_cache = self
-            .image_cache
-            .as_mut()
-            .map(|provider| provider.provide(window, cx));
+        let this = &mut *self.0;
+        this.interactivity.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            hitbox.as_ref(),
+            window,
+            cx,
+            |style, window, cx| {
+                // skip children
+                if style.display == Display::None {
+                    return;
+                }
 
-        window.with_image_cache(image_cache, |window| {
-            self.interactivity.paint(
-                global_id,
-                inspector_id,
-                bounds,
-                hitbox.as_ref(),
-                window,
-                cx,
-                |style, window, cx| {
-                    // skip children
-                    if style.display == Display::None {
-                        return;
-                    }
-
-                    for child in &mut self.children {
-                        child.paint(window, cx);
-                    }
-                },
-            )
-        });
+                for child in &mut this.children {
+                    child.paint(window, cx);
+                }
+            },
+        );
     }
 }
 
@@ -1500,7 +1549,7 @@ pub struct Interactivity {
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
-    pub base_style: Box<StyleRefinement>,
+    pub base_style: StyleRefinement,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
@@ -1555,10 +1604,10 @@ impl Interactivity {
             cx,
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
-                    self.base_style = inspector_state.base_style.clone();
+                    self.base_style = (*inspector_state.base_style).clone();
                 } else {
                     *inspector_state = Some(DivInspectorState {
-                        base_style: self.base_style.clone(),
+                        base_style: Box::new(self.base_style.clone()),
                         bounds: Default::default(),
                         content_size: Default::default(),
                     })
@@ -1758,8 +1807,10 @@ impl Interactivity {
                 (((start + len) * scale).round() - (start * scale).round()) / scale
             };
             let scroll_max = size(
-                snapped(bounds.origin.x, padded_content_size.width) - snapped(bounds.origin.x, bounds.size.width),
-                snapped(bounds.origin.y, padded_content_size.height) - snapped(bounds.origin.y, bounds.size.height),
+                snapped(bounds.origin.x, padded_content_size.width)
+                    - snapped(bounds.origin.x, bounds.size.width),
+                snapped(bounds.origin.y, padded_content_size.height)
+                    - snapped(bounds.origin.y, bounds.size.height),
             )
             .map(round_to_two_decimals)
             .max(&Default::default());
@@ -2099,7 +2150,7 @@ impl Interactivity {
                 }
             });
         }
-        let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
+        let drag_cursor_style = self.base_style.mouse_cursor;
 
         let mut drag_listener = mem::take(&mut self.drag_listener);
         let drop_listeners = mem::take(&mut self.drop_listeners);
@@ -2731,7 +2782,12 @@ fn handle_tooltip_mouse_move(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if window.rendered_frame.tooltip_requests.iter().any(Option::is_some) {
+    if window
+        .rendered_frame
+        .tooltip_requests
+        .iter()
+        .any(Option::is_some)
+    {
         LAST_TOOLTIP_SEEN.set(Some(Instant::now()));
     }
 
@@ -3034,6 +3090,10 @@ where
 {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         self.element.extend(elements)
+    }
+
+    fn add_child(&mut self, child: AnyElement) {
+        self.element.add_child(child)
     }
 }
 

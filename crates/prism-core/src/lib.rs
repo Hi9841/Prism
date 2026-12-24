@@ -14,6 +14,7 @@ pub mod host;
 pub mod launch;
 pub mod palette_window;
 pub mod perf;
+pub mod pixels;
 pub mod power;
 pub mod query;
 pub mod runtime;

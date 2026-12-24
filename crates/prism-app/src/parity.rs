@@ -14,6 +14,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Keystroke, Modifiers, Point, Task, Timer,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px,
 };
+use prism_core::pixels::Bitmap;
 use prism_ui::lib::bridge::{self, BackendEvent, BridgeResult, ShellHandle};
 use prism_ui::lib::fixture::{self, Fixture};
 use serde_json::Value;
@@ -144,8 +145,8 @@ impl bridge::Shell for ParityShell {
     }
 }
 
-/// Captures the window's client area as RGBA through PrintWindow.
-fn capture(hwnd: HWND) -> Result<image::RgbaImage, String> {
+/// Captures the window's client area through PrintWindow.
+fn capture(hwnd: HWND) -> Result<Bitmap, String> {
     unsafe {
         let mut rect = Default::default();
         GetWindowRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
@@ -188,13 +189,12 @@ fn capture(hwnd: HWND) -> Result<image::RgbaImage, String> {
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
-        let mut rgba = pixels.ok_or_else(|| "PrintWindow failed".to_string())?;
+        let mut bgra = pixels.ok_or_else(|| "PrintWindow failed".to_string())?;
 
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
-        image::RgbaImage::from_raw(width as u32, height as u32, rgba).ok_or_else(|| "bad capture size".into())
+        Bitmap::new(width as u32, height as u32, bgra).ok_or_else(|| "bad capture size".into())
     }
 }
 
@@ -297,7 +297,8 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             // Let pending frames land.
             Timer::after(Duration::from_millis(120)).await;
             let image = capture(shell.hwnd())?;
-            image.save(out.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
+            let png = image.to_png().ok_or("no PNG encoder")?;
+            std::fs::write(out.join(format!("{name}.png")), png).map_err(|e| e.to_string())?;
         }
         Timer::after(Duration::from_millis(30)).await;
     }

@@ -1,10 +1,11 @@
 use std::{
     alloc::{self, handle_alloc_error},
-    cell::Cell,
+    cell::{Cell, RefCell},
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
-    ptr::{self, NonNull},
+    ptr::NonNull,
     rc::Rc,
+    thread::LocalKey,
 };
 
 struct ArenaElement {
@@ -109,23 +110,46 @@ impl Arena {
         self.current_chunk_index = 0;
     }
 
-    #[inline(always)]
-    pub fn alloc<T>(&mut self, f: impl FnOnce() -> T) -> ArenaBox<T> {
-        #[inline(always)]
-        unsafe fn inner_writer<T, F>(ptr: *mut T, f: F)
-        where
-            F: FnOnce() -> T,
-        {
-            unsafe { ptr::write(ptr, f()) };
+    /// Moves `value` into the arena of this thread.
+    pub fn store<T>(arena: &'static LocalKey<RefCell<Self>>, value: T) -> ArenaBox<T> {
+        /// The place for one element. A panic in here (a `RefCell` that is already borrowed, an element larger than a
+        /// chunk) is a bug in GPUI. It ends the process and does not unwind, so the hundreds of callers need no
+        /// cleanup code for it.
+        #[inline(never)]
+        #[allow(improper_ctypes_definitions)]
+        extern "C" fn place(
+            arena: &'static LocalKey<RefCell<Arena>>,
+            layout: alloc::Layout,
+            drop: unsafe fn(*mut u8),
+        ) -> ArenaBox<u8> {
+            arena.with_borrow_mut(|arena| arena.add(layout, drop))
         }
 
-        unsafe fn drop<T>(ptr: *mut u8) {
-            unsafe { std::ptr::drop_in_place(ptr.cast::<T>()) };
-        }
+        unsafe { place(arena, alloc::Layout::new::<T>(), drop_place::<T>).fill(value) }
+    }
 
-        let layout = alloc::Layout::new::<T>();
+    #[cfg(test)]
+    fn alloc<T>(&mut self, value: impl FnOnce() -> T) -> ArenaBox<T> {
+        let value = value();
+        unsafe {
+            self.add(alloc::Layout::new::<T>(), drop_place::<T>)
+                .fill(value)
+        }
+    }
+
+    /// A place without a value: the caller must `fill` it at once, because `drop` runs on it when the arena clears.
+    fn add(&mut self, layout: alloc::Layout, drop: unsafe fn(*mut u8)) -> ArenaBox<u8> {
+        let ptr = self.reserve(layout);
+        self.elements.push(ArenaElement { value: ptr, drop });
+        ArenaBox {
+            ptr,
+            valid: self.valid.clone(),
+        }
+    }
+
+    fn reserve(&mut self, layout: alloc::Layout) -> *mut u8 {
         let mut current_chunk = &mut self.chunks[self.current_chunk_index];
-        let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
+        if let Some(ptr) = current_chunk.allocate(layout) {
             ptr.as_ptr()
         } else {
             self.current_chunk_index += 1;
@@ -147,24 +171,29 @@ impl Arena {
                     layout.size()
                 );
             }
-        };
-
-        unsafe { inner_writer(ptr.cast(), f) };
-        self.elements.push(ArenaElement {
-            value: ptr,
-            drop: drop::<T>,
-        });
-
-        ArenaBox {
-            ptr: ptr.cast(),
-            valid: self.valid.clone(),
         }
     }
+}
+
+unsafe fn drop_place<T>(ptr: *mut u8) {
+    unsafe { std::ptr::drop_in_place(ptr.cast::<T>()) };
 }
 
 pub struct ArenaBox<T: ?Sized> {
     ptr: *mut T,
     valid: Rc<Cell<bool>>,
+}
+
+impl ArenaBox<u8> {
+    /// Safety: this is a new place for a `T`, which `drop_place::<T>` drops.
+    unsafe fn fill<T>(self, value: T) -> ArenaBox<T> {
+        let ptr = self.ptr.cast::<T>();
+        unsafe { ptr.write(value) };
+        ArenaBox {
+            ptr,
+            valid: self.valid,
+        }
+    }
 }
 
 impl<T: ?Sized> ArenaBox<T> {

@@ -25,7 +25,6 @@ pub mod walk;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -33,7 +32,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
     FOLDERID_Profile, FOLDERID_Videos,
@@ -1154,10 +1152,10 @@ pub(super) fn known_locations() -> Vec<(&'static str, PathBuf, &'static str)> {
 
 const THUMBNAIL_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const THUMBNAIL_SIZE: u32 = 64;
-/// The preview is only 64px, but `image::decode` first allocates a full bitmap
-/// sized by the header. Cap the declared dimensions so a small decompression
-/// bomb (huge width/height in a tiny file) cannot force a large allocation
-/// before the preview is produced. Mirrors the custom-icon decoder.
+/// The preview is only 64px, but some decoders (WebP, interlaced PNG) first
+/// allocate a full bitmap sized by the header. Cap the declared dimensions so a
+/// small decompression bomb (huge width/height in a tiny file) cannot force a
+/// large allocation. Mirrors the custom-icon decoder.
 const THUMBNAIL_MAX_EDGE: u32 = 8_192;
 const THUMBNAIL_MAX_PIXELS: u64 = 16_777_216; // 8_192 * 2_048
 /// Bounds the per-request decode work; callers split longer lists into
@@ -1236,31 +1234,8 @@ fn image_thumbnail(path: &Path, len: u64) -> Option<String> {
     if len > THUMBNAIL_MAX_BYTES {
         return None;
     }
-    // Probe the declared dimensions from the header before decoding: the full
-    // decode allocates a bitmap sized by those dimensions, so reject anything
-    // outside the cap before that allocation happens.
-    let (width, height) = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    if !thumbnail_dimensions_within_limit(width, height) {
-        return None;
-    }
-    let image = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
-    let preview = image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE);
-    let mut bytes = Cursor::new(Vec::new());
-    preview.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
-    Some(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
-    ))
+    let preview = crate::pixels::thumbnail(path, THUMBNAIL_SIZE, thumbnail_dimensions_within_limit)?;
+    Some(crate::shell_icon::png_data_url(&preview.to_png()?))
 }
 
 #[cfg(test)]
@@ -1599,8 +1574,8 @@ mod tests {
     // --- previews ---
 
     fn write_png(path: &Path, size: u32) {
-        image::RgbaImage::from_pixel(size, size, image::Rgba([200, 40, 40, 255]))
-            .save_with_format(path, image::ImageFormat::Png)
+        let red = [40, 40, 200, 255].repeat((size * size) as usize);
+        std::fs::write(path, crate::pixels::Bitmap::new(size, size, red).unwrap().to_png().unwrap())
             .unwrap();
     }
 

@@ -19,3 +19,7 @@ minisign-verify = "0.2"
 semver = "1"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+
+[build-dependencies]
+# Reads the SVG icons at build time; no part of it is in the app.
+usvg = { version = "0.45", default-features = false }
