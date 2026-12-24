@@ -597,7 +597,7 @@ impl PaletteState {
                     PaletteIcon::App { icon, .. } => icon.as_ref(),
                     _ => None,
                 });
-                icon_images::warm(icons, cx);
+                icon_images::warm(icons);
             }
         }
         self.request_visible_thumbnails(cx);

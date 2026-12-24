@@ -1,3 +1,4 @@
+use crate::util::Deferred;
 use crate::{
     AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, Effect, EntityId, EventEmitter,
     FocusHandle, FocusOutEvent, Focusable, Global, KeystrokeObserver, Reservation, SubscriberSet,
@@ -12,7 +13,6 @@ use std::{
     ops,
     sync::Arc,
 };
-use crate::util::Deferred;
 
 use super::{App, AsyncWindowContext, Entity, KeystrokeEvent};
 
@@ -758,6 +758,14 @@ impl<T> AppContext for Context<'_, T> {
         update: impl FnOnce(&mut U, &mut Context<U>) -> R,
     ) -> R {
         self.app.update_entity(handle, update)
+    }
+
+    fn update_weak_entity<U: 'static, R>(
+        &mut self,
+        handle: &WeakEntity<U>,
+        update: impl FnOnce(&mut U, &mut Context<U>) -> R,
+    ) -> Result<R> {
+        self.app.update_weak_entity(handle, update)
     }
 
     fn as_mut<'a, E>(&'a mut self, handle: &Entity<E>) -> Self::Result<super::GpuiBorrow<'a, E>>

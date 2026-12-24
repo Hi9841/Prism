@@ -20,7 +20,7 @@ use crate::components::ui::{
     settings_block, settings_button, settings_note, settings_row, title_tooltip, toggle, truncate, weight,
 };
 use crate::state::app::theme;
-use crate::gfx::{Tween, icon, icon_stroke, r, reduced_motion, zoomed};
+use crate::gfx::{Tween, columns, icon, icon_stroke, r, reduced_motion, zoomed};
 use crate::lib::bridge;
 use crate::lib::types::{
     APP_GROUP_APP_LIMIT, APP_GROUP_LIMIT, AppEntry, AppGroup, PaletteIcon, QUICK_ACCESS_LIMIT, Settings,
@@ -1047,15 +1047,15 @@ fn option_chip(
         .child(paint.tracker)
 }
 
-fn option_grid() -> gpui::Div {
-    div().grid().grid_cols(2).w_full().gap(r(6.))
+fn option_grid(options: impl Iterator<Item = gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    columns(2, r(6.), options.map(IntoElement::into_any_element))
 }
 
 impl SettingsSheet {
     fn keybind_picker(&self, settings: &Settings, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.shortcut_busy;
         div()
-            .child(option_grid().children(prism_vocab::settings::SHORTCUTS.iter().enumerate().map(|(index, option)| {
+            .child(option_grid(prism_vocab::settings::SHORTCUTS.iter().enumerate().map(|(index, option)| {
                 let props = OptionChipProps {
                     label: shortcut_label(option).into(),
                     glyph: None,
@@ -1167,31 +1167,30 @@ impl SettingsSheet {
     }
 
     fn quick_access_picker(&self, settings: &Settings, t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
-        option_grid()
-            .children(QUICK_ACCESS_OPTIONS.iter().enumerate().map(|(index, (kind, label, glyph))| {
-                let active = settings.quick_access.iter().any(|k| k == kind);
-                let disabled = !active && settings.quick_access.len() >= QUICK_ACCESS_LIMIT;
-                let kind = kind.to_string();
-                let app = self.app.clone();
-                let props = OptionChipProps { label: (*label).into(), glyph: Some(*glyph), active, disabled };
-                option_chip(("quick-access-option", index), props, t, window, cx)
-                    .when(disabled, |d| d.tooltip(title_tooltip(format!("Remove a folder first: the limit is {QUICK_ACCESS_LIMIT}"), t.mode)))
-                    .when(!disabled, |d| {
-                        d.on_click(move |_, _, cx| {
-                            let kind = kind.clone();
-                            app.update(cx, |app, cx| {
-                                app.update_settings(cx, |s| {
-                                    if s.quick_access.contains(&kind) {
-                                        s.quick_access.retain(|k| k != &kind);
-                                    } else {
-                                        s.quick_access.push(kind);
-                                    }
-                                })
+        option_grid(QUICK_ACCESS_OPTIONS.iter().enumerate().map(|(index, (kind, label, glyph))| {
+            let active = settings.quick_access.iter().any(|k| k == kind);
+            let disabled = !active && settings.quick_access.len() >= QUICK_ACCESS_LIMIT;
+            let kind = kind.to_string();
+            let app = self.app.clone();
+            let props = OptionChipProps { label: (*label).into(), glyph: Some(*glyph), active, disabled };
+            option_chip(("quick-access-option", index), props, t, window, cx)
+                .when(disabled, |d| d.tooltip(title_tooltip(format!("Remove a folder first: the limit is {QUICK_ACCESS_LIMIT}"), t.mode)))
+                .when(!disabled, |d| {
+                    d.on_click(move |_, _, cx| {
+                        let kind = kind.clone();
+                        app.update(cx, |app, cx| {
+                            app.update_settings(cx, |s| {
+                                if s.quick_access.contains(&kind) {
+                                    s.quick_access.retain(|k| k != &kind);
+                                } else {
+                                    s.quick_access.push(kind);
+                                }
                             })
                         })
                     })
-            }))
-            .into_any_element()
+                })
+        }))
+        .into_any_element()
     }
 
     fn app_groups_picker(&mut self, settings: &Settings, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

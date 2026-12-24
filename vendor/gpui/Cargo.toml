@@ -280,18 +280,6 @@ version = "0.2.2"
 package = "gpui_http_client"
 optional = true
 
-[dependencies.image]
-version = "0.25.1"
-default-features = false
-features = [
-    "bmp",
-    "gif",
-    "ico",
-    "jpeg",
-    "png",
-    "webp",
-]
-
 [dependencies.inventory]
 version = "0.3.19"
 
@@ -303,13 +291,7 @@ version = "0.2"
 
 [dependencies.log]
 version = "0.4.16"
-features = [
-    "kv_unstable_serde",
-    "serde",
-]
-
-[dependencies.lyon]
-version = "1.0"
+features = ["release_max_level_off"]
 
 [dependencies.num_cpus]
 version = "1.13"
@@ -340,10 +322,6 @@ version = "0.6"
 [dependencies.refineable]
 version = "0.2.2"
 package = "gpui_refineable"
-
-[dependencies.resvg]
-version = "0.45.0"
-default-features = false
 
 [dependencies.schemars]
 version = "1.0"
@@ -393,13 +371,18 @@ package = "gpui_sum_tree"
 
 [dependencies.taffy]
 version = "=0.9.0"
+default-features = false
+features = [
+    "std",
+    "taffy_tree",
+    "flexbox",
+    "block_layout",
+    "calc",
+    "content_size",
+]
 
 [dependencies.thiserror]
 version = "2.0.12"
-
-[dependencies.usvg]
-version = "0.45.0"
-default-features = false
 
 [dependencies.util_macros]
 version = "0.2.2"
@@ -432,10 +415,6 @@ version = "0.11"
 version = "0.2.2"
 features = ["test-support"]
 package = "gpui_http_client"
-
-[dev-dependencies.lyon]
-version = "1.0"
-features = ["extra"]
 
 [dev-dependencies.pretty_assertions]
 version = "1.3.0"

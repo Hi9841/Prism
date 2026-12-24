@@ -4,14 +4,10 @@
 //! Start glyphs are rendered by Prism's own native overlay; this module never
 //! reads from or writes to third-party shell-provider settings.
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use image::codecs::png::PngDecoder;
-use image::imageops::{overlay, FilterType};
-use image::{DynamicImage, ImageDecoder, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::System::Registry::{
@@ -21,6 +17,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
+use crate::pixels::Bitmap;
 use crate::win32::{registry, WriteError};
 
 const EXPLORER_ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -314,30 +311,37 @@ fn overlay_icon(settings: &IconSettings,
     Ok(Some(crate::taskbar_icon_overlay::OverlayIcon { pixels }))
 }
 
-fn prepare_icon(bytes: &[u8]) -> Result<(Vec<u8>, RgbaImage), String> {
+fn prepare_icon(bytes: &[u8]) -> Result<(Vec<u8>, Bitmap), String> {
     let source = decode_png(bytes)?;
-    let scale = (PREVIEW_EDGE as f32 / source.width().max(source.height()) as f32).min(1.0);
-    let width = ((source.width() as f32 * scale).round() as u32).max(1);
-    let height = ((source.height() as f32 * scale).round() as u32).max(1);
-    let resized = image::imageops::resize(&source, width, height, FilterType::Lanczos3);
-    let mut preview = RgbaImage::new(PREVIEW_EDGE, PREVIEW_EDGE);
-    overlay(
-        &mut preview,
-        &resized,
-        i64::from((PREVIEW_EDGE - width) / 2),
-        i64::from((PREVIEW_EDGE - height) / 2),
-    );
-    let encoded = encode_png(&preview)?;
+    let scale = (PREVIEW_EDGE as f32 / source.width.max(source.height) as f32).min(1.0);
+    let width = ((source.width as f32 * scale).round() as u32).max(1);
+    let height = ((source.height as f32 * scale).round() as u32).max(1);
+    let same_size = (width, height) == (source.width, source.height);
+    let icon = if same_size { Some(source) } else { source.resize(width, height) };
+    let preview = icon.and_then(|icon| centered(&icon)).ok_or("The selected PNG could not be scaled")?;
+    let encoded = preview.to_png().ok_or("encode taskbar icon")?;
     Ok((encoded, preview))
 }
 
-fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
+/// `icon` in the center of a transparent square of `PREVIEW_EDGE` pixels, which it fits in.
+fn centered(icon: &Bitmap) -> Option<Bitmap> {
+    let edge = PREVIEW_EDGE as usize;
+    let (width, height) = (icon.width as usize, icon.height as usize);
+    let (left, top) = ((edge - width) / 2, (edge - height) / 2);
+    let mut bgra = vec![0; edge * edge * 4];
+    for (row, pixels) in icon.bgra.chunks_exact(width * 4).enumerate() {
+        let start = ((top + row) * edge + left) * 4;
+        bgra[start..start + width * 4].copy_from_slice(pixels);
+    }
+    Bitmap::new(PREVIEW_EDGE, PREVIEW_EDGE, bgra)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Bitmap, String> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
         return Err("Choose a PNG smaller than 2 MB".to_string());
     }
-    let decoder = PngDecoder::new(Cursor::new(bytes))
-        .map_err(|_| "The selected file is not a valid PNG".to_string())?;
-    let (width, height) = decoder.dimensions();
+    // Check the size in the header before the decoder makes memory for the pixels.
+    let (width, height) = png_size(bytes).ok_or("The selected file is not a valid PNG")?;
     if width == 0
         || height == 0
         || width > MAX_ICON_EDGE
@@ -346,17 +350,15 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
     {
         return Err("Choose a PNG no larger than 4096 x 4096 pixels".to_string());
     }
-    DynamicImage::from_decoder(decoder)
-        .map_err(|_| "The selected PNG could not be decoded".to_string())
-        .map(|image| image.to_rgba8())
+    crate::pixels::decode(bytes).ok_or_else(|| "The selected PNG could not be decoded".to_string())
 }
 
-fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut output = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image.clone())
-        .write_to(&mut output, ImageFormat::Png)
-        .map_err(|error| format!("encode taskbar icon: {error}"))?;
-    Ok(output.into_inner())
+/// The width and height in the header of a PNG file.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")?;
+    let (width, rest) = header.split_first_chunk()?;
+    let (height, _) = rest.split_first_chunk()?;
+    Some((u32::from_be_bytes(*width), u32::from_be_bytes(*height)))
 }
 
 fn read_icon_settings() -> Result<IconSettings, String> {

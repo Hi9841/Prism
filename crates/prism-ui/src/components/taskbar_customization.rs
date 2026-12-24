@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use gpui::{
-    AnyElement, App, Context, Entity, Image, ParentElement, PathPromptOptions, Render, SharedString, Styled, Window, div,
+    AnyElement, App, Context, Entity, ParentElement, PathPromptOptions, Render, RenderImage, SharedString, Styled, Window, div,
     img, prelude::*, relative,
 };
 
@@ -16,7 +16,7 @@ use crate::components::ui::{
     settings_row, shadow_sm, title_tooltip, toggle, weight,
 };
 use crate::state::app::theme;
-use crate::gfx::{icon, png_image, r, zoomed};
+use crate::gfx::{columns, file_image, icon, r, zoomed};
 use crate::lib::bridge::{self, TaskbarSettings};
 use crate::state::app::{AppState, ToastKind, app_state};
 use crate::theme::{Rgba, TRANSPARENT, Theme, fade, hsla};
@@ -35,7 +35,7 @@ pub struct TaskbarCustomization {
     app: Entity<AppState>,
     settings: Option<TaskbarSettings>,
     busy: Option<BusyControl>,
-    custom_images: Vec<(String, Arc<Image>)>,
+    custom_images: Vec<(String, Arc<RenderImage>)>,
 }
 
 impl TaskbarCustomization {
@@ -51,7 +51,7 @@ impl TaskbarCustomization {
             .iter()
             .filter_map(|icon| {
                 let bytes = base64::engine::general_purpose::STANDARD.decode(&icon.preview).ok()?;
-                Some((icon.id.clone(), png_image(bytes)))
+                Some((icon.id.clone(), file_image(&bytes)?))
             })
             .collect();
         self.settings = Some(settings);
@@ -204,7 +204,7 @@ fn icon_tile(
         .w_full()
         .min_w_0()
         .items_center()
-        // `grid` with auto rows: content taller than the box overflows at the bottom, and
+        // Content taller than the box overflows at the bottom, and
         // the rows do not shrink: the 24px icon box gets `flex_shrink_0` (the label cannot
         // shrink below its line).
         .justify_start()
@@ -224,17 +224,9 @@ fn icon_tile(
 }
 
 fn windows_glyph(t: &Theme) -> AnyElement {
-    let square = || div().bg(hsla(t.fg_tertiary));
-    div()
-        .grid()
-        .grid_cols(2)
-        .size(r(16.))
-        .gap(r(1.5))
-        .child(square())
-        .child(square())
-        .child(square())
-        .child(square())
-        .into_any_element()
+    let square = || div().flex_1().bg(hsla(t.fg_tertiary));
+    let row = || div().flex().flex_1().gap(r(1.5)).child(square()).child(square());
+    div().flex().flex_col().size(r(16.)).gap(r(1.5)).child(row()).child(row()).into_any_element()
 }
 
 impl Render for TaskbarCustomization {
@@ -323,7 +315,7 @@ impl Render for TaskbarCustomization {
         let options = BUILTIN_START_ICONS.into_iter().zip(["System", "Gem", "Diamond"]);
         // The tiles dim while a change is applied, as the other taskbar controls do.
         let dim = transition::number(&"start-icons".into(), "opacity", if busy { 0.45 } else { 1.0 }, Timing::tw(150), window, cx);
-        let mut tiles = div().grid().grid_cols(4).w_full().gap(r(6.)).opacity(dim);
+        let mut tiles = Vec::new();
         for (index, (value, label)) in options.enumerate() {
             let selected = settings.start_icon == value;
             let value = value.to_string();
@@ -344,7 +336,7 @@ impl Render for TaskbarCustomization {
                 }
             };
             let (tile, _) = icon_tile(("start-icon", index), selected, busy, &t, window, cx);
-            tiles = tiles.child(
+            tiles.push(
                 tile
                     .tooltip(title_tooltip(label, t.mode))
                     .when(!busy, |d| {
@@ -353,16 +345,18 @@ impl Render for TaskbarCustomization {
                         }))
                     })
                     .child(div().flex().flex_shrink_0().size(r(24.)).items_center().justify_center().child(glyph))
-                    .child(label),
+                    .child(label)
+                    .into_any_element(),
             );
         }
         let (tile, glyph) = icon_tile("start-icon-custom", false, busy, &t, window, cx);
-        tiles = tiles.child(
+        tiles.push(
             tile
                 .tooltip(title_tooltip("Add custom PNG", t.mode))
                 .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.choose_icon(cx))))
                 .child(div().flex().flex_shrink_0().size(r(24.)).items_center().justify_center().child(icon("image-up", 16., glyph)))
-                .child("Add PNG"),
+                .child("Add PNG")
+                .into_any_element(),
         );
         for (index, (id, image)) in self.custom_images.iter().enumerate() {
             let selected = settings.start_icon == "custom" && settings.selected_custom_icon.as_deref() == Some(id.as_str());
@@ -373,7 +367,7 @@ impl Render for TaskbarCustomization {
             let remove_key = gpui::ElementId::Name(format!("custom-icon-remove-{id}").into());
             let remove = transition::hover_paint(&remove_key, (t.fg_tertiary, t.danger), (t.bg_raised, t.bg_raised), Timing::PRESS, window, cx);
             let remove_button = transition::press(div().id(remove_key.clone()), &remove_key, !busy, window, cx);
-            tiles = tiles.child(
+            tiles.push(
                 div()
                     .relative()
                     .h(r(48.))
@@ -414,7 +408,8 @@ impl Render for TaskbarCustomization {
                             })
                             .child(icon("x", 11., remove.text))
                             .child(remove.tracker),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -430,7 +425,7 @@ impl Render for TaskbarCustomization {
             .child(settings_block(
                 "Start button icon",
                 Some("Recommended: 96 x 96 PNG with a transparent background"),
-                tiles,
+                columns(4, r(6.), tiles).opacity(dim),
                 &t,
             ))
             .into_any_element()

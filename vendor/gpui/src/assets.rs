@@ -1,7 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
-use smallvec::SmallVec;
-
-use image::{Delay, Frame};
+use crate::{DevicePixels, Result, SharedString, Size, size};
 use std::{
     borrow::Cow,
     fmt,
@@ -38,13 +35,12 @@ pub(crate) struct RenderImageParams {
     pub(crate) frame_index: usize,
 }
 
-/// A cached and processed image, in BGRA format
+/// The pixels of an image that is ready to paint: BGRA, 8 bits a channel, with straight alpha.
 pub struct RenderImage {
     /// The ID associated with this image
     pub id: ImageId,
-    /// The scale factor of this image on render.
-    pub(crate) scale_factor: f32,
-    data: SmallVec<[Frame; 1]>,
+    size: Size<DevicePixels>,
+    bgra: Vec<u8>,
 }
 
 impl PartialEq for RenderImage {
@@ -56,44 +52,31 @@ impl PartialEq for RenderImage {
 impl Eq for RenderImage {}
 
 impl RenderImage {
-    /// Create a new image from the given data.
-    pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
+    /// Create a new image from its pixels; `None` when `bgra` does not hold `width` x `height` of them.
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-        Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
-            scale_factor: 1.0,
-            data: data.into(),
-        }
+        (width > 0 && height > 0 && bgra.len() as u64 == u64::from(width) * u64::from(height) * 4)
+            .then(|| Self {
+                id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+                size: size(width.into(), height.into()),
+                bgra,
+            })
     }
 
-    /// Convert this image into a byte slice.
+    /// Convert this image into a byte slice. An image has one frame.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.buffer().as_raw().as_slice())
+        (frame_index == 0).then_some(&self.bgra)
     }
 
     /// Get the size of this image, in pixels.
-    pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        let (width, height) = self.data[frame_index].buffer().dimensions();
-        size(width.into(), height.into())
-    }
-
-    /// Get the size of this image, in pixels for display, adjusted for the scale factor.
-    pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        self.size(frame_index)
-            .map(|v| (v.0 as f32 / self.scale_factor).into())
-    }
-
-    /// Get the delay of this frame from the previous
-    pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data[frame_index].delay()
+    pub fn size(&self, _frame_index: usize) -> Size<DevicePixels> {
+        self.size
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        1
     }
 }
 

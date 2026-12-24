@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::{App, RenderImage, Window};
 use prism_core::icons::{Icon, IconFile};
 
-use crate::gfx::{data_url_image, png_image};
+use crate::gfx::{data_url_image, file_image};
 
 /// Decoded icons that stay: 4 to 16 KB each, and as much of a texture. More
 /// than one frame draws (the rows in view, and those within half a view of it).
@@ -32,19 +32,19 @@ thread_local! {
     static IMAGES: RefCell<IconImages> = RefCell::default();
 }
 
-fn decode(file: IconFile, cx: &App) -> Option<Arc<RenderImage>> {
-    file.read().and_then(|png| png_image(png).to_image_data(cx.svg_renderer()).ok())
+fn decode(file: IconFile) -> Option<Arc<RenderImage>> {
+    file.read().and_then(|png| file_image(&png))
 }
 
 /// Reads the icons of rows that will show, so that the first frame of an
 /// opening does not wait for the disk.
-pub fn warm<'a>(icons: impl Iterator<Item = &'a Icon>, cx: &App) {
+pub fn warm<'a>(icons: impl Iterator<Item = &'a Icon>) {
     IMAGES.with_borrow_mut(|images| {
         for icon in icons {
             let Icon::File(file) = icon else { continue };
             if images.entries.len() < LIMIT && !images.entries.contains_key(file) {
                 images.clock += 1;
-                let entry = Entry { image: decode(*file, cx), used: images.clock };
+                let entry = Entry { image: decode(*file), used: images.clock };
                 images.entries.insert(*file, entry);
             }
         }
@@ -64,7 +64,7 @@ pub fn icon_image(icon: &Icon, window: &mut Window, cx: &App) -> Option<Arc<Rend
             entry.used = used;
             return entry.image.clone();
         }
-        let image = decode(file, cx);
+        let image = decode(file);
         if images.entries.len() >= LIMIT
             && let Some(oldest) = images.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(file, _)| *file)
             && let Some(Entry { image: Some(image), .. }) = images.entries.remove(&oldest)
