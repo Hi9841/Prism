@@ -1488,6 +1488,98 @@ mod tests {
         assert_eq!(store.live_count(slot), 2);
     }
 
+    /// F6. A damaged base of a walk volume: the check fails, `rebuild` walks, the
+    /// names are the same, and the damaged base stays.
+    #[test]
+    fn f6_a_rebuild_repairs_a_volume_with_no_journal() {
+        let root = data_dir("f6-volume").canonicalize().unwrap();
+        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        for folder in ["one", "two"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            (0..40).for_each(|n| std::fs::write(root.join(folder).join(format!("{folder}-{n}.txt")), "").unwrap());
+        }
+        let ctl = VolumeCtl {
+            volume_id: "vol-usb".into(),
+            mount_text: mount_text(&root),
+            mount: root.clone(),
+            ntfs: false,
+            stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
+            shared: RunShared::new(),
+        };
+        let data = data_dir("f6-data");
+        let index = start(&data);
+        let walk = |index: &FileIndex| {
+            index.walk_into_store(&ctl, index.volume_meta(&ctl, VolumeBackend::Walk, 0), true, false)
+        };
+        assert!(matches!(walk(&index), Ok(Walked::Replaced(_))));
+        index.save_snapshot("test", false);
+        let good = index.store().paths_below("");
+        drop(index);
+        let path = store::active_snapshot_path(&data).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // One bit that keeps the number of entries and changes a path.
+        let damaged = (40..bytes.len()).step_by(29).find(|&at| {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let Ok(store) = FileStore::load_fast(&path) else { return false };
+            let paths = store.paths_below("");
+            paths.len() == good.len() && paths != good
+        });
+        assert!(damaged.is_some(), "a place to damage");
+        let index = start(&data);
+        assert!(FileStore::verify_snapshot(&path).is_err(), "the check finds it");
+        // `rebuild` starts the walk thread again, which does this:
+        let walked = walk(&index);
+        println!("walk: {}", if matches!(walked, Ok(Walked::Same)) { "Same" } else { "other" });
+        let after = index.store().paths_below("");
+        index.store().save_and_map_in(&data).expect("a full save");
+        let next = store::active_snapshot_path(&data).unwrap();
+        println!("check after the next full save: {:?}", FileStore::verify_snapshot(&next));
+        assert!(after == good, "the damaged base stays");
+    }
+
+    /// F7. A save that fails is due again at once, and it writes everything.
+    #[test]
+    fn f7_a_save_that_fails_waits_before_the_next_try() {
+        let dir = data_dir("f7");
+        let index = start(&dir);
+        let meta = VolumeMeta {
+            volume_id: "v".into(),
+            mount_path: "C:\\".into(),
+            root_record: 5,
+            backend: VolumeBackend::Journal,
+            journal_id: 1,
+            next_usn: 1,
+            exclusions: 0,
+        };
+        let store = index.store();
+        let files: Vec<FsNode> = (100..5_000).map(|n| node(n, 5, &format!("file-{n}.txt"), false, false)).collect();
+        let slot = store.replace_volume(meta, files);
+        index.save_snapshot("test", false);
+        // From now on no new snapshot can be published (the disk is full, or the
+        // pointer is read-only).
+        let pointer = dir.join(SNAPSHOT_CURRENT_FILE);
+        std::fs::remove_file(&pointer).unwrap();
+        std::fs::create_dir(&pointer).unwrap();
+        // This save asks for a new snapshot: the log is gone.
+        store.apply(slot, &[FsChange::Remove { record: 100, seq: 1 }]);
+        index.save_snapshot("log", false);
+        let files = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path());
+        let log = files.into_iter().find(|path| path.extension().is_some_and(|kind| kind == "log"));
+        std::fs::remove_file(log.expect("the log")).unwrap();
+        store.apply(slot, &[FsChange::Remove { record: 101, seq: 1 }]);
+        let Some(old) = Instant::now().checked_sub(SAVE_INTERVAL) else { return };
+        *index.core.last_save.lock().unwrap() = old;
+        let mut tries = 0;
+        while tries < 5 && index.snapshot_due() {
+            index.save_snapshot("timer", false);
+            tries += 1;
+        }
+        assert!(tries < 2, "{tries} full writes one after the other: only the 15 s of the loop are between them");
+    }
+
     #[test]
     fn a_walk_of_a_slow_or_broken_volume_rests_longer() {
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
