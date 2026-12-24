@@ -84,41 +84,66 @@ pub fn ranked_rows(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<CandidateEntry> {
     let text = file_words(query);
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let IndexCandidates { entries, typos } =
-        store.candidates(&NameQuery::new(&text, &tokens), limit, true, is_cancelled);
-    let mut rows = entries;
-    rows.extend(typos.into_iter().map(|(entry, _)| entry));
-    rows.sort_by(result_order);
-    let mut kept: Vec<CandidateEntry> = Vec::with_capacity(limit.min(rows.len()));
-    for row in rows {
-        // A file that was deleted and made again can have two entries for a moment.
-        let same = |other: &CandidateEntry| {
-            other.display_path.len() == row.display_path.len()
-                && other.display_path.eq_ignore_ascii_case(&row.display_path)
-        };
-        if kept.len() < limit && !kept.iter().any(same) {
-            kept.push(row);
-        }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let query = NameQuery::new(&text, &words);
+    let mut rows = distinct_rows(store, &query, limit, is_cancelled);
+    // What a build left can fill the page before its programs come.
+    if rows.len() == limit && rows.iter().any(|row| matches!(built(row), Some((_, false)))) {
+        rows = distinct_rows(store, &query, limit * 4, is_cancelled);
     }
-    programs_first(&mut kept);
-    kept
+    programs_first(&mut rows);
+    rows.truncate(limit);
+    rows
+}
+
+/// The best `wanted` rows, each path once: a file that was deleted and made
+/// again can have two entries for a moment. Fewer rows mean that there are no
+/// more, which the palette takes as the end of the list.
+fn distinct_rows(
+    store: &FileStore,
+    query: &NameQuery<'_>,
+    wanted: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<CandidateEntry> {
+    let mut asked = wanted;
+    loop {
+        let IndexCandidates { entries: mut rows, typos } = store.candidates(query, asked, true, is_cancelled);
+        rows.extend(typos.into_iter().map(|(row, _)| row));
+        let are_all = rows.len() < asked;
+        rows.sort_by(result_order);
+        let mut distinct: Vec<CandidateEntry> = Vec::with_capacity(wanted.min(rows.len()));
+        for row in rows {
+            let same = |other: &CandidateEntry| {
+                other.display_path.len() == row.display_path.len()
+                    && other.display_path.eq_ignore_ascii_case(&row.display_path)
+            };
+            if distinct.len() < wanted && !distinct.iter().any(same) {
+                distinct.push(row);
+            }
+        }
+        if distinct.len() == wanted || are_all {
+            return distinct;
+        }
+        asked += wanted;
+    }
 }
 
 const PROGRAM_EXTENSIONS: &[&str] = &["exe", "lnk", "msi", "bat", "cmd", "ps1"];
 /// What a build leaves beside a program.
 const BY_PRODUCT_EXTENSIONS: &[&str] = &["d", "pdb", "rlib", "obj", "lib", "exp", "ilk"];
 
+/// For a program or a by-product: the name without the extension, and whether it
+/// is a program.
+fn built(row: &CandidateEntry) -> Option<(&str, bool)> {
+    let (name, extension) = row.lower_name.rsplit_once('.')?;
+    let is_program = PROGRAM_EXTENSIONS.contains(&extension);
+    (is_program || BY_PRODUCT_EXTENSIONS.contains(&extension)).then_some((name, is_program))
+}
+
 /// Puts "tool.exe" before the shorter name "tool.d". Only programs and
 /// by-products with one name but for the extension change places, and only with
 /// each other: every other row stays where it is.
 fn programs_first(rows: &mut [CandidateEntry]) {
-    /// The name without the extension, and whether it is a program.
-    fn built(row: &CandidateEntry) -> Option<(&str, bool)> {
-        let (name, extension) = row.lower_name.rsplit_once('.')?;
-        let is_program = PROGRAM_EXTENSIONS.contains(&extension);
-        (is_program || BY_PRODUCT_EXTENSIONS.contains(&extension)).then_some((name, is_program))
-    }
     for at in 0..rows.len() {
         let Some((name, false)) = built(&rows[at]) else { continue };
         let places: Vec<usize> = (at..rows.len())
@@ -797,6 +822,7 @@ fn path_entry(path: &Path) -> Option<FileEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::store::{FsNode, VolumeBackend, VolumeMeta};
 
     #[test]
     fn target_score_matches_unicode_by_char_not_utf8_bytes() {
@@ -876,6 +902,56 @@ mod tests {
             [("tool.rs", 9_500), ("tool.exe", 9_500)],
         ] {
             assert_eq!(order(&names), names.map(|(name, _)| name));
+        }
+    }
+
+    #[test]
+    fn a_page_is_full_while_there_are_more_rows() {
+        let folder = |record, name: String| FsNode {
+            record,
+            seq: 1,
+            parent_record: 5,
+            name,
+            is_dir: true,
+            excluded: false,
+            link: false,
+        };
+        let file = |record, parent_record, name: &str| FsNode {
+            parent_record,
+            is_dir: false,
+            ..folder(record, name.to_owned())
+        };
+        let mut nodes = Vec::new();
+        for at in 0..50 {
+            nodes.push(folder(100 + at, format!("folder-{at}")));
+            nodes.push(file(200 + at, 100 + at, "tool.d"));
+            // The same file with two records.
+            nodes.extend([file(300 + at, 100 + at, "notes.txt"), file(400 + at, 100 + at, "notes.txt")]);
+        }
+        nodes.push(file(500, 100, "tool.exe"));
+        let store = FileStore::new();
+        store.replace_volume(
+            VolumeMeta {
+                volume_id: "c".into(),
+                mount_path: "C:\\".into(),
+                root_record: 5,
+                backend: VolumeBackend::Journal,
+                journal_id: 1,
+                next_usn: 1,
+                exclusions: 0,
+            },
+            nodes,
+        );
+        let page = |query: &str, limit| ranked_rows(&store, query, limit, &|| false);
+        for (limit, rows) in [(1, 1), (30, 30), (49, 49), (50, 50), (60, 50)] {
+            let paths: std::collections::HashSet<String> =
+                page("notes", limit).into_iter().map(|row| row.display_path).collect();
+            assert_eq!(paths.len(), rows, "different files on a page of {limit}");
+        }
+        // The program comes first, though 50 shorter names are before it.
+        for query in ["tool", "too"] {
+            let rows = page(query, 30);
+            assert_eq!((rows.len(), rows[0].lower_name.as_str()), (30, "tool.exe"), "{query}");
         }
     }
 
