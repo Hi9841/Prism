@@ -28,8 +28,8 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use super::store::{
-    Base, Buf, ExactNames, NamePool, Packed, RankBits, RecordMap, Symbols, VolumeBackend, VolumeMeta,
-    LEN_BUCKETS, MAX_KINDS, SEQ_BITS, SYMBOL_BYTES,
+    Base, Buf, ExactNames, NamePool, Packed, RankBits, RecordMap, Small, Symbols, VolumeBackend, VolumeMeta,
+    LEN_BUCKETS, MAX_KINDS, SYMBOL_BYTES,
 };
 
 const MAGIC: &[u8; 8] = b"PRISMIDX";
@@ -39,7 +39,7 @@ const MAX_VOLUMES: u32 = 256;
 const WRITE_BUFFER_BYTES: usize = 1 << 18;
 
 /// The arrays of a base, in file order.
-fn sections(base: &Base) -> [&[u8]; 16] {
+fn sections(base: &Base) -> [&[u8]; 18] {
     [
         base.names.blocks.as_bytes(),
         base.names.data.as_bytes(),
@@ -54,7 +54,9 @@ fn sections(base: &Base) -> [&[u8]; 16] {
         base.first_entries.as_bytes(),
         base.parents.bytes.as_bytes(),
         base.kinds.bytes.as_bytes(),
-        base.seqs.bytes.as_bytes(),
+        base.seqs.packed.bytes.as_bytes(),
+        base.seqs.large_at.as_bytes(),
+        base.seqs.large.as_bytes(),
         base.records.pages.as_bytes(),
         base.records.entries.bytes.as_bytes(),
     ]
@@ -93,6 +95,7 @@ fn put_counts(out: &mut Vec<u8>, base: &Base) {
         base.parents.len(),
         base.parents.width() as usize,
         base.kinds.width() as usize,
+        base.seqs.packed.width() as usize,
         base.records.entries.len(),
         base.records.entries.width() as usize,
         base.flags.len(),
@@ -305,7 +308,8 @@ fn read_v7(mmap: &Arc<Mmap>, check: bool) -> Result<Snapshot, String> {
 
 fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: bool) -> Result<Base, String> {
     let (names, trained_on) = (table.size()?, table.u32()?);
-    let (entries, parent_width, kind_width) = (table.size()?, table.u32()?, table.u32()?);
+    let (entries, parent_width) = (table.size()?, table.u32()?);
+    let (kind_width, seq_width) = (table.u32()?, table.u32()?);
     let (records, record_width) = (table.size()?, table.u32()?);
     let kinds = table.size()?;
     if kinds > MAX_KINDS {
@@ -338,7 +342,10 @@ fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: bool) 
         parents: Packed::new(sections.next()?, parent_width, entries)?,
         kinds: Packed::new(sections.next()?, kind_width, entries)?,
         flags,
-        seqs: Packed::new(sections.next()?, SEQ_BITS, entries)?,
+        seqs: {
+            let packed = Packed::new(sections.next()?, seq_width, entries)?;
+            Small::new(packed, sections.next()?, sections.next()?)?
+        },
         records: {
             let pages = sections.next()?;
             RecordMap::new(pages, Packed::new(sections.next()?, record_width, records)?)?

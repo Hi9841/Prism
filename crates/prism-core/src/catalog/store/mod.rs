@@ -16,8 +16,8 @@
 //! - A folder rename or move changes one entry; its children keep their parent
 //!   number. Their places (depth and path length) come from the parent chain
 //!   on demand, and the next new base has their penalties.
-//! - An excluded folder is stored (the journal reader needs to find it) but
-//!   never shown and never gets children.
+//! - An excluded folder is stored and a search finds it by name (with the
+//!   penalty of noise), but it never gets children.
 
 mod base;
 mod buf;
@@ -29,14 +29,15 @@ mod names;
 pub mod persist;
 mod search;
 mod segment;
+mod upkeep;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub(super) use self::base::{build_base, Base, Source, Texts, MAX_KINDS, SEQ_BITS};
-pub(super) use self::buf::{Buf, Packed, Plain, RankBits, RecordMap};
+pub(super) use self::base::{build_base, Base, Source, Texts, MAX_KINDS};
+pub(super) use self::buf::{Buf, Packed, Plain, RankBits, RecordMap, Small};
 pub(super) use self::exact::ExactNames;
 pub(super) use self::names::{NamePool, Symbols, SYMBOL_BYTES};
 use self::persist::OnDisk;
@@ -44,6 +45,7 @@ pub use self::persist::{active_snapshot_path, has_snapshot_in, SNAPSHOT_CURRENT_
 pub use self::search::{IndexCandidates, NameQuery};
 use self::search::{Closeness, Hit};
 use self::segment::Segment;
+pub use self::upkeep::{FolderAt, ListChange, RecordState};
 
 const MAX_SCAN_THREADS: usize = 8;
 const MIN_ROWS_PER_THREAD: usize = 100_000;

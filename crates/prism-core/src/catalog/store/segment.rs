@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-use super::base::{build_base, Base, Source, Texts, SEQ_MASK};
+use super::base::{build_base, Base, Source, Texts};
 use super::delta::{Delta, Entry, IdMap, AS_BASE, LOWERCASE};
 use super::log;
 use super::names::{by_len, NameReader, Symbols};
@@ -187,7 +187,7 @@ impl Segment {
     }
 
     #[inline]
-    fn seq_of(&self, entry: usize) -> u16 {
+    pub(super) fn seq_of(&self, entry: usize) -> u16 {
         self.overlay(entry).map_or_else(|| self.base.seq_of(entry), |state| state.seq)
     }
 
@@ -212,6 +212,18 @@ impl Segment {
         }
     }
 
+    pub(super) fn exact_name(&self, entry: usize) -> String {
+        let (name, mut exact) = (self.name_of(entry), String::new());
+        self.push_exact(entry, name, self.names().text(name as usize), &mut exact);
+        exact
+    }
+
+    /// The number of a lowercase name, if an entry has or had it.
+    pub(super) fn find_name(&self, lower: &str) -> Option<u32> {
+        let added = || self.delta.names.find(lower).map(|added| self.base_names() as u32 + added);
+        self.base.names.find(lower).or_else(added)
+    }
+
     /// The length of the exact name of an entry.
     fn exact_len(&self, entry: usize) -> usize {
         match self.overlay(entry).map_or(AS_BASE, |state| state.exact) {
@@ -225,7 +237,7 @@ impl Segment {
         }
     }
 
-    fn entry_of(&self, record: u64) -> Option<u32> {
+    pub(super) fn entry_of(&self, record: u64) -> Option<u32> {
         if record >= MAX_RECORD {
             return None;
         }
@@ -423,14 +435,10 @@ impl Segment {
         match change {
             FsChange::Upsert(node) => self.upsert(node),
             FsChange::Remove { record, seq } => match self.entry_of(*record) {
-                Some(entry) if self.is_seq(entry, *seq) => self.kill(entry),
+                Some(entry) if self.seq_of(entry as usize) == *seq => self.kill(entry),
                 _ => false,
             },
         }
-    }
-
-    fn is_seq(&self, entry: u32, seq: u16) -> bool {
-        self.seq_of(entry as usize) == seq & SEQ_MASK
     }
 
     fn upsert(&mut self, node: &FsNode) -> bool {
@@ -444,7 +452,7 @@ impl Segment {
         };
         match existing {
             Some(entry)
-                if self.is_seq(entry, node.seq)
+                if self.seq_of(entry as usize) == node.seq
                     && (self.flags_of(entry as usize) & FLAG_DIRECTORY != 0) == node.is_dir =>
             {
                 self.update_in_place(entry, node, parent)
@@ -462,7 +470,7 @@ impl Segment {
         let (name, exact) = self.intern(&node.name, &lower)?;
         let flags = self.flags_for(node, parent, &lower);
         let link = self.link(name, index);
-        self.delta.entries.push(Entry { parent, name, exact, link, flags, seq: node.seq & SEQ_MASK });
+        self.delta.entries.push(Entry { parent, name, exact, link, flags, seq: node.seq });
         self.delta.records.insert(node.record as u32, index);
         Some(())
     }

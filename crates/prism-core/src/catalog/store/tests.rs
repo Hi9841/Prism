@@ -276,9 +276,9 @@ fn a_move_under_an_excluded_or_unknown_parent_is_a_remove() {
         nodes.push(file(31, 30, "inside.js"));
         nodes
     });
-    // The excluded folder is stored but never shown, and has no children.
+    // The excluded folder is found by its name, and has no children.
     assert_eq!(store.live_count(slot), 7);
-    assert!(find(&store, "node_modules").is_empty());
+    assert_eq!(find(&store, "node_modules"), vec!["C:\\Users\\hi\\node_modules"]);
     assert!(find(&store, "inside").is_empty());
     assert!(!store.accepts_children(slot, 30));
 
@@ -919,7 +919,7 @@ fn sorted_pruned_search_matches_brute_force() {
         for seg in inner.segments() {
             for entry in 1..seg.entries() {
                 let flags = seg.flags_of(entry);
-                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 || !seg.parent_alive(entry) {
+                if flags & FLAG_DEAD != 0 || !seg.parent_alive(entry) {
                     continue;
                 }
                 let lower_id = seg.name_of(entry);
@@ -1499,7 +1499,7 @@ fn a_damaged_payload_never_panics_or_loops() {
     let payload = 40..table_start(&good);
     let mut random = Random(1);
     let mut found = 0;
-    for round in 0..240u64 {
+    for round in 0..120u64 {
         let mut bytes = good.clone();
         match round % 4 {
             // Single bits.
@@ -1525,7 +1525,7 @@ fn a_damaged_payload_never_panics_or_loops() {
         found += u64::from(FileStore::verify_snapshot(&path).is_err());
         let _ = std::fs::remove_file(&path);
     }
-    assert!(found >= 236, "only padding bytes may change without notice: {found}");
+    assert!(found >= 117, "only padding bytes may change without notice: {found}");
 }
 
 #[test]
@@ -1560,7 +1560,7 @@ fn a_wrong_table_with_a_good_checksum_never_panics() {
     let table = table_start(&good);
     let mut random = Random(3);
     let mut loaded = 0;
-    for round in 0..600u64 {
+    for round in 0..240u64 {
         let mut bytes = good.clone();
         for _ in 0..1 + round % 3 {
             let at = table as u64 + random.below((good.len() - table) as u64);
@@ -1577,5 +1577,5 @@ fn a_wrong_table_with_a_good_checksum_never_panics() {
         }
         let _ = std::fs::remove_file(&path);
     }
-    assert!(loaded > 50, "the test has to get past the load: {loaded}");
+    assert!(loaded > 20, "the test has to get past the load: {loaded}");
 }

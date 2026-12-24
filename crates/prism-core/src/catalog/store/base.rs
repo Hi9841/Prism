@@ -4,7 +4,7 @@
 //! as a search ranks them (score, then place, then age). So an entry stores no
 //! name, and a name stores no list. Entry 0 is the volume root, with no name.
 
-use super::buf::{width_for, Buf, Packed, PackedWriter, Plain, RankBits, RankBitsWriter, RecordMap, RecordWriter};
+use super::buf::{width_for, Buf, Packed, PackedWriter, Plain, RankBits, RankBitsWriter, RecordMap, RecordWriter, Small};
 use super::exact::{ExactNames, ExactWriter};
 use super::names::{by_len, sample, NamePool, NameReader, NameWriter, Symbols};
 use super::search::char_mask;
@@ -18,11 +18,8 @@ use crate::catalog::search::{
 
 /// The first entry of each name with this step is stored.
 pub(in super::super) const FIRST_ENTRY_STEP: usize = 64;
-/// The bits of a sequence number that are stored. The number grows by one when
-/// NTFS uses a record again, so two files of one record differ in these bits,
-/// unless exactly 16, 32, ... files used it between two journal reads.
-pub(in super::super) const SEQ_BITS: u32 = 4;
-pub(super) const SEQ_MASK: u16 = (1 << SEQ_BITS) - 1;
+/// Bits of a `kinds` number at first. They grow when there are more kinds.
+const KIND_BITS: u32 = 4;
 /// Different flag values that a segment can hold. A real one has about 20.
 pub(in super::super) const MAX_KINDS: usize = 256;
 
@@ -39,7 +36,8 @@ pub(in super::super) struct Base {
     /// Per entry: a position in `flags`.
     pub(in super::super) kinds: Packed,
     pub(in super::super) flags: Vec<u16>,
-    pub(in super::super) seqs: Packed,
+    /// The sequence numbers of the file ids.
+    pub(in super::super) seqs: Small,
     pub(in super::super) records: RecordMap,
 }
 
@@ -52,7 +50,7 @@ impl Base {
         if entries == 0 || entries >= NONE as usize {
             return Err("the number of entries is wrong".into());
         }
-        if [self.starts.len(), self.kinds.len(), self.seqs.len()].iter().any(|&len| len != entries) {
+        if [self.starts.len(), self.kinds.len(), self.seqs.packed.len()].iter().any(|&len| len != entries) {
             return Err("the entry sections differ in length".into());
         }
         if self.masks.len() != names
@@ -148,7 +146,7 @@ impl Base {
 
     #[inline]
     pub(super) fn seq_of(&self, entry: usize) -> u16 {
-        self.seqs.get(entry).unwrap_or(0) as u16
+        self.seqs.get(entry).unwrap_or(0)
     }
 
     /// Bytes of the arrays in private memory, and in the mapped file.
@@ -170,7 +168,9 @@ impl Base {
             of(&self.first_entries),
             of(&self.parents.bytes),
             of(&self.kinds.bytes),
-            of(&self.seqs.bytes),
+            of(&self.seqs.packed.bytes),
+            of(&self.seqs.large_at),
+            of(&self.seqs.large),
             of(&self.records.pages),
             of(&self.records.entries.bytes),
         ];
@@ -447,7 +447,7 @@ struct BaseWriter<'a> {
     parents: PackedWriter,
     kinds: PackedWriter,
     flags: Vec<u16>,
-    seqs: PackedWriter,
+    seqs: Vec<u16>,
     entries: usize,
     /// The next entry is the first one of its name.
     first: bool,
@@ -462,9 +462,9 @@ impl<'a> BaseWriter<'a> {
             starts: RankBitsWriter::with_capacity(entries),
             first_entries: Vec::new(),
             parents: PackedWriter::new(width_for(entries as u32 - 1), entries),
-            kinds: PackedWriter::new(SEQ_BITS, entries),
+            kinds: PackedWriter::new(KIND_BITS, entries),
             flags: Vec::new(),
-            seqs: PackedWriter::new(SEQ_BITS, entries),
+            seqs: Vec::with_capacity(entries),
             entries: 0,
             first: false,
         };
@@ -482,7 +482,7 @@ impl<'a> BaseWriter<'a> {
         self.starts.push(std::mem::take(&mut self.first));
         self.parents.push(parent);
         self.kinds.push(kind as u32);
-        self.seqs.push(u32::from(seq & SEQ_MASK));
+        self.seqs.push(seq);
         self.entries += 1;
     }
 
@@ -517,7 +517,7 @@ impl<'a> BaseWriter<'a> {
             parents: self.parents.finish(),
             kinds: self.kinds.finish(),
             flags: self.flags,
-            seqs: self.seqs.finish(),
+            seqs: Small::of(&self.seqs),
             records,
         })
     }

@@ -187,6 +187,61 @@ impl PackedWriter {
 }
 
 // ---------------------------------------------------------------------------
+// Mostly small numbers
+// ---------------------------------------------------------------------------
+
+/// `u16` numbers, most of them small: packed in the width that takes the
+/// fewest bytes. The largest number of that width stands for one that does not
+/// fit, which is in a sorted list.
+pub(in super::super) struct Small {
+    pub(in super::super) packed: Packed,
+    /// The positions of the large numbers, ascending, and the numbers.
+    pub(in super::super) large_at: Buf<u32>,
+    pub(in super::super) large: Buf<u16>,
+}
+
+impl Small {
+    pub(in super::super) fn new(packed: Packed, large_at: Buf<u32>, large: Buf<u16>) -> Result<Self, String> {
+        if large_at.len() != large.len() {
+            return Err("the lists of large numbers differ in length".into());
+        }
+        Ok(Self { packed, large_at, large })
+    }
+
+    pub(super) fn of(numbers: &[u16]) -> Self {
+        // For each width: how many numbers need more bits, or are the marker.
+        let mut large = [0usize; 18];
+        for &number in numbers {
+            let fits = 32 - (u32::from(number) + 1).leading_zeros();
+            large[..fits as usize].iter_mut().for_each(|count| *count += 1);
+        }
+        let bytes = |width: u32| (numbers.len() * width as usize).div_ceil(8) + 6 * large[width as usize];
+        let width = (1..=17).min_by_key(|&width| bytes(width)).unwrap_or(17);
+        let marker = (1u32 << width) - 1;
+        let mut packed = PackedWriter::new(width, numbers.len());
+        let (mut large_at, mut large) = (Vec::new(), Vec::new());
+        for (at, &number) in numbers.iter().enumerate() {
+            packed.push(u32::from(number).min(marker));
+            if u32::from(number) >= marker {
+                large_at.push(at as u32);
+                large.push(number);
+            }
+        }
+        Self { packed: packed.finish(), large_at: Buf::owned(large_at), large: Buf::owned(large) }
+    }
+
+    #[inline]
+    pub(in super::super) fn get(&self, index: usize) -> Option<u16> {
+        let number = self.packed.get(index)?;
+        if number != (1 << self.packed.width) - 1 {
+            return Some(number as u16);
+        }
+        let at = self.large_at.as_slice().binary_search(&(index as u32)).ok()?;
+        self.large.get(at)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bits with a rank
 // ---------------------------------------------------------------------------
 
@@ -428,6 +483,24 @@ mod tests {
         let packed = writer.finish();
         assert_eq!((0..6).filter_map(|index| packed.get(index)).collect::<Vec<_>>(), [3, 0, 1, 9, 70_000, 2]);
         assert!(Packed::new(Buf::owned(vec![0; 8]), 4, 9).is_err());
+    }
+
+    #[test]
+    fn small_numbers_are_exact_whatever_their_size() {
+        for limit in [1u32, 2, 15, 16, 17, 255, 256, 4_000, 65_536] {
+            for rare in [2u32, 40, 5_000] {
+                let number = |at: u32| {
+                    let any = (at.wrapping_mul(0x9e37_79b9) >> 7) % limit;
+                    if at % rare == 1 { u16::MAX - any as u16 } else { any as u16 }
+                };
+                let numbers: Vec<u16> = (0..5_000).map(number).collect();
+                let small = Small::of(&numbers);
+                assert!((0..5_000).all(|at| small.get(at) == Some(numbers[at])), "{limit} {rare}");
+                assert_eq!(small.get(5_000), None);
+                let bytes = small.packed.bytes.len() + 6 * small.large.len();
+                assert!(bytes <= 17 * numbers.len() / 8 + 8, "about as many as plain numbers at worst");
+            }
+        }
     }
 
     #[test]
