@@ -48,9 +48,19 @@ fn f1_a_folder_that_leaves_a_hidden_folder_during_a_save_keeps_its_files() {
 /// the disk still count as current: the next save writes the cursor only.
 #[test]
 fn f2_a_merge_that_fails_keeps_the_unsaved_changes() {
-    let (temp, store, slot, _) = saved_store();
-    store.apply_and_checkpoint(slot, &[upsert(file(80, 12, "important.txt")), upsert(file(81, 12, ""))], 7, 500);
+    let (temp, store, slot, path) = saved_store();
+    // An empty name does not get into the store any more (F3), so a damaged file
+    // makes the merge fail: in the spare bytes after the parents, which no read uses.
+    let parents = store.read().segments().next().unwrap().base.parents.bytes.as_bytes().to_vec();
+    drop(store);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.windows(parents.len()).position(|window| window == parents).expect("the parents");
+    bytes[at + parents.len() - 1] ^= 0x80;
+    std::fs::write(&path, &bytes).unwrap();
+    let store = load_in(&temp);
+    store.apply_and_checkpoint(slot, &[upsert(file(80, 12, "important.txt"))], 7, 500);
     assert!(store.compact().is_none(), "the merge fails");
+    assert!(store.take_damaged() && !store.take_damaged(), "the app builds the index again");
     let live = exact(&store, "important.txt");
     let saved = store.save_in(&temp.0);
     let loaded = load_in(&temp);

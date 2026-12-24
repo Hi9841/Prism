@@ -39,14 +39,40 @@ pub(super) struct Segment {
     pub(super) pending: Pending,
 }
 
+/// Bytes that each list of `Pending` can have: about 180,000 changes.
+const MAX_PENDING: usize = super::persist::MAX_LOG_BYTES as usize;
+
 /// The changes that no file holds yet, as log text.
 #[derive(Default)]
 pub(super) struct Pending {
-    /// Off while no save needs the changes: the next one writes everything.
+    /// `changes` has everything since the last save. If not, the next save
+    /// writes a new snapshot.
     pub(super) on: bool,
     pub(super) changes: Vec<u8>,
     /// The journal id and cursor of the last save.
     pub(super) saved: (u64, i64),
+    /// Every change since `FileStore::freeze`, for `Inner::renew`. Also those
+    /// that changed nothing here: the new base does not have the entries that
+    /// are hidden here, so there the same change can have an effect.
+    pub(super) since_freeze: Option<Vec<u8>>,
+}
+
+impl Pending {
+    fn keep(&mut self, change: &FsChange, changed: bool) {
+        if let Some(changes) = &mut self.since_freeze {
+            log::put_change(changes, change);
+            if changes.len() > MAX_PENDING {
+                // `renew` gives up, and the next save starts again.
+                self.since_freeze = None;
+            }
+        }
+        if changed && self.on {
+            log::put_change(&mut self.changes, change);
+            if self.changes.len() > MAX_PENDING {
+                (self.on, self.changes) = (false, Vec::new());
+            }
+        }
+    }
 }
 
 fn root_places_of(root_path: &str) -> u32 {
@@ -87,8 +113,11 @@ impl Segment {
     }
 
     /// A base of the live entries. The same base when nothing changed. Fails
-    /// when the base is damaged.
+    /// when the base is damaged: a new file gives its data a good checksum.
     pub(super) fn merged(&self) -> Result<Arc<Base>, String> {
+        if !crate::catalog::snapshot::is_intact(&self.base) {
+            return Err("the index file is damaged".into());
+        }
         if self.delta.is_empty() {
             return Ok(Arc::clone(&self.base));
         }
@@ -105,7 +134,8 @@ impl Segment {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.base.bytes().0 + self.delta.heap_bytes() + self.pending.changes.capacity()
+        let since_freeze = self.pending.since_freeze.as_ref().map_or(0, Vec::capacity);
+        self.base.bytes().0 + self.delta.heap_bytes() + self.pending.changes.capacity() + since_freeze
     }
 
     pub(super) fn mapped_bytes(&self) -> usize {
@@ -423,9 +453,7 @@ impl Segment {
     /// Applies a change and keeps it for the log. False when it had no effect.
     pub(super) fn apply(&mut self, change: &FsChange) -> bool {
         let changed = self.apply_one(change);
-        if changed && self.pending.on {
-            log::put_change(&mut self.pending.changes, change);
-        }
+        self.pending.keep(change, changed);
         changed
     }
 

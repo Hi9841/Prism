@@ -39,6 +39,9 @@ pub(in super::super) struct Base {
     /// The sequence numbers of the file ids.
     pub(in super::super) seqs: Small,
     pub(in super::super) records: RecordMap,
+    /// The stored checksum of each mapped section, in file order. Empty for
+    /// arrays in private memory.
+    pub(in super::super) crcs: Vec<u32>,
 }
 
 impl Base {
@@ -218,6 +221,8 @@ pub(in super::super) trait Source {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Unknown,
+    /// On the way up from a folder below it. To meet it again is a loop.
+    OnTheWay,
     /// Live, with live folders above it: entries can be in it.
     Open,
     Closed,
@@ -281,15 +286,21 @@ impl Folders {
             let mut current = start;
             let mut above = loop {
                 match folders.get(current) {
-                    Some(folder) if folder.state == State::Unknown && stack.len() <= MAX_DEPTH => {}
+                    Some(folder) if folder.state == State::Unknown => {}
                     folder => break folder.filter(|folder| folder.state == State::Open),
                 }
+                let position = folders.is_folder.rank(current);
+                folders.known[position].state = State::OnTheWay;
                 stack.push(current);
                 current = source.parent_of(current) as usize;
             };
             while let Some(entry) = stack.pop() {
                 let flags = source.flags_of(entry);
-                above = above.filter(|_| flags & (FLAG_DEAD | FLAG_EXCLUDED) == 0).map(|parent| Folder {
+                // Path building and `chain_alive` go up `MAX_DEPTH` steps at most.
+                let open = |parent: &Folder| {
+                    flags & (FLAG_DEAD | FLAG_EXCLUDED) == 0 && usize::from(parent.depth) + 1 < MAX_DEPTH
+                };
+                above = above.filter(open).map(|parent| Folder {
                     depth: parent.depth.saturating_add(1),
                     path_len: longer(parent.path_len, source.exact_len(entry)),
                     below: if new_penalties {
@@ -522,6 +533,7 @@ impl<'a> BaseWriter<'a> {
             flags: self.flags,
             seqs: Small::of(&self.seqs),
             records,
+            crcs: Vec::new(),
         })
     }
 }

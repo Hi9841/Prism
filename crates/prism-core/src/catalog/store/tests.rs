@@ -1145,8 +1145,8 @@ fn a_save_that_fails_loses_nothing() {
     assert_eq!(state(&store), live);
     assert_eq!(state(&load_in(&temp)), before);
     assert_eq!(std::fs::read_dir(&blocked.0).unwrap().count(), 1, "no file is left");
-    // The changes of the failed save are not lost for the next one.
-    assert!(store.save_in(&temp.0).expect("save").full);
+    // The old snapshot and its log go on, with the changes of the failed save.
+    assert!(!store.save_in(&temp.0).expect("save").full);
     assert_eq!(state(&load_in(&temp)), live);
 }
 
@@ -1278,80 +1278,178 @@ impl Random {
     }
 }
 
-/// The same changes on a store that only collects them, and on one that is
-/// saved, merged and loaded again all the time. Both have to stay equal.
+/// What the journal reader gives for a record that changed on the disk. `seq`:
+/// of the file that had the record. A folder that the store does not look into
+/// comes with a walk of everything in it.
+fn feed(store: &FileStore, slot: VolumeSlot, disk: &std::collections::BTreeMap<u64, FsNode>, record: u64, seq: u16) -> Vec<FsChange> {
+    let Some(node) = disk.get(&record).filter(|node| store.accepts_children(slot, node.parent_record)) else {
+        return vec![FsChange::Remove { record, seq }];
+    };
+    let mut found = vec![node.clone()];
+    if node.is_dir && !store.accepts_children(slot, record) {
+        let mut at = 0;
+        while let Some(folder) = found.get(at).map(|node| node.record) {
+            found.extend(disk.values().filter(|node| node.parent_record == folder).cloned());
+            at += 1;
+        }
+    }
+    found.into_iter().map(FsChange::Upsert).collect()
+}
+
+/// The same changes of a disk on a store that only collects them, and on one that
+/// is saved, merged and loaded again all the time, also while changes come. Both
+/// have to stay equal.
 #[test]
 fn saves_and_merges_change_no_result() {
+    let names = ["Report", "report", "REPORT", "readme.md", "README.md", "ReadMe.md", "Straße", "ÉTÉ", "0123456789abcdef", "a"];
     for seed in 0..12u64 {
         let mut random = Random(seed * 77 + 5);
         let temp = TempDir::new();
-        let names = ["Report", "report", "REPORT", "readme.md", "README.md", "ReadMe.md", "Straße", "ÉTÉ", "0123456789abcdef", "a"];
-        let folders: Vec<u64> = (10..40).collect();
-        let mut nodes: Vec<FsNode> = folders.iter().map(|&r| dir(r, if r < 14 { 5 } else { 10 + r % 4 }, &format!("Dir{}", r % 9))).collect();
+        let mut nodes: Vec<FsNode> =
+            (10..40).map(|r| dir(r, if r < 14 { 5 } else { 10 + r % 4 }, &format!("Dir{}", r % 9))).collect();
         nodes.push(excluded(9, 5, "node_modules"));
         nodes.extend((100..400).map(|r| file(r, 10 + r % 30, names[r as usize % names.len()])));
+        let mut disk: std::collections::BTreeMap<u64, FsNode> =
+            nodes.iter().map(|node| (node.record, node.clone())).collect();
         let (plain, slot) = store_with(nodes.clone());
         let (mut moving, _) = store_with(nodes);
         let mut seqs: std::collections::HashMap<u64, u16> = Default::default();
+        // A merge that has started and not ended.
+        let mut window: Option<(Segment, Arc<Base>)> = None;
+        let (mut returned, mut windows) = (0, 0);
         for step in 0..400i64 {
-            let is_dir = random.below(5) == 0;
+            let is_dir = random.below(3) == 0;
             let record = if is_dir { 10 + random.below(40) } else { 100 + random.below(500) };
-            let seq = seqs.entry(record).or_insert(1);
-            // A folder that is hidden comes back with a walk of its files,
-            // which a merge cannot know. Here it is a new one.
-            if is_dir && !plain.accepts_children(slot, record) {
-                *seq += 1;
-            }
-            let seq = *seq;
-            let change = if random.below(3) == 0 {
+            let seq = *seqs.entry(record).or_insert(1);
+            let is_empty = !disk.values().any(|node| node.parent_record == record);
+            if random.below(4) == 0 && is_empty {
                 // The next file of this record is another one.
-                seqs.insert(record, seq + 1);
-                FsChange::Remove { record, seq }
+                if disk.remove(&record).is_some() {
+                    seqs.insert(record, seq + 1);
+                }
             } else {
-                let parent = [5, 9, 999][random.below(3) as usize];
-                let parent = if random.below(6) == 0 { parent } else { 10 + random.below(40) };
+                // 9 is excluded, and 999 is outside of the index.
+                let parent = match random.below(8) {
+                    0 | 1 => 999,
+                    2 => 9,
+                    3 => 5,
+                    _ => 10 + random.below(40),
+                };
+                let mut above = parent;
+                while let Some(node) = disk.get(&above).filter(|_| above != record) {
+                    above = node.parent_record;
+                }
+                let missing = parent < 999 && parent != 5 && !disk.contains_key(&parent);
+                if above == record || missing {
+                    continue;
+                }
                 let name = match random.below(4) {
                     0 => format!("new-{}.TXT", random.below(50)),
                     1 => format!("New-{}.txt", random.below(50)),
                     _ => names[random.below(names.len() as u64) as usize].to_string(),
                 };
-                let node = FsNode { seq, ..node(record, parent, &name, is_dir) };
-                // For the same reason no folder leaves the index with its files.
-                let lost = is_dir && (!plain.accepts_children(slot, parent) || plain.folder_path(slot, record)
-                    .zip(plain.folder_path(slot, parent))
-                    .is_some_and(|(folder, parent)| format!("{parent}\\").starts_with(&format!("{folder}\\"))));
-                if lost {
-                    continue;
-                }
-                upsert(node)
-            };
-            for store in [&plain, &moving] {
-                store.apply_and_checkpoint(slot, std::slice::from_ref(&change), 7, step);
+                disk.insert(record, FsNode { seq, ..node(record, parent, &name, is_dir) });
             }
-            match random.below(40) {
-                0 => drop(moving.compact()),
-                1 => drop(moving.save_and_map_in(&temp.0).expect("a full save")),
-                2..6 => drop(moving.save_in(&temp.0).expect("save")),
-                6 => {
+            let changes = feed(&plain, slot, &disk, record, seq);
+            returned += usize::from(is_dir && changes.len() > 1);
+            plain.apply_and_checkpoint(slot, &changes, 7, step);
+            moving.apply_and_checkpoint(slot, &feed(&moving, slot, &disk, record, seq), 7, step);
+            match (random.below(30), window.take()) {
+                (0..3, Some((frozen, base))) => {
+                    let mut inner = moving.write();
+                    inner.renew(&frozen, base).expect("the merge ends");
+                    inner.on_disk = None;
+                    windows += 1;
+                }
+                (_, open @ Some(_)) => window = open,
+                (0..3, None) => {
+                    let frozen = moving.freeze(|_| true).remove(0);
+                    let base = frozen.merged().expect("merged");
+                    window = Some((frozen, base));
+                }
+                (3, None) => drop(moving.compact()),
+                (4, None) => drop(moving.save_and_map_in(&temp.0).expect("a full save")),
+                (5..9, None) => drop(moving.save_in(&temp.0).expect("save")),
+                (9, None) => {
                     moving.save_in(&temp.0).expect("save");
                     moving = load_in(&temp);
                 }
                 _ => {}
             }
+            assert!(all_paths(&moving) == all_paths(&plain), "seed {seed} step {step}");
             if step % 20 == 0 {
-                assert!(all_paths(&moving) == all_paths(&plain), "seed {seed} step {step}");
                 for query in ["report", "readme", "new", "straße", "0123456789", "dir3", "a"] {
                     let same = sorted(find(&moving, query)) == sorted(find(&plain, query));
                     assert!(same, "seed {seed} step {step} {query}");
                 }
             }
         }
+        assert!(returned > 5 && windows > 2, "{returned} folders came back, {windows} merges with changes");
+        moving.write().thaw();
         moving.compact();
         plain.compact();
         assert!(all_paths(&moving) == all_paths(&plain), "seed {seed}");
         assert_places_match_paths(&moving);
         assert_places_match_paths(&plain);
     }
+}
+
+/// The lists of changes have a limit. Past it a save or a merge starts again.
+#[test]
+fn more_changes_than_the_lists_can_hold_are_not_lost() {
+    let (temp, store, slot, _) = saved_store();
+    let frozen = store.freeze(|_| true).remove(0);
+    let base = frozen.merged().expect("merged");
+    let long = "x".repeat(240);
+    // More than 8 MB.
+    let many: Vec<FsChange> = (0..36_000).map(|n| upsert(file(1_000 + n, 12, &format!("{long}-{n}")))).collect();
+    store.apply_and_checkpoint(slot, &many, 7, 300);
+    let live = store.live_count(slot);
+    assert!(store.write().renew(&frozen, base).is_none(), "the merge gives up");
+    assert_eq!(store.live_count(slot), live);
+    let held = store.read().segments().map(|segment| segment.pending.changes.capacity()).sum::<usize>();
+    assert_eq!(held, 0, "a list that is no use is not kept");
+    assert!(store.save_in(&temp.0).expect("save").full);
+    store.apply(slot, &log_steps()[0]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    let loaded = load_in(&temp);
+    assert_eq!((loaded.live_count(slot), loaded.volumes()[0].next_usn), (store.live_count(slot), 300));
+}
+
+/// A frame with a good checksum that holds something else after its changes.
+#[test]
+fn a_frame_that_is_not_all_changes_ends_the_log() {
+    let (temp, store, slot, snapshot) = saved_store();
+    store.apply_and_checkpoint(slot, &log_steps()[0], 7, 300);
+    store.save_in(&temp.0).expect("save");
+    let good = state(&store);
+    let mut changes = Vec::new();
+    log_steps()[1].iter().for_each(|change| log::put_change(&mut changes, change));
+    for tail in [&[77u8, 1, 2][..], &[1], &[1, 0x80]] {
+        let mut bytes = std::fs::read(log_path(&snapshot)).unwrap();
+        let length = bytes.len();
+        let changes = [&changes[..], tail].concat();
+        log::Frame { volume: 0, journal_id: 7, next_usn: 400, changes: &changes }.put(&mut bytes);
+        log::Frame { volume: 0, journal_id: 7, next_usn: 500, changes: &[] }.put(&mut bytes);
+        std::fs::write(log_path(&snapshot), &bytes).unwrap();
+        assert_eq!(state(&load_in(&temp)), good, "neither its cursor nor a part of its changes");
+        std::fs::write(log_path(&snapshot), &bytes[..length]).unwrap();
+    }
+}
+
+#[test]
+fn what_a_stop_left_of_the_pointer_file_is_deleted() {
+    let (temp, store, _, _) = saved_store();
+    let left = temp.0.join(format!("{SNAPSHOT_CURRENT_FILE}.4711.0.tmp"));
+    let other = temp.0.join("file-index-exclusions.txt.4711.0.tmp");
+    for path in [&left, &other] {
+        std::fs::write(path, b"file-index.1-1.bin").unwrap();
+    }
+    drop(load_in(&temp));
+    assert!(!left.exists() && other.exists(), "only our own files go");
+    std::fs::write(&left, b"").unwrap();
+    store.save_and_map_in(&temp.0).expect("a full save");
+    assert!(!left.exists());
 }
 
 /// The order of the entries of one name: score, then place.
