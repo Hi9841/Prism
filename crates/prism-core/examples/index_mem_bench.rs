@@ -236,6 +236,7 @@ fn resident(folder_or_file: &Path) {
     let never = || false;
     // The pool threads and the matcher tables are not pages of the index.
     let _ = store.candidates(&NameQuery::new("zzqqxx", &["zzqqxx"]), 8, true, &never);
+    resident_changes(&store);
     empty_working_set();
     let (private_before, ws_before) = process_memory();
     let queries = queries();
@@ -277,6 +278,32 @@ fn convert(snapshot: &Path, folder: &Path) {
     let started = Instant::now();
     FileStore::verify_snapshot(&path).expect("verify");
     println!("verified in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// The pages that journal changes bring into memory.
+fn resident_changes(store: &FileStore) {
+    let meta = store.volumes().into_iter().next().expect("one volume");
+    let slot = store.volume_slot(&meta.volume_id).expect("slot");
+    let folders: Vec<u64> = (0..4_000_000).step_by(37).filter(|&r| store.accepts_children(slot, r)).collect();
+    for count in [100u64, 1_000] {
+        empty_working_set();
+        let before = process_memory().1;
+        for n in 0..count {
+            // New files in folders all over the disk, with known and new names.
+            let name = if n % 3 == 0 { format!("resident-{count}-{n:06}.o") } else { format!("mod{}.rs", n % 50) };
+            let node = FsNode {
+                record: (1 << 26) + count * 1_000 + n,
+                seq: 1,
+                parent_record: folders[(n * 7_919) as usize % folders.len()],
+                name,
+                is_dir: false,
+                excluded: false,
+                link: false,
+            };
+            store.apply(slot, &[FsChange::Upsert(node)]);
+        }
+        println!("after {count:>4} changes: working set +{:.1} MiB", process_memory().1 - before);
+    }
 }
 
 /// The cost of the change overlay, by its size.

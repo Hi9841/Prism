@@ -97,15 +97,23 @@ Mutations (all under the store's write lock, short):
 - `ReadDirectoryChangesW` (`watcher.rs`), the scope repairs, the deferred scopes, the 6 h sweep and
   the startup sweep all go away.
 
-### Snapshot file (persistence)
+### Snapshot file and change log (persistence, format v7, 2026-12-24)
 
-`%APPDATA%\app.prism.launcher\file-index.bin`: header (magic, format version, per volume: id, mount
-path, backend, journal id, next USN, entry range), then the arrays and the name text, each section
-with a checksum (crc32 or xxh3). Written to `file-index.bin.tmp`, flushed, renamed over the old file.
-Save after a build, then at most every 10 minutes while dirty, and at exit. Load at start (one read,
-no parsing per entry beyond the checksum), then replay each journal from its checkpoint: the journal
-is the write-ahead log. A bad checksum or an unknown version -> rebuild. Target size: about 100-150
-MB for 5.3 M entries (from 6.26 GB).
+In `%APPDATA%\app.prism.launcher`: `file-index.<pid>-<n>.bin` (a snapshot), the `.log` beside it, and
+`file-index.current` (the name of the snapshot to load). The module texts of `catalog/snapshot.rs`,
+`store/persist.rs` and `store/log.rs` have the layouts. The entry table above is the first version; the present
+arrays are in `store/base.rs`.
+
+- A snapshot is mapped and read in place. It never changes. A start checks its table (a few KB) and the length of
+  every array; a thread checks all checksums later. So every read of an array must stay in bounds and end,
+  whatever the file holds. The tests damage files at random to prove it.
+- Entries are numbered by (name, score, place, age). So the entries of a name are a range, best one first.
+- A save adds the changes and the journal cursor to the log, at most every 5 minutes, and at exit. Every prefix
+  of the log is a good state, and the journal gives the rest again.
+- A save writes a new snapshot when more than 65,536 entries changed, the log has more than 8 MB, searches meet
+  many entries below dead folders, or the volumes or the exclusion list changed. It merges from copies, with no
+  lock, and the live store then maps the new file.
+- A file of format v6 (Prism 1.1.0) is converted. A bad checksum, a bad table or any other version: build again.
 
 ### Exclusions (owner approved 2026-11-16; rules and migration 2026-12-24)
 
