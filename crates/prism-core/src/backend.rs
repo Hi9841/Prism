@@ -249,11 +249,17 @@ impl Backend {
             let folder = crate::host::data_dir();
             // The file has the time in whole milliseconds.
             let started = SystemTime::now() - Duration::from_millis(1);
-            reader::read(&folder, list)?;
-            // No list, or the last one: the reader could not write its file (a
-            // full disk, a folder without rights). Scan here, for this run.
-            let saved = apps::load(&apps_file(&folder)).filter(|index| index.scanned_at >= started);
-            saved.map_or_else(|| apps::scan_force(&apps_file(&folder)), Ok)
+            let read = reader::read(&folder, list);
+            let saved = apps::load(&apps_file(&folder));
+            match (read, saved) {
+                (Ok(()), Some(index)) if index.scanned_at >= started => Ok(index),
+                // The last list still serves.
+                (Err(error), Some(_)) => Err(error),
+                // The reader could not write its file (a full disk, a folder
+                // without rights), or it fails each time (an antivirus that
+                // ends it) and there is no list yet: scan here.
+                _ => apps::scan_force(&apps_file(&folder)),
+            }
         })
         .await
         .map_err(|error| join_error("app scan task failed", error))?

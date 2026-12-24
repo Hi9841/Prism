@@ -6,6 +6,11 @@
 //! until it ends. Prism runs for weeks and reads seldom, so a child process
 //! reads, writes the lists into the data folder, and ends. A handler that
 //! hangs or crashes takes only the child down.
+//!
+//! The child has the name of the app, and the installer looks for the app by
+//! that name. So it must not outlive Prism: Windows ends it with Prism (a job
+//! object), and it also watches Prism itself. It ends before the
+//! single-instance check, which never sees it.
 
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -19,9 +24,11 @@ use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::Threading::{WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
+};
 
-/// `prism.exe --read-windows <data folder> <list>`.
+/// `prism.exe --read-windows <data folder> <list> <process id of Prism>`.
 const ARGUMENT: &str = "--read-windows";
 /// The first scan of a PC took 12 s. A child that needs this long hangs.
 const TIMEOUT_MS: u32 = 5 * 60 * 1000;
@@ -77,6 +84,9 @@ pub fn run_if_requested() -> bool {
     }
     let folder = args.next().map(PathBuf::from);
     let list = args.next().and_then(|name| List::ALL.into_iter().find(|list| name == list.name()));
+    if let Some(prism) = args.next().and_then(|id| id.to_str()?.parse().ok()) {
+        std::thread::spawn(move || end_after(prism));
+    }
     let result = match (folder, list) {
         (Some(folder), Some(list)) => list.write(&folder),
         _ => Err(format!("usage: {ARGUMENT} <data folder> <list>")),
@@ -89,13 +99,14 @@ pub fn run_if_requested() -> bool {
 }
 
 /// Reads `list` from Windows into its file in `folder`. It takes a second or
-/// more: call it off the UI thread.
+/// more: call it off the UI thread. An error means that the child started and
+/// failed: a caller that has no list at all reads in this process then.
 pub fn read(folder: &Path, list: List) -> Result<(), String> {
     if !IN_CHILD_PROCESS.load(Ordering::Acquire) {
         return list.write(folder);
     }
     match run_child(folder, list) {
-        // It hung or failed on a list that this process would fail on too.
+        // It hung, or something ended it. This process could end the same way.
         Err(ChildError::Failed(error)) => Err(error),
         // No process: a full memory, a policy, an update that replaces the file.
         Err(ChildError::NotStarted(error)) => {
@@ -104,6 +115,14 @@ pub fn read(folder: &Path, list: List) -> Result<(), String> {
         }
         Ok(()) => Ok(()),
     }
+}
+
+/// Ends this reader when the process that started it is gone.
+fn end_after(process_id: u32) {
+    if let Ok(process) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) } {
+        unsafe { WaitForSingleObject(process, INFINITE) };
+    }
+    std::process::exit(1);
 }
 
 enum ChildError {
@@ -117,6 +136,7 @@ fn run_child(folder: &Path, list: List) -> Result<(), ChildError> {
         .arg(ARGUMENT)
         .arg(folder)
         .arg(list.name())
+        .arg(std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0)
         .spawn()
         .map_err(|error| ChildError::NotStarted(error.to_string()))?;

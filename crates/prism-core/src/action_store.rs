@@ -59,13 +59,13 @@ impl ActionStore {
     pub(crate) fn read_again(&self, folder: &Path) {
         let read = crate::reader::read(folder, self.list);
         self.load(folder);
-        match read {
-            // The shell code that failed there would fail here too.
-            Err(error) => crate::logs::error("read a list from Windows", &error),
-            Ok(()) if self.cached().is_some() => {}
-            // The reader could not write its file (a full disk, a folder
-            // without rights): the list for this run.
-            Ok(()) => drop(self.refresh()),
+        if let Err(error) = read {
+            crate::logs::error("read a list from Windows", &error);
+        }
+        if self.cached().is_none() {
+            // The reader could not write its file (a full disk, a folder without
+            // rights), or it fails each time (an antivirus that ends it).
+            self.refresh();
         }
     }
 
