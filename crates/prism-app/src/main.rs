@@ -31,7 +31,18 @@ use windows::core::w;
 use crate::host::{GpuiHost, HostMessage};
 use crate::shell::{GpuiShell, LOGICAL_WIDTH};
 
-const PALETTE_STARTUP_DELAY: Duration = Duration::from_millis(100);
+/// Waits until the settings are loaded and applied: the first open needs the width and the theme.
+/// It takes a few milliseconds; after a second the palette opens without them.
+async fn settings_loaded(cx: &mut gpui::AsyncApp) {
+    for _ in 0..500 {
+        let loaded = cx.update(|cx| prism_ui::state::app::app_state(cx).read(cx).ready).unwrap_or(true);
+        // What the settings change runs in tasks after the load.
+        Timer::after(Duration::from_millis(2)).await;
+        if loaded {
+            return;
+        }
+    }
+}
 
 /// Single instance: a second launch signals the first one to open the palette.
 /// An autostart launch does not (`open_running` false): the sign-in task and
@@ -187,7 +198,7 @@ fn main() {
         if show_on_start {
             let initial_shell = shell.clone();
             cx.spawn(async move |cx| {
-                Timer::after(PALETTE_STARTUP_DELAY).await;
+                settings_loaded(cx).await;
                 let _ = cx.update(|cx| initial_shell.activate_palette(cx));
             })
             .detach();

@@ -278,6 +278,8 @@
     (`handle_paint_msg` in `events.rs`): `BeginPaint` turns the window into one that GDI paints, and it stays black.
     The window has no redirection for a frame: its client area must be the whole window (`remove_frame` in
     `prism-app`), and DWM draws no shadow around it.
+    A display change repaints every tile (`handle_display_change_msg`). It no longer shows a hidden window when the
+    window's monitor goes away.
     Limits: x86-64 only (SSE2), no paths (`Window::paint_path`; Prism draws none), `gpu_specs` is `None`.
     Why not WARP, the software renderer of Windows: with its worker threads counted, a frame takes 14-16 ms and
     each second refresh is lost at 143 Hz (`oploop/bench/uirender.py`).
@@ -292,7 +294,8 @@
     one waits for the blank, so animations keep their pace and no refresh gets two frames. Before, each change waited
     for the next blank (half a refresh on average) and only then began to draw. The frame callback asks again when
     it could not draw (patch 6) or left callbacks for the next frame. While a window is visible, a frame check runs
-    every 250 ms: a lost request can cost that much, never a frozen palette. While none is visible, nothing runs.
+    every 250 ms: a lost request can cost that much, never a frozen palette, and a frame that Windows did not take is
+    shown again. While none is visible, nothing runs.
     `ZED_MEASUREMENTS=1` also prints `input to frame`: from an input to the end of the first frame after it.
     Parity mode, 143 Hz, 4 processors, medians: input to finished frame 5.5 -> 1.1 ms (typing), 8.2 -> 2.0 ms (wheel),
     6.8 -> 4.1 ms (menu); idle and visible 299 -> 10 context switches a second; idle and hidden 1 -> 0.

@@ -79,6 +79,11 @@ impl SoftwareRenderer {
         }
     }
 
+    /// The next frame draws and shows every tile, whatever the window shows now.
+    pub(crate) fn repaint_all(&mut self) {
+        self.shown.clear();
+    }
+
     /// Gives back what only a visible window needs. Windows keeps what the
     /// window shows, so the next frame still draws only what changed.
     pub(crate) fn window_hidden(&mut self) {

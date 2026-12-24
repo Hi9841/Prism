@@ -841,6 +841,9 @@ impl WindowsWindowInner {
         // Because WM_DPICHANGED, WM_MOVE, WM_SIZE will come first, window reposition and resize
         // are handled there.
         // So we only care about if monitor is disconnected.
+        // PRISM PATCH 44: and the layered window gets all of its pixels again.
+        self.state.borrow_mut().renderer.repaint_all();
+        request_frame();
         let previous_monitor = self.state.borrow().display;
         if WindowsDisplay::is_connected(previous_monitor.handle) {
             // we are fine, other display changed
@@ -849,9 +852,13 @@ impl WindowsWindowInner {
         // display disconnected
         // in this case, the OS will move our window to another monitor, and minimize it.
         // we deminimize the window and query the monitor after moving
-        unsafe {
-            let _ = ShowWindow(handle, SW_SHOWNORMAL);
-        };
+        // PRISM PATCH 44: a hidden window stays hidden (the palette came up, empty,
+        // when a monitor was unplugged).
+        if unsafe { IsWindowVisible(handle) }.as_bool() {
+            unsafe {
+                let _ = ShowWindow(handle, SW_SHOWNORMAL);
+            };
+        }
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         // all monitors disconnected
         if new_monitor.is_invalid() {
@@ -1201,7 +1208,9 @@ impl WindowsWindowInner {
         let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
         frame_begins();
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            // An unchanged scene costs the renderer only the comparison, and it
+            // shows again what Windows did not take the last time.
+            require_presentation: true,
             force_render: false,
         });
         self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
