@@ -16,7 +16,9 @@ pub mod score;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
+use crate::action_store::ActionStore;
 use crate::apps::AppEntry;
+use crate::icons::Icon;
 use serde::{Deserialize, Serialize};
 use actions::{Action, ActionIndex, ActionKind, ActionMatch, Found, Target};
 use app_list::AppMatch;
@@ -90,7 +92,7 @@ pub struct Phase1Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
+    pub icon: Option<Icon>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -170,9 +172,9 @@ pub fn phase1(
 /// the sources do not overlap (`settings.*`, `windows.*` / `control-panel::*`,
 /// `settings-index::*`).
 pub(crate) struct ActionSource {
-    /// Builds the source's index at start, off the UI thread.
-    pub(crate) warm: Option<fn()>,
-    /// The index, or `None` while it is still being built.
+    /// The list that the source reads from Windows and saves.
+    pub(crate) store: Option<&'static ActionStore>,
+    /// The index, or `None` while it is still being read.
     entries: fn() -> Option<Arc<ActionIndex>>,
     /// Runs the source's action `id`; `None` when `id` is not the source's.
     execute: fn(&str) -> Option<Result<(), String>>,
@@ -180,14 +182,14 @@ pub(crate) struct ActionSource {
 
 /// In search order: on an equal score and title, the earlier source's hit stays.
 pub(crate) const ACTION_SOURCES: [ActionSource; 3] = [
-    ActionSource { warm: None, entries: catalog_entries, execute: execute_catalog },
+    ActionSource { store: None, entries: catalog_entries, execute: execute_catalog },
     ActionSource {
-        warm: Some(crate::windows_tools::warm),
+        store: Some(&crate::windows_tools::STORE),
         entries: crate::windows_tools::cached,
         execute: crate::windows_tools::execute,
     },
     ActionSource {
-        warm: Some(crate::settings_index::warm),
+        store: Some(&crate::settings_index::STORE),
         entries: crate::settings_index::cached,
         execute: crate::settings_index::execute,
     },

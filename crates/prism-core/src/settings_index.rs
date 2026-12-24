@@ -8,12 +8,12 @@
 //! Prism reads the same files, so a setting that the Start menu finds is found
 //! here too.
 //!
-//! The files change only with Windows updates, so the index is built once per
-//! process, off the UI thread.
+//! The files change only with Windows updates, so the index is saved
+//! (`action_store`) and read again only when something that it depends on changed.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::NetworkManagement::NetManagement::{
@@ -23,12 +23,14 @@ use windows::Win32::System::Power::{
     PlatformRoleMobile, PlatformRoleSlate, PowerDeterminePlatformRoleEx, POWER_PLATFORM_ROLE_V2,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE,
 };
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER, SM_TABLETPC};
 
+use crate::action_store::{split_registry_path, ActionStore, Facts, Reading, YES};
 use crate::query::actions::{Action, ActionIndex, ActionKind, Target};
+use crate::reader::List;
 use crate::win32::registry;
 use crate::windows_tools::{expand_environment, is_windows_system_path, load_indirect_string, slug, system32_path};
 
@@ -36,15 +38,17 @@ use crate::windows_tools::{expand_environment, is_windows_system_path, load_indi
 /// `windowsdefender:` protocol, not command lines.
 const WINDOWS_SECURITY_HOST: &str = "{6E6DDBCB-9C89-434B-A994-D5F22239523B}";
 
-static INDEX: OnceLock<Arc<ActionIndex>> = OnceLock::new();
+/// The files change only with Windows updates, and the strings with its
+/// language. Which entries show depends on the conditions of the entries.
+pub(crate) static STORE: ActionStore = ActionStore::new(List::Settings, "windows-settings", load);
 
 pub fn warm() {
-    let _ = entries();
+    let _ = STORE.refresh();
 }
 
 /// The index, or `None` while it is still being built.
 pub fn cached() -> Option<Arc<ActionIndex>> {
-    INDEX.get().cloned()
+    STORE.cached()
 }
 
 /// Opens the setting with this id. `None` when the id is not a setting.
@@ -52,7 +56,7 @@ pub fn execute(id: &str) -> Option<Result<(), String>> {
     if !id.starts_with(ID_PREFIX) {
         return None;
     }
-    let entries = entries();
+    let entries = STORE.cached().unwrap_or_else(|| STORE.refresh());
     let Some(entry) = entries.find(id) else {
         return Some(Err(format!("unknown Windows setting '{id}'")));
     };
@@ -61,12 +65,13 @@ pub fn execute(id: &str) -> Option<Result<(), String>> {
 
 const ID_PREFIX: &str = "settings-index::";
 
-fn entries() -> Arc<ActionIndex> {
-    INDEX.get_or_init(|| Arc::new(ActionIndex::new(load()))).clone()
-}
-
-fn load() -> Vec<Action> {
-    let sources = index_files()
+fn load(reading: &mut Reading) -> Vec<Action> {
+    let facts = &mut reading.facts;
+    let files = index_files(facts);
+    files.iter().for_each(|file| {
+        facts.value("modified", &file.to_string_lossy());
+    });
+    let sources = files
         .into_iter()
         .filter_map(|path| read_xml(&path))
         .collect::<Vec<_>>();
@@ -91,12 +96,13 @@ fn load() -> Vec<Action> {
             }
         }
     }
-    build(records, &mut Conditions::default())
+    build(records, facts)
 }
 
-fn index_files() -> Vec<PathBuf> {
+fn index_files(facts: &mut Facts) -> Vec<PathBuf> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let folder = PathBuf::from(root).join(r"ImmersiveControlPanel\Settings");
+    facts.value("modified", &folder.to_string_lossy());
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -244,7 +250,7 @@ fn decode_entities(value: &str) -> String {
 /// Turns records into searchable entries. Records whose condition fails on
 /// this PC, or that have no launch target, are left out, as the Start menu
 /// leaves them out.
-fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<Action> {
+fn build(records: Vec<Record>, facts: &mut Facts) -> Vec<Action> {
     let replaced = replaced_by_feature(&records);
     let mut strings: HashMap<String, Option<String>> = HashMap::new();
     let mut resolve = |source: &str| -> Option<String> {
@@ -262,11 +268,11 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<Action> {
         if !record
             .conditions
             .iter()
-            .all(|condition| conditions.holds(condition))
+            .all(|condition| facts.value("condition", condition) == YES)
         {
             continue;
         }
-        let Some((target, kind, subtitle)) = target(record, conditions) else {
+        let Some((target, kind, subtitle)) = target(record, facts) else {
             continue;
         };
         let Some(title) = record.description.as_deref().and_then(&mut resolve) else {
@@ -376,7 +382,7 @@ fn base_name(filename: &str) -> &str {
 
 fn target(
     record: &Record,
-    conditions: &mut Conditions,
+    facts: &mut Facts,
 ) -> Option<(Target, ActionKind, &'static str)> {
     let Some(link) = record.deep_link.as_deref() else {
         let id = record.policy_id.as_deref()?;
@@ -391,7 +397,7 @@ fn target(
         .as_deref()
         .is_some_and(|host| host.eq_ignore_ascii_case(WINDOWS_SECURITY_HOST))
     {
-        if !conditions.windows_security() {
+        if facts.value("condition", WINDOWS_SECURITY) != YES {
             return None;
         }
         let uri = if link.eq_ignore_ascii_case("None") {
@@ -401,12 +407,12 @@ fn target(
         };
         return Some((Target::Uri(uri), ActionKind::Page, "Windows Security"));
     }
-    Some((command_target(link)?, ActionKind::Task, "Control Panel"))
+    Some((command_target(link, facts)?, ActionKind::Task, "Control Panel"))
 }
 
 /// A Control Panel deep link: a canonical name (`Microsoft.PowerOptions\page`),
 /// a shell or protocol URI, or a command line under the Windows folder.
-fn command_target(link: &str) -> Option<Target> {
+fn command_target(link: &str, facts: &mut Facts) -> Option<Target> {
     let link = expand_environment(link.trim());
     let lower = link.to_ascii_lowercase();
     if lower.starts_with("shell:") || lower.contains("://") {
@@ -426,7 +432,7 @@ fn command_target(link: &str) -> Option<Target> {
     }
     let (file, parameters) = split_command(&link)?;
     let path = Path::new(&file);
-    (path.is_file() && is_windows_system_path(path)).then_some(Target::Command { file, parameters })
+    (is_windows_system_path(path) && facts.is_file(path)).then_some(Target::Command { file, parameters })
 }
 
 /// Splits `C:\Windows\system32\mmc.exe C:\Windows\system32\gpedit.msc` after
@@ -481,32 +487,19 @@ fn page_icon_key(uri: &str) -> &'static str {
         .map_or("settings", |(_, key)| *key)
 }
 
+/// Not a condition of the files: Windows Security is installed.
+const WINDOWS_SECURITY: &str = "windows-security";
+
 /// Evaluates `shcond://v1#Name;Negate;Key;Value;...` conditions. `Negate` is
 /// `1` when the entry shows only if the test fails. An unknown test hides the
-/// entry. Results are cached, because many entries share one test.
-#[derive(Default)]
-struct Conditions {
-    results: HashMap<String, bool>,
-    windows_security: Option<bool>,
-}
-
-impl Conditions {
-    fn holds(&mut self, condition: &str) -> bool {
-        if let Some(&result) = self.results.get(condition) {
-            return result;
-        }
-        let result = parse_condition(condition)
-            .and_then(|(name, negate, args)| evaluate(name, &args).map(|value| value != negate))
-            .unwrap_or(false);
-        self.results.insert(condition.to_string(), result);
-        result
+/// entry.
+pub(crate) fn condition_holds(condition: &str) -> bool {
+    if condition == WINDOWS_SECURITY {
+        return registry_key_exists(HKEY_CLASSES_ROOT, "windowsdefender");
     }
-
-    fn windows_security(&mut self) -> bool {
-        *self
-            .windows_security
-            .get_or_insert_with(|| registry_key_exists(HKEY_CLASSES_ROOT, "windowsdefender"))
-    }
+    parse_condition(condition)
+        .and_then(|(name, negate, args)| evaluate(name, &args).map(|value| value != negate))
+        .unwrap_or(false)
 }
 
 fn parse_condition(condition: &str) -> Option<(&str, bool, HashMap<&str, &str>)> {
@@ -597,17 +590,6 @@ fn product_type() -> Option<String> {
         r"SYSTEM\CurrentControlSet\Control\ProductOptions",
         "ProductType",
     )
-}
-
-fn split_registry_path(path: &str) -> Option<(HKEY, &str)> {
-    let (root, rest) = path.split_once('\\')?;
-    let root = match root.to_ascii_uppercase().as_str() {
-        "HKEY_LOCAL_MACHINE" | "HKLM" => HKEY_LOCAL_MACHINE,
-        "HKEY_CURRENT_USER" | "HKCU" => HKEY_CURRENT_USER,
-        "HKEY_CLASSES_ROOT" | "HKCR" => HKEY_CLASSES_ROOT,
-        _ => return None,
-    };
-    Some((root, rest))
 }
 
 fn registry_key_exists(root: HKEY, path: &str) -> bool {

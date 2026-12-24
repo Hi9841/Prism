@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::win32::WriteError;
 use crate::settings::{
@@ -14,8 +14,8 @@ use crate::settings::{
 };
 use prism_vocab::settings::{STATE_VERSION, WIN_SHORTCUT};
 use crate::{
-    apps, audio_hook, audio_osd, catalog, perf, power, query, start_menu, taskbar,
-    taskbar_alignment, taskbar_customization, theme, win_key, windows_tools,
+    apps, audio_hook, audio_osd, catalog, perf, power, query, reader, start_menu, taskbar,
+    taskbar_alignment, taskbar_customization, theme, win_key,
 };
 
 const STARTUP_SHELL_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -23,6 +23,8 @@ const STARTUP_SHELL_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// long before Explorer's taskbar, and that wait does not count.
 const STARTUP_SHELL_RETRY_ATTEMPTS: usize = 480;
 const STARTUP_ALIGNMENT_DELAY: Duration = Duration::from_secs(1);
+/// How long an opening trusts the last look at the files of every app.
+const APP_FILES_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub struct Backend {
     /// The last scan, shared with the UI.
@@ -31,6 +33,8 @@ pub struct Backend {
     /// install-folder mtimes so a long-running session can pick up new apps.
     apps_indexed_at: Mutex<Option<SystemTime>>,
     apps_scan_lock: crate::runtime::AsyncMutex,
+    /// When an opening last looked at the files of every app.
+    app_files_checked_at: Mutex<Option<Instant>>,
     file_index: catalog::FileIndex,
     intent: query::IntentStore,
     launches: query::LaunchStore,
@@ -47,6 +51,7 @@ pub fn backend() -> &'static Backend {
         apps_cache: Mutex::new(None),
         apps_indexed_at: Mutex::new(None),
         apps_scan_lock: Default::default(),
+        app_files_checked_at: Mutex::new(None),
         file_index: catalog::FileIndex::default(),
         intent: query::IntentStore::new(),
         launches: query::LaunchStore::new(),
@@ -91,7 +96,12 @@ pub fn autostart_disabled_by_user() -> bool {
 }
 
 fn apps_cache_path() -> PathBuf {
-    crate::host::data_dir().join("apps.json")
+    apps_file(&crate::host::data_dir())
+}
+
+/// The app list in the data folder.
+pub(crate) fn apps_file(folder: &Path) -> PathBuf {
+    folder.join("apps.json")
 }
 
 fn join_error(context: &str, error: crate::runtime::JoinError) -> String {
@@ -124,25 +134,20 @@ impl Backend {
         let app_data_dir = crate::host::data_dir();
         self.intent.set_path(app_data_dir.join("intent-cache.json"));
         self.launches.set_path(app_data_dir.join("launch-counts.json"));
-        catalog::warm(self.file_index.clone(), app_data_dir);
-        for warm in query::ACTION_SOURCES.iter().filter_map(|source| source.warm) {
-            crate::runtime::spawn_blocking(warm);
+        for store in query::ACTION_SOURCES.iter().filter_map(|source| source.store) {
+            let folder = app_data_dir.clone();
+            crate::runtime::spawn_blocking(move || store.warm(&folder));
         }
+        catalog::warm(self.file_index.clone(), app_data_dir);
         self.warm_apps();
     }
 
+    /// Shows the saved list, then checks it.
     fn warm_apps(&'static self) {
         crate::runtime::spawn(async move {
-            let _scan_guard = self.apps_scan_lock.lock().await;
-            if self.app_list().is_some() {
-                return;
+            if self.get_apps().await.is_ok() {
+                self.rescan_apps_if(|apps, scanned_at| apps::needs_scan(apps, scanned_at, &apps_cache_path())).await;
             }
-            let cache_path = apps_cache_path();
-            let result = crate::runtime::spawn_blocking(move || apps::scan(&cache_path)).await;
-            let Ok(Ok(index)) = result else {
-                return;
-            };
-            self.publish_app_index(index);
         });
     }
 
@@ -162,50 +167,68 @@ impl Backend {
         self.apps_cache.lock().ok()?.clone()
     }
 
-    /// On palette open, rescan when a shortcut or install folder changed, or
-    /// an indexed app was updated in place, after the in-memory index was
-    /// built. The check is off the Win-key path; the UI hears `apps-updated`
-    /// once the new list is published.
+    /// On palette open, rescan when a shortcut, an install folder, or a
+    /// registration changed, or an indexed app was updated in place, after the
+    /// in-memory index was built. The check is off the Win-key path; the UI
+    /// hears `apps-updated` once the new list is published.
     pub fn schedule_installed_apps_refresh(&'static self) {
         crate::runtime::spawn(async move {
-            let since = self.apps_indexed_at.lock().ok().and_then(|guard| *guard);
-            let Some(since) = since else {
-                return;
-            };
-            let changed = self.apps_changed_since(since).await;
-            let Ok(true) = changed else {
-                return;
-            };
-            let _scan_guard = self.apps_scan_lock.lock().await;
-            let since = self.apps_indexed_at.lock().ok().and_then(|guard| *guard);
-            let Some(since) = since else {
-                return;
-            };
-            let changed = self.apps_changed_since(since).await;
-            let Ok(true) = changed else {
-                return;
-            };
-            let cache_path = apps_cache_path();
-            let scanned =
-                crate::runtime::spawn_blocking(move || apps::scan_force(&cache_path)).await;
-            let Ok(Ok(index)) = scanned else {
-                return;
-            };
-            self.publish_app_index(index);
-            crate::host::emit(crate::host::CoreEvent::AppsUpdated);
+            // An update in place changes an icon at most. That check reads the
+            // stamps of some 400 files, so not every opening asks for it.
+            let now = Instant::now();
+            let files_too = self.app_files_checked_at.lock().is_ok_and(|mut checked_at| {
+                let due = checked_at.is_none_or(|at| now.duration_since(at) >= APP_FILES_CHECK_INTERVAL);
+                if due {
+                    *checked_at = Some(now);
+                }
+                due
+            });
+            self.rescan_apps_if(move |apps, scanned_at| {
+                apps::installs_changed_since(scanned_at)
+                    || apps::is_old(scanned_at)
+                    || files_too && apps::apps_updated_since(&apps::watched_files(apps), scanned_at)
+            })
+            .await;
         });
     }
 
-    async fn apps_changed_since(
-        &self,
-        since: SystemTime,
-    ) -> Result<bool, crate::runtime::JoinError> {
-        let apps = self.app_list();
+    /// Scans when `changed` says so of the list and the time of its scan, and
+    /// tells the UI when the scan found other apps.
+    async fn rescan_apps_if(&self, changed: impl Fn(&query::AppList, SystemTime) -> bool + Copy + Send + 'static) {
+        let is_changed = || async move {
+            let since = self.apps_indexed_at.lock().ok().and_then(|guard| *guard);
+            let (Some(apps), Some(since)) = (self.app_list(), since) else { return false };
+            crate::runtime::spawn_blocking(move || changed(&apps, since)).await.unwrap_or(false)
+        };
+        if !is_changed().await {
+            return;
+        }
+        let _scan_guard = self.apps_scan_lock.lock().await;
+        // The scan that this one waited for may have seen the change.
+        if !is_changed().await {
+            return;
+        }
+        let last = self.app_list();
+        if let Ok(index) = self.scan_apps(reader::List::Apps).await {
+            let same = last.is_some_and(|last| **last == *index.apps);
+            self.publish_app_index(index);
+            if !same {
+                crate::host::emit(crate::host::CoreEvent::AppsUpdated);
+            }
+        }
+    }
+
+    /// Scans into `apps.json` and loads the list from there.
+    async fn scan_apps(&self, list: reader::List) -> Result<apps::AppIndex, String> {
         crate::runtime::spawn_blocking(move || {
-            let files = apps.map(|apps| apps::watched_files(&apps)).unwrap_or_default();
-            apps::installs_changed_since(since) || apps::apps_updated_since(&files, since)
+            let folder = crate::host::data_dir();
+            reader::read(&folder, list)?;
+            // The reader could not write its file (a full disk, a folder
+            // without rights): scan here, for this run.
+            apps::load(&apps_file(&folder)).map_or_else(|| apps::scan_force(&apps_file(&folder)), Ok)
         })
         .await
+        .map_err(|error| join_error("app scan task failed", error))?
     }
 
     pub async fn get_apps(&self) -> Result<Arc<query::AppList>, String> {
@@ -224,27 +247,30 @@ impl Backend {
             });
             return Ok(list);
         }
-        // Off the UI thread: scanning walks the shell and extracts icons.
-        let cache_path = apps_cache_path();
-        let index = crate::runtime::spawn_blocking(move || apps::scan(&cache_path))
-            .await
-            .map_err(|e| join_error("app scan task failed", e))??;
+        // The saved list shows at once, however old: `warm_apps` checks it.
+        let saved = crate::runtime::spawn_blocking(|| apps::load(&apps_cache_path())).await.ok().flatten();
+        let index = match saved {
+            Some(index) => index,
+            None => self.scan_apps(reader::List::AllApps).await?,
+        };
         let list = self.publish_app_index(index);
         perf::finish(timer, "get_apps_scan", || format!("count={}", list.len()));
         Ok(list)
     }
 
+    /// Reads the apps, the tools and the settings of Windows again, all of it.
     pub async fn refresh_apps(&self) -> Result<Arc<query::AppList>, String> {
         let _scan_guard = self.apps_scan_lock.lock().await;
-        let cache_path = apps_cache_path();
-        let index = crate::runtime::spawn_blocking(move || {
-            let _ = windows_tools::refresh();
-            apps::scan_force(&cache_path)
-        })
-        .await
-        .map_err(|e| join_error("app scan task failed", e))??;
-        let list = self.publish_app_index(index);
-        Ok(list)
+        let stores: Vec<_> = query::ACTION_SOURCES
+            .iter()
+            .filter_map(|source| source.store)
+            .map(|store| crate::runtime::spawn_blocking(|| store.read_again(&crate::host::data_dir())))
+            .collect();
+        let index = self.scan_apps(reader::List::AllApps).await;
+        for store in stores {
+            let _ = store.await;
+        }
+        Ok(self.publish_app_index(index?))
     }
 
     fn cached_app(&self, id: &str) -> Result<apps::AppEntry, String> {

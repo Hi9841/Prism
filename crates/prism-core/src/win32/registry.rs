@@ -1,8 +1,9 @@
 //! Registry reads and writes. A `Key` closes its handle when it drops.
 
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, KEY_READ, REG_DWORD,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY, KEY_READ, REG_DWORD,
     REG_EXPAND_SZ, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 
@@ -106,6 +107,16 @@ pub(crate) fn set_dword(key: HKEY, name: &str, value: u32) -> Result<(), u32> {
     let name = wide(name);
     let error = unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&value.to_le_bytes())) };
     if error.0 == 0 { Ok(()) } else { Err(error.0 as u32) }
+}
+
+/// When the key was last written, in 100 ns units since 1601: a value of it
+/// changed, or a direct subkey came or went.
+pub(crate) fn last_write(key: HKEY) -> Option<u64> {
+    let mut written = FILETIME::default();
+    let result = unsafe {
+        RegQueryInfoKeyW(key, None, None, None, None, None, None, None, None, None, None, Some(&mut written))
+    };
+    (result.0 == 0).then_some(u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime))
 }
 
 /// The names of the subkeys, in registry order.

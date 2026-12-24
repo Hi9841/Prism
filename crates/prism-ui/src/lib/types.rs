@@ -7,6 +7,7 @@ pub use prism_core::apps::AppEntry;
 pub use prism_core::catalog::types::{
     FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, QuickAccessEntry, VolumeCoverage, VolumeState,
 };
+pub use prism_core::icons::Icon;
 pub use prism_core::power::PowerPlanHit;
 pub use prism_core::query::{Phase1Hit, Phase1Kind, Phase1Response};
 use prism_vocab::settings;
@@ -28,8 +29,7 @@ pub enum PaletteIcon {
     Emoji { char: String },
     /// `src` is a data URL shared across cache and rebuilt rows without copying.
     Image { src: Arc<str>, name: SharedString },
-    /// `icon` is a data URL shared across list rebuilds without copying.
-    App { name: SharedString, icon: Option<Arc<str>> },
+    App { name: SharedString, icon: Option<Icon> },
 }
 
 /// Typed action attached to a palette row or context menu entry.

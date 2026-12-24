@@ -1,7 +1,6 @@
 //! Palette items built from backend Phase 1 hits.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::SharedString;
 use prism_vocab::ActionSection;
@@ -99,8 +98,8 @@ fn action_palette_item(hit: &Phase1Hit) -> PaletteItem {
         None => hit.id.strip_prefix("action::").unwrap_or(&hit.id).to_owned(),
     };
     let title = SharedString::from(hit.title.clone());
-    let icon = match hit.icon.as_deref().filter(|icon| !icon.is_empty()) {
-        Some(icon) => PaletteIcon::App { name: title.clone(), icon: Some(icon.into()) },
+    let icon = match hit.icon.as_ref().filter(|icon| !icon.is_empty()) {
+        Some(icon) => PaletteIcon::App { name: title.clone(), icon: Some(icon.clone()) },
         None => PaletteIcon::Tile { icon, tint },
     };
     PaletteItem {
@@ -138,7 +137,7 @@ fn window_palette_item(hit: &Phase1Hit) -> PaletteItem {
 pub fn app_hit_palette_item(hit: &Phase1Hit) -> Option<PaletteItem> {
     let app_id = hit.app_id.as_deref().filter(|id| !id.is_empty())?;
     let title = SharedString::from(hit.title.clone());
-    let icon = hit.icon.as_deref().filter(|icon| !icon.is_empty()).map(Arc::from);
+    let icon = hit.icon.clone().filter(|icon| !icon.is_empty());
     let copy_path = hit
         .path
         .clone()

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::keys::{KeywordKey, QueryKey, TitleKey};
 use super::score::{self, Query};
 use super::{Phase1Hit, Phase1Kind};
+use crate::icons::Icon;
 
 /// Windows writes broad synonym lists for its settings ("screen saver" is a
 /// keyword of an energy page). A keyword hit stays below any title that has
@@ -142,7 +143,7 @@ pub(crate) struct Action {
     pub keywords: Vec<String>,
     pub icon_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
+    pub icon: Option<Icon>,
     pub target: Target,
 }
 
@@ -184,7 +185,7 @@ pub struct ActionIndex {
     rows: Box<[Row]>,
     titles: Box<[TitleKey]>,
     keywords: Box<[KeywordKey]>,
-    icons: Box<[Option<Box<str>>]>,
+    icons: Box<[Option<Icon>]>,
 }
 
 /// Appends texts to one text. The short ones that repeat (subtitles, icon
@@ -229,7 +230,7 @@ impl ActionIndex {
         for action in actions {
             titles.push(TitleKey::of(&action.title));
             keywords.push(KeywordKey::of(action.keywords.iter().map(String::as_str)));
-            icons.push(action.icon.map(String::into_boxed_str));
+            icons.push(action.icon);
             let (target_kind, target) = match &action.target {
                 Target::Catalog(uri) => (TargetKind::Catalog, [packer.add(uri), Span::default()]),
                 Target::Uri(uri) => (TargetKind::Uri, [packer.add(uri), Span::default()]),
@@ -379,7 +380,7 @@ impl<'a> ActionEntry<'a> {
             action_id: Some(id.to_string()),
             uri: self.page().map(str::to_string),
             icon_key: Some(self.text(row.icon_key).to_string()),
-            icon: self.index.icons[self.row].as_deref().map(str::to_string),
+            icon: self.index.icons[self.row].clone(),
             source: matches!(row.kind, ActionKind::Tool | ActionKind::Task)
                 .then(|| prism_vocab::WINDOWS_TOOL_SOURCE.to_string()),
             ..Default::default()

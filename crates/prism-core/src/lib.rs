@@ -2,6 +2,7 @@
 //! taskbar, and the Win-key bridge. No UI framework: the app that hosts the
 //! palette window installs a [`host::Host`] at startup.
 
+pub(crate) mod action_store;
 pub mod apps;
 pub mod audio;
 pub mod audio_hook;
@@ -11,11 +12,13 @@ pub mod catalog;
 pub mod drag;
 pub mod logs;
 pub mod host;
+pub mod icons;
 pub mod launch;
 pub mod palette_window;
 pub mod perf;
 pub mod power;
 pub mod query;
+pub mod reader;
 pub mod runtime;
 pub mod settings;
 pub mod settings_index;
