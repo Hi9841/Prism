@@ -14,7 +14,7 @@
 //!
 //! The handle is a synchronous handle: Windows runs one call at a time on
 //! it. Use one thread per volume for `read` and `locate`. Reads never wait
-//! for new records (see `read_with`): the caller polls.
+//! for new records (see `read_with`): `volume::NameWatch` says when to read.
 
 use std::collections::HashMap;
 use std::ffi::c_void;

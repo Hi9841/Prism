@@ -1,12 +1,22 @@
+//! The volumes of the PC, and what a volume thread waits for: a change of a
+//! name on its volume, or the signal to stop.
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
-    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDriveStringsW,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindFirstVolumeW,
+    FindNextChangeNotification, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNamesForVolumeNameW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
@@ -16,6 +26,104 @@ use crate::win32::wide;
 use super::types::VolumeInfo;
 
 const GUID_PREFIX: &str = r"\\?\Volume{";
+
+// ---------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------
+
+/// A signal that ends a sleep. Once set, it stays set.
+pub struct StopSignal(HANDLE);
+
+// SAFETY: an event handle can be used from any thread.
+unsafe impl Send for StopSignal {}
+unsafe impl Sync for StopSignal {}
+
+impl Default for StopSignal {
+    fn default() -> Self {
+        // SAFETY: no pointer goes in. It fails only when the process has no
+        // handles left; then sleeps end at their full time.
+        Self(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap_or_default())
+    }
+}
+
+impl StopSignal {
+    pub fn set(&self) {
+        // SAFETY: the handle lives as long as `self`.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    /// Waits for `limit`, or until the signal is set.
+    pub fn sleep(&self, limit: Duration) {
+        // SAFETY: the handle lives as long as `self`.
+        if unsafe { WaitForSingleObject(self.0, milliseconds(limit)) } == WAIT_FAILED {
+            std::thread::sleep(limit);
+        }
+    }
+}
+
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        // SAFETY: the handle was made in `default` and is closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn milliseconds(time: Duration) -> u32 {
+    u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1)
+}
+
+/// How a wait for a change ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    Changed,
+    /// The time is over, or the stop signal is set.
+    Quiet,
+    /// This watch says nothing any more.
+    Broken,
+}
+
+/// Tells that a name changed somewhere in a folder tree: a create, a delete, a
+/// rename, or a hard link. Waiting for it costs nothing while nothing happens.
+pub struct NameWatch(HANDLE);
+
+// SAFETY: a change notification handle can be used from any thread.
+unsafe impl Send for NameWatch {}
+
+impl NameWatch {
+    /// Starts to watch. `None` when the volume cannot do it.
+    pub fn open(root: &Path) -> Option<Self> {
+        let text = root.to_string_lossy();
+        let root = wide(&format!("{}\\", text.trim_end_matches(['\\', '/'])));
+        let names = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+        // SAFETY: `root` is NUL-terminated and outlives the call.
+        let handle = unsafe { FindFirstChangeNotificationW(PCWSTR(root.as_ptr()), true, names) };
+        handle.ok().map(Self)
+    }
+
+    /// Waits for a change since the last wait that said `Changed`.
+    pub fn wait(&self, stop: &StopSignal, limit: Duration) -> Wake {
+        // SAFETY: both handles live as long as the borrows.
+        let woken = unsafe { WaitForMultipleObjects(&[stop.0, self.0], false, milliseconds(limit)) };
+        if woken == WAIT_TIMEOUT || woken == WAIT_OBJECT_0 {
+            return Wake::Quiet;
+        }
+        // From here on the next change is kept until the next wait, so the
+        // caller can look for the changes now and loses none.
+        // SAFETY: the handle lives as long as `self`.
+        if woken.0 == WAIT_OBJECT_0.0 + 1 && unsafe { FindNextChangeNotification(self.0) }.is_ok() {
+            Wake::Changed
+        } else {
+            Wake::Broken
+        }
+    }
+}
+
+impl Drop for NameWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened in `open` and is closed once.
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
 
 pub fn discover_volumes() -> Vec<VolumeInfo> {
     let mut records = Vec::new();
@@ -478,5 +586,40 @@ fn debug_api_error(api: &str, input: &str, error: &windows::core::Error) {
                 "hresult": format!("0x{:08x}", error.code().0 as u32),
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_name_watch_wakes_for_a_new_name_and_sleeps_without_one() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/prism-watch-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("deep")).unwrap();
+        let watch = NameWatch::open(&dir).expect("a watch");
+        let stop = StopSignal::default();
+        let short = Duration::from_millis(30);
+        assert_eq!(watch.wait(&stop, short), Wake::Quiet);
+        // A change below a subfolder, also when nobody waits at that moment.
+        std::fs::write(dir.join(r"deep\new.txt"), "x").unwrap();
+        assert_eq!(watch.wait(&stop, Duration::from_secs(10)), Wake::Changed);
+        while watch.wait(&stop, short) == Wake::Changed {}
+        // The bytes of a file are no name.
+        std::fs::write(dir.join(r"deep\new.txt"), "other bytes").unwrap();
+        assert_eq!(watch.wait(&stop, short), Wake::Quiet);
+        std::fs::rename(dir.join(r"deep\new.txt"), dir.join("moved.txt")).unwrap();
+        assert_eq!(watch.wait(&stop, Duration::from_secs(10)), Wake::Changed);
+        // A stop ends a long wait.
+        stop.set();
+        let started = Instant::now();
+        while watch.wait(&stop, Duration::from_secs(60)) == Wake::Changed {}
+        stop.sleep(Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(NameWatch::open(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

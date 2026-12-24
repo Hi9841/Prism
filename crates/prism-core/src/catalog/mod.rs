@@ -7,8 +7,9 @@
 //!   every 15 s, starts or stops one volume thread for each, and saves the
 //!   snapshot when the store changed.
 //! - One OS thread per volume. A journal volume builds (or catches up from
-//!   its checkpoint), then reads the journal in a loop. A walk volume walks
-//!   at start and again every 30 minutes. A volume thread owns all writes to its volume in the store, so no two threads
+//!   its checkpoint), then reads the journal when a name changed on the volume.
+//!   A walk volume walks at start and again every 30 minutes. A
+//!   volume thread owns all writes to its volume in the store, so no two threads
 //!   change one volume.
 //! - Searches run on the blocking pool and only read the store.
 
@@ -50,6 +51,7 @@ use self::store::{
     has_snapshot_in, FileStore, FolderAt, FsChange, FsNode, ListChange, VolumeBackend, VolumeMeta, VolumeSlot,
 };
 use self::types::JournalCheckpoint;
+use self::volume::{NameWatch, StopSignal, Wake};
 use self::walk::{FolderReader, WalkOptions};
 
 /// Mount topology (usb plug, network mount) changes are rare; the discovery
@@ -77,10 +79,14 @@ const OWNED_BASE_BYTES: usize = 32 * 1024 * 1024;
 /// The reader gives its cursor to the store at most this often when no
 /// change comes with it.
 const CURSOR_PUBLISH_GAP: Duration = Duration::from_secs(5);
-/// The pause after a read that found no more records than one read gives. Reads
-/// do not wait in the kernel (see `JournalVolume::read_with`), so this is the
-/// search latency of a new file and the poll cost: one read per second per volume.
-const READ_PAUSE: Duration = Duration::from_secs(1);
+/// The time between two reads of a journal while names change: the most that a
+/// new file waits until a search finds it.
+const READ_GAP: Duration = Duration::from_secs(1);
+/// The pause between the first sign of a change and the read, so that one read
+/// gets the files that come together.
+const SETTLE_TIME: Duration = Duration::from_millis(150);
+/// The journal is also read this often with no sign of a change.
+const UNSEEN_CHANGE_INTERVAL: Duration = Duration::from_secs(60);
 /// A volume that the discovery misses keeps its entries (state Offline) for
 /// this many passes (about 1 minute). Then its entries go.
 const VOLUME_MISSING_PASSES: u32 = 4;
@@ -152,6 +158,8 @@ struct VolumeCtl {
     ntfs: bool,
     /// Set to stop the thread (volume removed, rebuild, exit).
     stop: AtomicBool,
+    /// Set together with `stop`: it ends a sleep.
+    wake: StopSignal,
     shared: RunShared,
 }
 
@@ -161,27 +169,15 @@ impl VolumeCtl {
     }
 
     /// Stops the thread of the volume, also when it sleeps.
-    fn request_stop(&self, thread: Option<&JoinHandle<()>>) {
+    fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = thread {
-            thread.thread().unpark();
-        }
+        self.wake.set();
     }
 
-    /// Sleeps for `total`. Returns false when stopped: `request_stop` wakes
-    /// it. Only the thread of the volume calls this.
+    /// Sleeps for `total`. Returns false when stopped: `request_stop` wakes it.
     fn sleep(&self, total: Duration) -> bool {
-        let end = Instant::now() + total;
-        loop {
-            if self.stopped() {
-                return false;
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return true;
-            }
-            std::thread::park_timeout(left);
-        }
+        self.wake.sleep(total);
+        !self.stopped()
     }
 }
 
@@ -432,7 +428,7 @@ impl FileIndex {
     /// checkpoints stay as they are.
     pub fn flush_for_exit(&self) {
         for run in self.core.runs.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            run.ctl.request_stop(run.thread.as_ref());
+            run.ctl.request_stop();
         }
         self.save_snapshot("exit", true);
     }
@@ -575,7 +571,7 @@ impl FileIndex {
         // volume took.
         let store = self.store();
         for leave in &leaving {
-            leave.ctl.request_stop(leave.thread.as_ref());
+            leave.ctl.request_stop();
         }
         for mut leave in leaving {
             if let Some(thread) = leave.thread.take() {
@@ -616,6 +612,7 @@ impl FileIndex {
                 mount,
                 ntfs: info.fs_type.eq_ignore_ascii_case("NTFS"),
                 stop: AtomicBool::new(false),
+                wake: StopSignal::default(),
                 shared: RunShared::new(),
             });
             let index = self.clone();
@@ -872,6 +869,7 @@ impl FileIndex {
         let exclusions = self.exclusions();
         let (slot, journal_id) = (start.slot, start.journal_id);
         let disk = VolumeDisk { journal, reader: RefCell::default(), cancel: &ctl.stop };
+        let mut pace = Pace { watch: NameWatch::open(&ctl.mount), signaled: false };
         let mut cursor = start.usn;
         let mut published = cursor;
         let mut last_publish = Instant::now();
@@ -886,6 +884,7 @@ impl FileIndex {
                 }
                 return LoopEnd::Stopped;
             }
+            let read_at = Instant::now();
             match journal.read_with(&mut buffer, cursor, journal_id) {
                 Ok(batch) => {
                     backoff = BACKOFF_START;
@@ -913,8 +912,8 @@ impl FileIndex {
                         self.emit_updated(true);
                     }
                     if !batch.more {
-                        // Poll: a stop ends the pause, and the loop handles it.
-                        ctl.sleep(READ_PAUSE);
+                        let limit = if unannounced { EMIT_GAP } else { UNSEEN_CHANGE_INTERVAL };
+                        pace.rest(ctl, read_at, batch.records.is_empty(), limit);
                     }
                 }
                 Err(JournalError::HistoryLost(message) | JournalError::NotActive(message)) => {
@@ -975,6 +974,36 @@ impl FileIndex {
             started.elapsed().as_millis(),
         );
         true
+    }
+}
+
+/// When the journal reader reads again.
+struct Pace {
+    /// `None`: the volume cannot say when a name changes. It is read each second.
+    watch: Option<NameWatch>,
+    /// The last rest ended because a name changed.
+    signaled: bool,
+}
+
+impl Pace {
+    /// Rests until the journal can have something new, for `limit` at most. A
+    /// change shows within about a second, and while many names change there is
+    /// one read each second.
+    fn rest(&mut self, ctl: &VolumeCtl, read_at: Instant, was_empty: bool, limit: Duration) {
+        // A name changed, and the journal had no record of it yet: look again.
+        let too_early = was_empty && std::mem::take(&mut self.signaled);
+        let Some(watch) = self.watch.as_ref().filter(|_| !too_early) else {
+            ctl.sleep(READ_GAP);
+            return;
+        };
+        match watch.wait(&ctl.wake, limit) {
+            Wake::Changed => {
+                self.signaled = true;
+                ctl.sleep(READ_GAP.saturating_sub(read_at.elapsed()).max(SETTLE_TIME));
+            }
+            Wake::Quiet => self.signaled = false,
+            Wake::Broken => self.watch = None,
+        }
     }
 }
 
@@ -1250,13 +1279,14 @@ mod tests {
             mount_text: "X:\\".into(),
             ntfs: true,
             stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
             shared: RunShared::new(),
         });
         assert!(ctl.sleep(Duration::from_millis(20)), "a full sleep");
         let sleeper = Arc::clone(&ctl);
         let started = Instant::now();
         let thread = std::thread::spawn(move || assert!(!sleeper.sleep(Duration::from_secs(60))));
-        ctl.request_stop(Some(&thread));
+        ctl.request_stop();
         thread.join().expect("stopped");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -1324,6 +1354,7 @@ mod tests {
             mount: root.clone(),
             ntfs: true,
             stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
             shared: RunShared::new(),
         };
         let index = FileIndex::default();
@@ -1387,7 +1418,7 @@ mod tests {
 
         // A stop leaves the volume on the old list, so the next start goes on.
         let list = use_list(&[]);
-        ctl.request_stop(None);
+        ctl.request_stop();
         assert!(!index.adopt_exclusions(&ctl, &store, slot, &list));
         assert_ne!(store.volumes()[0].exclusions, list.fingerprint());
         let _ = std::fs::remove_dir_all(dir);

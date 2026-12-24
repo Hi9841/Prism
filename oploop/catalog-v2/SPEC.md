@@ -74,7 +74,8 @@ Mutations (all under the store's write lock, short):
   symlinks are leaves; cloud placeholders are descended). Record the journal id and `NextUsn`
   **before** the walk; after the walk, replay the journal from that USN (changes during the walk).
 - Changes: one thread per NTFS volume reads the journal (unprivileged read, `ReasonMask` without
-  `USN_REASON_CLOSE` only records), once a second. `feed.rs` folds one read per FRN to
+  `USN_REASON_CLOSE` only records). It sleeps until a name changes on the volume
+  (`FindFirstChangeNotificationW`), and reads at most once a second. `feed.rs` folds one read per FRN to
   its final state, and opens a file only when the index, a listing or a walk cannot name it:
   - last reason has `FILE_DELETE` -> remove;
   - `FILE_CREATE` or `RENAME_NEW_NAME` -> resolve now with `OpenFileById` +
