@@ -3,7 +3,7 @@ use crate::{
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    may_be_right_to_left, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -390,7 +390,13 @@ impl TextLayout {
                 // PRISM PATCH 22: truncate a copy. The measure runs again for each truncation
                 // width, and a wider pass needs the runs of the full text.
                 let mut runs = runs.clone();
-                let text = if let Some(truncate_width) = truncate_width {
+                let truncated = truncate_width.filter(|_| may_be_right_to_left(&text)).and_then(|width| {
+                    let text_system = window.text_system();
+                    text_system.truncate_bidi_line(&text, font_size, width, &truncation_suffix, &mut runs)
+                });
+                let text = if let Some(truncated) = truncated {
+                    truncated
+                } else if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,

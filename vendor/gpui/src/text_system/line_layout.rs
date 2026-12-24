@@ -1,7 +1,7 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
 use collections::FxHashMap;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::{
     borrow::Borrow,
     hash::{Hash, Hasher},
@@ -26,6 +26,50 @@ pub struct LineLayout {
     pub runs: Vec<ShapedRun>,
     /// The length of the line in utf-8 bytes
     pub len: usize,
+    /// PRISM PATCH 48: the clusters of a line that has right-to-left text, from left to
+    /// right. Empty for every other line, whose glyphs have the order of the text.
+    pub bidi_clusters: Vec<BidiCluster>,
+}
+
+/// PRISM PATCH 48: the characters that the caret crosses in one step, and where they are.
+#[derive(Clone, Debug)]
+pub struct BidiCluster {
+    /// The characters in the text of the line, in utf-8 bytes.
+    pub range: Range<usize>,
+    /// The left end.
+    pub left: Pixels,
+    /// The right end.
+    pub right: Pixels,
+    /// The text starts at the right end.
+    pub right_to_left: bool,
+}
+
+impl BidiCluster {
+    fn width(&self) -> Pixels {
+        self.right - self.left
+    }
+
+    fn start_x(&self) -> Pixels {
+        if self.right_to_left { self.right } else { self.left }
+    }
+
+    fn end_x(&self) -> Pixels {
+        if self.right_to_left { self.left } else { self.right }
+    }
+
+    fn index_at(&self, right_end: bool) -> usize {
+        if self.right_to_left == right_end { self.range.start } else { self.range.end }
+    }
+}
+
+/// True for text that can need the right-to-left order: Hebrew, Arabic and the scripts
+/// beside them in Unicode, and the characters that force the order.
+pub(crate) fn may_be_right_to_left(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(ch, '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}'
+            | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}'
+            | '\u{1e800}'..='\u{1efff}')
+    })
 }
 
 /// A run of text that has been shaped .
@@ -58,6 +102,8 @@ impl LineLayout {
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
             None
+        } else if let Some(cluster) = self.cluster_at(x) {
+            Some(cluster.range.start)
         } else {
             for run in self.runs.iter().rev() {
                 for glyph in run.glyphs.iter().rev() {
@@ -73,6 +119,9 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if let Some(cluster) = self.cluster_at(x) {
+            return cluster.index_at(x > cluster.left + cluster.width() / 2.);
+        }
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -103,6 +152,9 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        if !self.bidi_clusters.is_empty() {
+            return self.bidi_x_for_index(index);
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -111,6 +163,84 @@ impl LineLayout {
             }
         }
         self.width
+    }
+
+    /// PRISM PATCH 48: the start of the first cluster at or after the index, as without
+    /// right-to-left text; at the end of the text, the end of its last cluster.
+    fn bidi_x_for_index(&self, index: usize) -> Pixels {
+        let after = self.bidi_clusters.iter().filter(|cluster| cluster.range.start >= index);
+        if let Some(cluster) = after.min_by_key(|cluster| cluster.range.start) {
+            return cluster.start_x();
+        }
+        let last = self.bidi_clusters.iter().max_by_key(|cluster| cluster.range.end);
+        last.map_or(self.width, BidiCluster::end_x)
+    }
+
+    /// The cluster at `x`, or the first or the last one when `x` is beside the text.
+    /// `None` for a line with no right-to-left text.
+    fn cluster_at(&self, x: Pixels) -> Option<&BidiCluster> {
+        let mut wide = self.bidi_clusters.iter().filter(|cluster| cluster.left < cluster.right);
+        wide.clone().find(|cluster| x < cluster.right).or_else(|| wide.next_back())
+    }
+
+    /// PRISM PATCH 48: where the caret goes from `index` with one step to the left or to
+    /// the right on the screen: always to a place further on, so that no key press is lost
+    /// between two runs. `None` when the line has no right-to-left text, and one step is
+    /// one in the text.
+    ///
+    /// An index has one place. Where the direction changes, the caret passes over the end
+    /// that belongs to the other index.
+    pub fn index_beside(&self, index: usize, to_the_right: bool) -> Option<usize> {
+        // Positions that two runs share can differ by a rounding error.
+        const SAME: Pixels = px(0.01);
+        let last = self.bidi_clusters.iter().map(|cluster| cluster.range.end).max()?;
+        let from = self.x_for_index(index);
+        let distance = |x: Pixels| if to_the_right { x - from } else { from - x };
+        let stops = self.bidi_clusters.iter().map(|cluster| (cluster.start_x(), cluster.range.start));
+        let next = stops
+            .chain([(self.x_for_index(last), last)])
+            .filter(|(x, _)| distance(*x) > SAME)
+            .min_by_key(|(x, _)| distance(*x));
+        let Some((x, next)) = next else {
+            return Some(index);
+        };
+        // Two indices can share the place: the one on this side of the cluster that the
+        // caret has crossed comes first.
+        let here = |other: Pixels| (other - x).abs() < SAME;
+        let crossed = self
+            .bidi_clusters
+            .iter()
+            .filter(|cluster| cluster.width() > SAME)
+            .find(|cluster| here(if to_the_right { cluster.right } else { cluster.left }))
+            .map(|cluster| cluster.index_at(to_the_right));
+        Some(crossed.filter(|&index| here(self.x_for_index(index))).unwrap_or(next))
+    }
+
+    /// PRISM PATCH 48: the parts of the line, from left to right, that show a range of the
+    /// text. It is one part unless the line has text in both directions.
+    pub fn spans_for_range(&self, range: Range<usize>) -> SmallVec<[Range<Pixels>; 1]> {
+        if self.bidi_clusters.is_empty() {
+            return smallvec![self.x_for_index(range.start)..self.x_for_index(range.end)];
+        }
+        let mut spans: SmallVec<[Range<Pixels>; 1]> = SmallVec::new();
+        for cluster in &self.bidi_clusters {
+            if cluster.range.start >= range.end || cluster.range.end <= range.start {
+                continue;
+            }
+            match spans.last_mut() {
+                Some(span) if cluster.left - span.end < px(0.01) => span.end = span.end.max(cluster.right),
+                _ => spans.push(cluster.left..cluster.right),
+            }
+        }
+        spans
+    }
+
+    /// PRISM PATCH 48: the clusters in the order of the text, with their widths.
+    pub(crate) fn clusters_in_text_order(&self) -> Vec<(Range<usize>, Pixels)> {
+        let mut clusters: Vec<_> =
+            self.bidi_clusters.iter().map(|cluster| (cluster.range.clone(), cluster.width())).collect();
+        clusters.sort_by_key(|(range, _)| range.start);
+        clusters
     }
 
     /// The corresponding Font at the given index
@@ -132,6 +262,11 @@ impl LineLayout {
         max_lines: Option<usize>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
+        if !self.bidi_clusters.is_empty() {
+            // PRISM PATCH 48: `WindowTextSystem::shape_text` has split the text where
+            // such a line is full.
+            return boundaries;
+        }
         let mut first_non_whitespace_ix = None;
         let mut last_candidate_ix = None;
         let mut last_candidate_x = px(0.);

@@ -78,7 +78,7 @@ uv run $H run app-search-escape --forbid launch_app
 
 Journeys are in `.agents/skills/verify-prism/journeys.json`, one object per scenario:
 `{"name", "fixture", "steps"}`. `fixture` names a file in `fixtures/` (`base`: populated data;
-`empty`: no apps, no history, file index still indexing). Add a scenario for a new proof; keep the
+`empty`: no apps, no history, file index still indexing; `rtl`: `base` with Hebrew and Arabic names). Add a scenario for a new proof; keep the
 existing ones stable, the feature map names them.
 
 A scenario can have `"dpi": 144`: the window then gets the display scale (96 = 100%, 144 = 150%) as Windows sends

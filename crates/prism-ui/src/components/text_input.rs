@@ -244,42 +244,42 @@ impl TextInput {
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), cx);
+            self.move_to(self.step(false), cx);
         } else {
-            self.move_to(self.selected_range.start, cx)
+            self.move_to(self.selection_end(false), cx)
         }
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), cx);
+            self.move_to(self.step(true), cx);
         } else {
-            self.move_to(self.selected_range.end, cx)
+            self.move_to(self.selection_end(true), cx)
         }
     }
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.previous_word(self.cursor_offset()), cx);
+        self.move_to(self.word_step(false), cx);
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.next_word(self.cursor_offset()), cx);
+        self.move_to(self.word_step(true), cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), cx);
+        self.select_to(self.step(false), cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), cx);
+        self.select_to(self.step(true), cx);
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_word(self.cursor_offset()), cx);
+        self.select_to(self.word_step(false), cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_word(self.cursor_offset()), cx);
+        self.select_to(self.word_step(true), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -486,6 +486,54 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    /// The shaped content, when it has Hebrew or Arabic text: the left and the right on the
+    /// screen are then not the start and the end of the text. GPUI draws before it handles a
+    /// key, so this is the content as it is now.
+    fn bidi_line(&self) -> Option<&ShapedLine> {
+        self.last_layout
+            .as_ref()
+            .filter(|line| !line.bidi_clusters.is_empty() && !self.content.is_empty() && line.text == self.content)
+    }
+
+    /// Where the arrow keys move the caret.
+    fn step(&self, to_the_right: bool) -> usize {
+        let caret = self.cursor_offset();
+        match self.bidi_line().and_then(|line| line.index_beside(caret, to_the_right)) {
+            // A cluster can end between a letter and its mark.
+            Some(index) if index > 0 => self.next_boundary(index - 1),
+            Some(index) => index,
+            None if to_the_right => self.next_boundary(caret),
+            None => self.previous_boundary(caret),
+        }
+    }
+
+    /// Where Ctrl and the arrow keys move the caret.
+    fn word_step(&self, to_the_right: bool) -> usize {
+        let caret = self.cursor_offset();
+        let Some(line) = self.bidi_line() else {
+            return if to_the_right { self.next_word(caret) } else { self.previous_word(caret) };
+        };
+        let distance = |index: &usize| {
+            let way = line.x_for_index(*index) - line.x_for_index(caret);
+            if to_the_right { way } else { -way }
+        };
+        // The far end of each word.
+        let words = self.content.split_word_bound_indices().filter(|(_, word)| !word.trim().is_empty());
+        words
+            .filter_map(|(start, word)| [start, start + word.len()].into_iter().max_by_key(distance))
+            .chain([0, self.content.len()])
+            .filter(|index| distance(index) > px(0.01))
+            .min_by_key(distance)
+            .unwrap_or(caret)
+    }
+
+    /// The end of the selection on the left or the right of the screen.
+    fn selection_end(&self, on_the_right: bool) -> usize {
+        let Range { start, end } = self.selected_range;
+        let mirrored = self.bidi_line().is_some_and(|line| line.x_for_index(start) > line.x_for_index(end));
+        if on_the_right != mirrored { end } else { start }
+    }
+
     /// The start of the word before `offset` (Chromium skips whitespace, then the word).
     fn previous_word(&self, offset: usize) -> usize {
         self.content
@@ -653,9 +701,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let (start, end) = (last_layout.x_for_index(range.start), last_layout.x_for_index(range.end));
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x, bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x, bounds.bottom()),
+            point(bounds.left() + start.min(end) - self.scroll_x, bounds.top()),
+            point(bounds.left() + start.max(end) - self.scroll_x, bounds.bottom()),
         ))
     }
 
@@ -679,7 +728,8 @@ struct TextElement {
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    /// One quad, or more when the selection has text in both directions.
+    selection: Vec<PaintQuad>,
     scroll_x: Pixels,
 }
 
@@ -785,7 +835,7 @@ impl Element for TextElement {
             let caret_height = font_size * 1.2;
             let caret_top = bounds.top() + (bounds.size.height - caret_height) / 2.0;
             (
-                None,
+                Vec::new(),
                 Some(fill(
                     Bounds::new(point(origin_x + cursor_pos, caret_top), size(caret_unit, caret_height)),
                     hsla(style.caret),
@@ -794,16 +844,16 @@ impl Element for TextElement {
         } else {
             let selection_height = font_size * 1.2;
             let selection_top = bounds.top() + (bounds.size.height - selection_height) / 2.0;
-            (
-                Some(fill(
+            let part = |span: Range<Pixels>| {
+                fill(
                     Bounds::from_corners(
-                        point(origin_x + line.x_for_index(selected_range.start), selection_top),
-                        point(origin_x + line.x_for_index(selected_range.end), selection_top + selection_height),
+                        point(origin_x + span.start, selection_top),
+                        point(origin_x + span.end, selection_top + selection_height),
                     ),
                     hsla(style.selection),
-                )),
-                None,
-            )
+                )
+            };
+            (line.spans_for_range(selected_range).into_iter().map(part).collect(), None)
         };
         PrepaintState { line: Some(line), cursor, selection, scroll_x }
     }
@@ -826,7 +876,7 @@ impl Element for TextElement {
         let scroll_x = prepaint.scroll_x;
         let line = prepaint.line.take().expect("shaped line");
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-            if let Some(selection) = prepaint.selection.take() {
+            for selection in prepaint.selection.drain(..) {
                 window.paint_quad(selection)
             }
             let origin = point(bounds.left() - scroll_x, bounds.top());

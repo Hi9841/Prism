@@ -1413,6 +1413,229 @@
           "capture": "after-keys"
         }
       ]
+    },
+    {
+      "name": "rtl-names",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home"
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "hebrew"
+        },
+        {
+          "key": "ctrl-backspace"
+        },
+        {
+          "type": "تقرير"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "arabic"
+        }
+      ]
+    },
+    {
+      "name": "rtl-names-150",
+      "fixture": "rtl",
+      "dpi": 144,
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home"
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "hebrew"
+        },
+        {
+          "key": "ctrl-backspace"
+        },
+        {
+          "type": "تقرير"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "arabic"
+        }
+      ]
+    },
+    {
+      "name": "rtl-field",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report דוח (1) סופי"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "typed"
+        },
+        {
+          "key": "ctrl-shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "word-selected"
+        },
+        {
+          "key": "end"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "selected-in-hebrew"
+        },
+        {
+          "key": "home"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "selected-both-ways"
+        },
+        {
+          "key": "ctrl-a"
+        },
+        {
+          "key": "backspace"
+        },
+        {
+          "type": "שלום"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "type": "ב"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "typed-one-letter-in"
+        },
+        {
+          "click": [
+            90,
+            45
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "type": "1"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "typed-at-click"
+        }
+      ]
+    },
+    {
+      "name": "rtl-toast",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "copied"
+        }
+      ]
     }
   ]
 }

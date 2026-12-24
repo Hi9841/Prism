@@ -2164,6 +2164,7 @@ dependencies = [
  "unicode-segmentation",
  "usvg",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

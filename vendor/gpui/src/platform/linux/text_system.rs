@@ -447,6 +447,7 @@ impl CosmicTextSystemState {
         }
 
         LineLayout {
+            bidi_clusters: Vec::new(),
             font_size,
             width: layout.w.into(),
             ascent: layout.max_ascent.into(),
