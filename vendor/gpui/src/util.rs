@@ -100,13 +100,16 @@ pub fn post_inc<T: Copy + From<u8> + std::ops::AddAssign>(value: &mut T) -> T {
     prev
 }
 
-/// Runs `f` and logs its duration when trace logging is enabled.
+/// Runs `f` and prints its duration when `ZED_MEASUREMENTS` is set, as `gpui_util` does.
+/// `oploop/bench/uiframes.py` counts these lines.
 #[inline]
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
-    if log::log_enabled!(log::Level::Trace) {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("ZED_MEASUREMENTS").is_some_and(|v| v == "1" || v == "true"));
+    if *ENABLED {
         let start = std::time::Instant::now();
         let result = f();
-        log::trace!("{label}: {:?}", start.elapsed());
+        eprintln!("{label}: {:?}", start.elapsed());
         result
     } else {
         f()

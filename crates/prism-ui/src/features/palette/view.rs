@@ -1969,7 +1969,7 @@ impl Palette {
                                     .text_color(hsla(t.fg_tertiary)),
                             ),
                     )
-                    .child(icon("grip-vertical", 16., t.accent))
+                    .child(icon("grip-vertical", 16., t.accent_text))
                     .into_any_element(),
             );
         }
@@ -2011,7 +2011,7 @@ impl Palette {
                         .size(r(32.))
                         .rounded(r(8.))
                         .bg(hsla(t.accent_soft))
-                        .child(icon("grip-vertical", 16., t.accent)),
+                        .child(icon("grip-vertical", 16., t.accent_text)),
                 )
                 .child(
                     div()

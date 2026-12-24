@@ -230,7 +230,8 @@
     implementation of the ten small helpers GPUI actually uses (`ResultExt`, `TryFutureExt`, `debug_panic!`,
     `maybe!`, `post_inc`, `measure`, `defer`/`Deferred`, `ArcCow`, `SanitizedPath`, `new_std_command`),
     dropping `regex`, `globset`, `rust-embed`, `async_zip`, `async-compression`, `sha2`, `tempfile`,
-    `serde_json_lenient`, and their transitive crates.
+    `serde_json_lenient`, and their transitive crates. `measure` prints when `ZED_MEASUREMENTS=1`, like the
+    original: the frame bench (`oploop/bench/uiframes.py`) reads these lines.
 40. `src/platform/windows/window.rs` (`WindowsDragDropHandler::DragEnter`) and
     `src/platform/windows/clipboard.rs` (`read_files_from_clipboard`): pass `HDROP(idata.u.hGlobal.0)`
     directly to `with_file_names` instead of dereferencing `idata.u.hGlobal.0 as *mut HDROP` (which read
