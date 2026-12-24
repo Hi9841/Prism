@@ -84,6 +84,11 @@ existing ones stable, the feature map names them.
 A scenario can have `"dpi": 144`: the window then gets the display scale (96 = 100%, 144 = 150%) as Windows sends
 it. Click points stay physical pixels.
 
+`key-during-slow-frames` proves GPUI patch 47 only with its test hook, in a debug build:
+`PRISM_TEST_SLOW_FRAMES=20 uv run $H run key-during-slow-frames` (each frame takes 20 ms longer than it needs, so the
+next one is always due). `output.log` must show two lines `late key 'down' waited` of less than 200 ms. Without the
+patch the key waits for as long as the spinner turns, the app cannot quit, and the run ends with a timeout.
+
 Steps (all from `parity.rs`):
 
 | Step | Effect |
@@ -95,6 +100,8 @@ Steps (all from `parity.rs`):
 | `{"move": [x, y]}`, `{"down": [x, y]}`, `{"up": [x, y]}` | Hover and drags. |
 | `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. `"times": 90, "every": 15` repeats it as a touchpad does. |
 | `{"wait": ms}` | Lets timers and animations finish. |
+| `{"late_key": "down", "after": 200}` | Presses a key from a `WM_TIMER`, which waits behind all posted messages, as the real keyboard does. Prints how long it waited. |
+| `{"modal_loop": 800}` | Runs a message loop of its own for this long, as a dialog or a drag does. |
 | `{"dpi": 144}` | The display gets another scale while the window is open (96 = 100%). |
 | `{"capture": "name"}` | Waits 120 ms, writes `name.png`. |
 | `{"info": true}` | Prints window, client and GPUI bounds to `output.log` (use it when clicks miss). |

@@ -284,6 +284,9 @@
     from the Direct3D build); emoji, color fonts, CJK, Arabic, Hebrew, Devanagari and Thai at 100, 150 and 200%
     (at most 3 levels); a second, inactive desktop, which is the state behind a lock or UAC screen (same frames and
     pixels, no busy wait); display changes and scale changes on an open window. Not checked: a remote session.
+    Clicks: Windows gives a click on a pixel of alpha 0 to the window below. The panel fills the window, so these are only
+    the pixels outside its rounded corners (228 at 100%). The click then takes the foreground from the palette, which
+    closes it, like any click outside.
     Limits: x86-64 only (SSE2), no paths (`Window::paint_path`; Prism draws none), `gpu_specs` is `None`.
     Why not WARP, the software renderer of Windows: with its worker threads counted, a frame takes 14-16 ms and
     each second refresh is lost at 143 Hz (`oploop/bench/uirender.py`).
@@ -303,7 +306,20 @@
     `ZED_MEASUREMENTS=1` also prints `input to frame`: from an input to the end of the first frame after it.
     Parity mode, 143 Hz, 4 processors, medians: input to finished frame 5.5 -> 1.1 ms (typing), 8.2 -> 2.0 ms (wheel),
     6.8 -> 4.1 ms (menu); idle and visible 299 -> 10 context switches a second; idle and hidden 1 -> 0.
-60. (47 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
+47. `src/platform/windows/platform.rs` (`run`, `dispatch_waiting`, `frame_of_another_loop`) and
+    `src/platform/windows/vsync.rs`: a frame goes last, after all other messages that wait, as `WM_PAINT` did before
+    patch 46. `GetMessageW` returns posted messages before the keyboard, the mouse, timers and `WM_QUIT`. When frames
+    took longer than a refresh (4K at 200%, a busy CPU), the next `WM_GPUI_FRAME` was posted before the last one
+    ended, so an animation kept every key and click waiting until it stopped, and the app could not quit. Now the
+    message loop runs what waits before it draws, in its normal order, for at most 8 ms or the time of the last frame:
+    messages that never stop cannot hold the frames back. A frame that comes to the loop of a dialog or of a drag must
+    not take that loop's messages; it steps aside until the next vertical blank, for at most 100 ms.
+    Measured with frames of about 35 ms (`PRISM_TEST_SLOW_FRAMES=20`, debug builds; a `WM_TIMER` stands in for the
+    hardware input, which nothing can make for a window in the background): a key waited up to 3,108 ms, inside another
+    loop forever; now 11 to 46 ms. The journey `key-during-slow-frames` keeps it that way.
+    The refresh interval is read when it is needed (1 us), not once at the start: a dock or a power-saving panel
+    changes it.
+60. (48 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
     icons draw with a rasterizer of 100 lines, not with `resvg`, `usvg` and `tiny-skia`. All icons of Prism are strokes
     with round caps and joins. The build script of prism-ui reads the SVG files with `usvg` and writes the geometry in a
     compact format (`SvgRenderer` describes it); the app has no SVG parser. The mask is the area coverage of each line,

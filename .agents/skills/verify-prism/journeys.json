@@ -1381,6 +1381,38 @@
           "capture": "after-the-new-reply"
         }
       ]
+    },
+    {
+      "name": "key-during-slow-frames",
+      "fixture": "empty",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 900
+        },
+        {
+          "late_key": "down",
+          "after": 200
+        },
+        {
+          "wait": 600
+        },
+        {
+          "late_key": "down",
+          "after": 200
+        },
+        {
+          "modal_loop": 600
+        },
+        {
+          "wait": 200
+        },
+        {
+          "capture": "after-keys"
+        }
+      ]
     }
   ]
 }
