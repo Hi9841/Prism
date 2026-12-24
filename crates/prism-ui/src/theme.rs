@@ -185,6 +185,17 @@ pub(crate) fn custom_accent_colors(color: Rgba) -> (Rgba, Rgba, Rgba) {
     (oklch(l, c, h, 1.0), oklch(l + 0.05, c, h, 1.0), fg)
 }
 
+/// The accent at a lightness that reads as text: the fill tone alone is about 3:1 on
+/// the light shell.
+fn readable_accent(accent: Rgba, mode: Mode) -> Rgba {
+    let (l, c, h) = to_oklch(accent);
+    let l = match mode {
+        Mode::Dark => l.max(0.74),
+        Mode::Light => l.min(0.5),
+    };
+    oklch(l, c, h, 1.0)
+}
+
 pub const BACKGROUND_PRESETS: [(&str, f32, f32); 5] =
     [("Graphite", 0.0, 0.0), ("Ocean", 0.05, 240.0), ("Forest", 0.045, 158.0), ("Plum", 0.05, 318.0), ("Ember", 0.05, 38.0)];
 
@@ -281,6 +292,8 @@ pub struct Theme {
     pub scroll_hover: Rgba,
     pub accent: Rgba,
     pub accent_strong: Rgba,
+    /// The accent as text or an icon on the theme's own surfaces.
+    pub accent_text: Rgba,
     pub accent_fg: Rgba,
     pub accent_soft: Rgba,
     pub accent_softer: Rgba,
@@ -293,6 +306,7 @@ impl Theme {
         let common = |t: Theme| Theme {
             accent,
             accent_strong,
+            accent_text: readable_accent(accent, mode),
             accent_fg,
             accent_soft: fade(accent, 17.0),
             accent_softer: fade(accent, 9.0),
@@ -335,6 +349,7 @@ impl Theme {
                 scroll_hover: white(0.2),
                 accent,
                 accent_strong,
+                accent_text: accent,
                 accent_fg,
                 accent_soft: accent,
                 accent_softer: accent,
@@ -375,6 +390,7 @@ impl Theme {
                 scroll_hover: black(0.2),
                 accent,
                 accent_strong,
+                accent_text: accent,
                 accent_fg,
                 accent_soft: accent,
                 accent_softer: accent,
@@ -454,12 +470,12 @@ impl Theme {
     /// surface in both themes (the old left-edge wash over surface-active read
     /// weaker than a hovered row on the light theme).
     pub fn row_selected_fill(&self) -> Rgba {
-        fade(self.accent, 24.0)
+        fade(self.accent, if self.mode == Mode::Dark { 20.0 } else { 16.0 })
     }
 
     /// The selected row's 1px ring.
     pub fn row_selected_ring(&self) -> Rgba {
-        fade(self.accent, if self.mode == Mode::Dark { 60.0 } else { 72.0 })
+        fade(self.accent, if self.mode == Mode::Dark { 36.0 } else { 44.0 })
     }
 
     /// `color-mix(in oklab, var(--accent) 13%, var(--t-surface-active))`.
@@ -594,3 +610,49 @@ pub fn tabular_nums<E: Styled>(mut element: E) -> E {
 pub const FONT_SANS: &str = "Segoe UI Variable Text";
 pub const FONT_SANS_FALLBACK: &str = "Segoe UI";
 pub const FONT_MONO: &str = "Cascadia Code";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Rgba) -> f32 {
+        0.2126 * decode(c.r) + 0.7152 * decode(c.g) + 0.0722 * decode(c.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn accent_text_reads_on_the_shell_and_on_a_selected_row_in_both_themes() {
+        let customs = ["#ff7a1a", "#ffe600", "#101010", "#ffffff"].map(|hex| Rgba::try_from(hex).ok());
+        for mode in [Mode::Dark, Mode::Light] {
+            for accent in Accent::ALL {
+                for custom in customs.into_iter().chain([None]) {
+                    let t = Theme::new(mode, accent, custom, None);
+                    let shell = t.shell_solid.from;
+                    let selected = over(t.row_selected_fill(), shell);
+                    for (surface, name) in [(shell, "shell"), (selected, "selected row")] {
+                        let ratio = contrast(t.accent_text, surface);
+                        assert!(ratio >= 4.5, "{mode:?} {accent:?} {custom:?} on {name}: {ratio:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_text_reads_on_a_selected_row_in_both_themes() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for accent in Accent::ALL {
+                let t = Theme::new(mode, accent, None, None);
+                let selected = over(t.row_selected_fill(), t.shell_solid.from);
+                for (text, name) in [(t.fg, "title"), (t.fg_secondary, "detail")] {
+                    let ratio = contrast(text, selected);
+                    assert!(ratio >= 4.5, "{mode:?} {accent:?} {name}: {ratio:.2}");
+                }
+            }
+        }
+    }
+}
