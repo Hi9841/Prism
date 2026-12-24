@@ -74,8 +74,8 @@ Mutations (all under the store's write lock, short):
   symlinks are leaves; cloud placeholders are descended). Record the journal id and `NextUsn`
   **before** the walk; after the walk, replay the journal from that USN (changes during the walk).
 - Changes: one thread per NTFS volume reads the journal (unprivileged read, `ReasonMask` without
-  `USN_REASON_CLOSE` only records, `BytesToWaitFor` = 1 with a timeout so it blocks instead of
-  polling; or poll every 1 s). Fold one read batch per FRN to its final state:
+  `USN_REASON_CLOSE` only records), once a second. `feed.rs` folds one read per FRN to
+  its final state, and opens a file only when the index, a listing or a walk cannot name it:
   - last reason has `FILE_DELETE` -> remove;
   - `FILE_CREATE` or `RENAME_NEW_NAME` -> resolve now with `OpenFileById` +
     `GetFileInformationByHandleEx(FileNameInfo)` (path below the volume root; take the last
@@ -104,17 +104,23 @@ no parsing per entry beyond the checksum), then replay each journal from its che
 is the write-ahead log. A bad checksum or an unknown version -> rebuild. Target size: about 100-150
 MB for 5.3 M entries (from 6.26 GB).
 
-### Exclusions (owner approved 2026-11-16)
+### Exclusions (owner approved 2026-11-16; rules and migration 2026-12-24)
 
-Default list, matched on the lowercase folder name or a path below a volume root; folders matched are
-kept as one excluded entry (so the journal filter can see them) and not descended:
-`$recycle.bin`, `system volume information`, `node_modules`, `.git`, `__pycache__`, `.gradle`,
-`<home>\.cargo\registry`, `<home>\.rustup\toolchains`, `<home>\.nuget\packages`,
-`<home>\appdata\local\temp`, `c:\windows\winsxs`, `c:\windows\installer`,
-`c:\programdata\microsoft\windows\containers`, Prism's own app data folder.
-`file-index-exclusions.txt` in the app data folder (one folder name or absolute path per line, `#`
-comments) replaces the default list when it exists. Prism writes the default list to that file on first
-start, so the owner can edit it. A changed list takes effect at the next start (full re-walk). This ends the "full coverage" policy: log it in `migration/RULEBOOK.md` deviations.
+`catalog/exclusions.rs` has the rules, the built-in list, and `file-index-exclusions.txt`. A folder that
+a rule takes stays as one excluded entry: a search finds it by its name, the journal reader sees it, and
+nothing below it is in the index. Typing its path lists it from the disk.
+
+- A rule is a folder name, an absolute path, the end of a path (`build\tmp`), a name at any depth below a
+  path (`<home>\appdata\**\cache`), a name beside another entry (`target <beside> cargo.toml`), or
+  `<cachedir.tag>`: a folder that holds a `CACHEDIR.TAG` file with the signature of that standard.
+- A built-in rule must hold on any PC and must not hide a folder that a person made. A word that people use
+  (`build`, `target`, `lib`) needs a second sign. `dist`, `vendor`, `packages` and `bin` have no rule.
+- The file is the whole list, and the user owns it. `# prism-defaults: N` says which built-in list it was
+  offered. An update adds only the rules that are newer than N and takes out the ones that Prism retired. A
+  built-in rule that the user deleted stays deleted, and no other built-in rule takes that folder.
+- A changed list costs no walk (`FileStore::compare_exclusions`): the names in the index say which folders
+  go. Only a folder that no rule takes any more is walked. `exclusions_audit` shows what a list does to a
+  copy of an index.
 
 ### Migration
 

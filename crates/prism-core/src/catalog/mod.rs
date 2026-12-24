@@ -8,10 +8,12 @@
 //!   snapshot when the store changed.
 //! - One OS thread per volume. A journal volume builds (or catches up from
 //!   its checkpoint), then reads the journal in a loop. A walk volume walks
-//!   at start and again every 30 minutes. A volume thread owns all writes to
-//!   its volume in the store, so no two threads change one volume.
+//!   at start and again every 30 minutes. A volume thread owns all writes to its volume in the store, so no two threads
+//!   change one volume.
 //! - Searches run on the blocking pool and only read the store.
 
+pub mod exclusions;
+pub mod feed;
 pub mod journal;
 pub mod search;
 pub mod snapshot;
@@ -20,7 +22,8 @@ pub mod types;
 pub mod volume;
 pub mod walk;
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -40,12 +43,14 @@ pub use types::{
     VolumeInfo, VolumeState,
 };
 
+use self::exclusions::Exclusions;
+use self::feed::VolumeDisk;
 use self::journal::{journal_continuity, JournalContinuity, JournalError, JournalVolume};
 use self::store::{
-    has_snapshot_in, FileStore, FsChange, FsNode, VolumeBackend, VolumeMeta, VolumeSlot,
+    has_snapshot_in, FileStore, FolderAt, FsChange, FsNode, ListChange, VolumeBackend, VolumeMeta, VolumeSlot,
 };
 use self::types::JournalCheckpoint;
-use self::walk::{Exclusions, WalkOptions};
+use self::walk::{FolderReader, WalkOptions};
 
 /// Mount topology (usb plug, network mount) changes are rare; the discovery
 /// pass calls GetVolumeInformationW on every volume, which can block for
@@ -72,10 +77,10 @@ const OWNED_BASE_BYTES: usize = 32 * 1024 * 1024;
 /// The reader gives its cursor to the store at most this often when no
 /// change comes with it.
 const CURSOR_PUBLISH_GAP: Duration = Duration::from_secs(5);
-/// The pause after a read that found no record. Reads do not wait in the
-/// kernel (see `JournalVolume::read_with`), so this is the search latency of a
-/// new file and the poll cost: one read per second per volume.
-const EMPTY_READ_PAUSE: Duration = Duration::from_secs(1);
+/// The pause after a read that found no more records than one read gives. Reads
+/// do not wait in the kernel (see `JournalVolume::read_with`), so this is the
+/// search latency of a new file and the poll cost: one read per second per volume.
+const READ_PAUSE: Duration = Duration::from_secs(1);
 /// A volume that the discovery misses keeps its entries (state Offline) for
 /// this many passes (about 1 minute). Then its entries go.
 const VOLUME_MISSING_PASSES: u32 = 4;
@@ -84,7 +89,6 @@ const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// `file-index-updated` is sent at most this often while changes arrive.
 const EMIT_GAP: Duration = Duration::from_secs(2);
-const EXCLUSIONS_FILE: &str = "file-index-exclusions.txt";
 
 pub fn catalog_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -93,179 +97,6 @@ pub fn catalog_debug_enabled() -> bool {
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
-}
-
-// ---------------------------------------------------------------------------
-// Exclusion list file
-// ---------------------------------------------------------------------------
-
-const EXCLUSIONS_HEADER: &str = "\
-# Prism file index: folders that Prism does not index.
-# One item on each line. Blank lines and lines that start with # are ignored.
-# A folder name (node_modules) matches a folder of that name anywhere.
-# An absolute path (C:\\Work\\cache) matches only that folder.
-# <home> stands for your user folder.
-# Prism reads this file when it starts. A changed list starts a new full walk.
-";
-
-/// The items of an exclusion file: one for each line that is not blank and
-/// not a comment.
-fn parse_exclusion_list(text: &str) -> Vec<String> {
-    text.trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect()
-}
-
-/// The text of an exclusion file: the format header and one item for each line.
-fn format_exclusion_file(items: &[String]) -> String {
-    let mut text = String::from(EXCLUSIONS_HEADER);
-    for item in items {
-        text.push_str(item);
-        text.push('\n');
-    }
-    text
-}
-
-/// A number for a list that does not change with the order or the case of
-/// its items (FNV-1a over the sorted lowercase items).
-fn exclusion_fingerprint(items: &[String]) -> u64 {
-    let mut lowered: Vec<String> = items.iter().map(|item| item.trim().to_lowercase()).collect();
-    lowered.sort();
-    lowered.dedup();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for item in &lowered {
-        for byte in item.bytes().chain(std::iter::once(b'\n')) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
-/// Reads the exclusion file of the app data folder. When it does not exist,
-/// writes the default list there and returns it. A file that cannot be read
-/// gives the default list for this run.
-fn load_exclusion_list(app_data_dir: &Path) -> Vec<String> {
-    let path = app_data_dir.join(EXCLUSIONS_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse_exclusion_list(&text),
-        Err(error) => {
-            let items = Exclusions::default_entries(app_data_dir);
-            if error.kind() == std::io::ErrorKind::NotFound {
-                let _ = std::fs::create_dir_all(app_data_dir);
-                if let Err(error) = std::fs::write(&path, format_exclusion_file(&items)) {
-                    eprintln!("[Prism Catalog] cannot write {}: {error}", path.display());
-                }
-            } else {
-                eprintln!("[Prism Catalog] cannot read {}: {error}", path.display());
-            }
-            items
-        }
-    }
-}
-
-/// The exclusion list of this run, as the walk and the journal use it.
-struct ExclusionSet {
-    matcher: Exclusions,
-    fingerprint: u64,
-}
-
-impl ExclusionSet {
-    fn new(items: &[String]) -> Self {
-        Self { matcher: Exclusions::new(items), fingerprint: exclusion_fingerprint(items) }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pure helpers of the journal reader
-// ---------------------------------------------------------------------------
-
-/// The folders in `changes` that were not live, shown folders before the
-/// changes: a folder that came in from the recycle bin, an excluded folder,
-/// another volume, or that was an excluded folder with another name. The
-/// journal gives no record for what is inside them, so the caller walks
-/// them. A folder whose parent is also in the list is left out: the walk of
-/// the parent covers it. `was_accepted` is asked before the changes are
-/// applied.
-fn folders_to_walk(changes: &[FsChange], was_accepted: &dyn Fn(u64) -> bool) -> Vec<u64> {
-    let new: Vec<(u64, u64)> = changes
-        .iter()
-        .filter_map(|change| match change {
-            FsChange::Upsert(node)
-                if node.is_dir && !node.excluded && !node.link && !was_accepted(node.record) =>
-            {
-                Some((node.record, node.parent_record))
-            }
-            _ => None,
-        })
-        .collect();
-    let records: HashSet<u64> = new.iter().map(|(record, _)| *record).collect();
-    new.into_iter()
-        .filter(|(_, parent)| !records.contains(parent))
-        .map(|(record, _)| record)
-        .collect()
-}
-
-/// Resolves the path of a newly visible folder `record` from a staged journal
-/// `changes` batch BEFORE `changes` are applied to `store`. Handles parents
-/// renamed or moved earlier in the same batch as well as existing live parents.
-fn resolve_staged_folder_path(
-    store: &FileStore,
-    slot: VolumeSlot,
-    record: u64,
-    changes: &[FsChange],
-) -> Option<String> {
-    let mut dir_upserts: HashMap<u64, &FsNode> = HashMap::new();
-    for change in changes {
-        if let FsChange::Upsert(node) = change {
-            if node.is_dir {
-                dir_upserts.insert(node.record, node);
-            }
-        }
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    let mut visited: HashSet<u64> = HashSet::new();
-    let mut cur = record;
-    while let Some(node) = dir_upserts.get(&cur) {
-        if node.excluded || !visited.insert(cur) {
-            return None;
-        }
-        parts.push(&node.name);
-        cur = node.parent_record;
-    }
-    let mut path = store.folder_path(slot, cur)?;
-    for part in parts.into_iter().rev() {
-        path.push('\\');
-        path.push_str(part);
-    }
-    Some(path)
-}
-
-/// The nodes of a walk of folder `root` as upserts, each folder before its
-/// contents (the walk can send them in any order). A node whose parent is
-/// not below `root` is dropped.
-fn order_subtree(root: u64, nodes: Vec<FsNode>) -> Vec<FsChange> {
-    let mut by_parent: HashMap<u64, Vec<FsNode>> = HashMap::new();
-    for node in nodes {
-        by_parent.entry(node.parent_record).or_default().push(node);
-    }
-    let mut ordered = Vec::new();
-    let mut parents = vec![root];
-    let mut next = 0;
-    while next < parents.len() {
-        let parent = parents[next];
-        next += 1;
-        for child in by_parent.remove(&parent).unwrap_or_default() {
-            if child.is_dir && !child.excluded {
-                parents.push(child.record);
-            }
-            ordered.push(FsChange::Upsert(child));
-        }
-    }
-    ordered
 }
 
 // ---------------------------------------------------------------------------
@@ -404,7 +235,7 @@ struct Core {
     store: RwLock<Arc<FileStore>>,
     search_generation: AtomicU64,
     app_data_dir: RwLock<PathBuf>,
-    exclusions: RwLock<Arc<ExclusionSet>>,
+    exclusions: RwLock<Arc<Exclusions>>,
     runs: Mutex<HashMap<String, Run>>,
     /// Held while volume threads start or stop.
     reconcile: Mutex<()>,
@@ -428,13 +259,12 @@ pub struct FileIndex {
 
 impl Default for FileIndex {
     fn default() -> Self {
-        let no_exclusions = Arc::new(ExclusionSet::new(&[]));
         Self {
             core: Arc::new(Core {
                 store: RwLock::new(Arc::new(FileStore::new())),
                 search_generation: AtomicU64::new(0),
                 app_data_dir: RwLock::new(PathBuf::from(".")),
-                exclusions: RwLock::new(no_exclusions),
+                exclusions: RwLock::default(),
                 runs: Mutex::new(HashMap::new()),
                 reconcile: Mutex::new(()),
                 loaded: AtomicBool::new(false),
@@ -477,9 +307,7 @@ impl FileIndex {
 
     fn load_exclusions(&self) {
         let dir = self.core.app_data_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let items = load_exclusion_list(&dir);
-        *self.core.exclusions.write().unwrap_or_else(|e| e.into_inner()) =
-            Arc::new(ExclusionSet::new(&items));
+        *self.core.exclusions.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(exclusions::load(&dir));
     }
 
     /// The store, for checks and probes (`examples/index_probe.rs`).
@@ -492,7 +320,7 @@ impl FileIndex {
         self.core.store.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn exclusions(&self) -> Arc<ExclusionSet> {
+    fn exclusions(&self) -> Arc<Exclusions> {
         self.core.exclusions.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -835,16 +663,15 @@ impl FileIndex {
     }
 
     /// Walks `ctl.mount` directly into the store with `meta` over one bounded
-    /// batch channel. Cold first builds use full thread scaling without EcoQoS
-    /// so the user gets searchable results quickly; background refreshes stay
-    /// throttled. `Ok(None)`: stopped. The old entries stay when the walk fails.
+    /// batch channel. A first build uses more threads and no EcoQoS so the user
+    /// gets searchable results quickly. The old entries stay when the walk fails.
     fn walk_into_store(
         &self,
         ctl: &VolumeCtl,
         meta: VolumeMeta,
         synthetic: bool,
         fast_build: bool,
-    ) -> Result<Option<VolumeSlot>, String> {
+    ) -> Result<Walked, String> {
         let store = self.store();
         let exclusions = self.exclusions();
         ctl.shared.progress.store(0, Ordering::Relaxed);
@@ -853,33 +680,24 @@ impl FileIndex {
             background_throttle: !fast_build,
             synthetic,
         };
-        let failed = AtomicBool::new(false);
         let build_started = Instant::now();
-        let (slot, walked) = std::thread::scope(|scope| {
+        let mut walked = Err("the walk thread failed".to_string());
+        let slot = std::thread::scope(|scope| {
             let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
-            let (matcher, stop, progress, failed_flag) =
-                (&exclusions.matcher, &ctl.stop, &ctl.shared.progress, &failed);
+            let (matcher, stop, progress) = (&*exclusions, &ctl.stop, &ctl.shared.progress);
             let root = ctl.mount.as_path();
             let walker = scope.spawn(move || {
-                let result = walk::walk_volume_to_sender(
-                    root,
-                    matcher,
-                    stop,
-                    options,
-                    sender,
-                    Some(progress),
-                );
-                if result.is_err() {
-                    failed_flag.store(true, Ordering::SeqCst);
+                walk::walk_volume_to_sender(root, matcher, stop, options, sender, Some(progress))
+            });
+            // The nodes end before the walk says whether it failed. The new
+            // entries go live only after that.
+            store.replace_volume_batched_checked(meta, receiver, || {
+                if let Ok(result) = walker.join() {
+                    walked = result;
                 }
-                result
-            });
-            let slot = store.replace_volume_batched_checked(meta, receiver, || {
-                !failed.load(Ordering::SeqCst)
-            });
-            (slot, walker.join())
+                walked.is_ok()
+            })
         });
-        let walked = walked.map_err(|_| "the walk thread failed".to_string())?;
         match (slot, walked) {
             (Some(slot), Ok(stats)) => {
                 eprintln!(
@@ -892,9 +710,9 @@ impl FileIndex {
                     build_started.elapsed().as_millis(),
                     options.threads,
                 );
-                Ok(Some(slot))
+                Ok(Walked::Replaced(slot))
             }
-            (_, Err(_)) if ctl.stopped() => Ok(None),
+            (_, Err(_)) if ctl.stopped() => Ok(Walked::Stopped),
             (_, Err(error)) => Err(error),
             (None, Ok(_)) => Err("the walk did not finish".to_string()),
         }
@@ -908,7 +726,7 @@ impl FileIndex {
             backend,
             journal_id: 0,
             next_usn: 0,
-            exclusions: self.exclusions().fingerprint,
+            exclusions: self.exclusions().fingerprint(),
         }
     }
 
@@ -926,11 +744,11 @@ impl FileIndex {
                 self.walk_into_store(ctl, meta, true, fast)
             };
             let wait = match result {
-                Ok(Some(_)) => {
+                Ok(Walked::Replaced(_)) => {
                     self.finish_build(ctl, VolumeState::Ready, true);
                     WALK_VOLUME_INTERVAL
                 }
-                Ok(None) => return,
+                Ok(Walked::Stopped) => return,
                 Err(error) => {
                     eprintln!("[Prism Catalog] walk of {} failed: {error}", ctl.mount_text);
                     self.finish_build(ctl, VolumeState::Error, true);
@@ -996,7 +814,7 @@ impl FileIndex {
     ) -> Result<Option<JournalStart>, JournalError> {
         let query = journal.query()?;
         let store = self.store();
-        let fingerprint = self.exclusions().fingerprint;
+        let exclusions = self.exclusions();
         let stored = if force {
             None
         } else {
@@ -1004,7 +822,6 @@ impl FileIndex {
                 meta.volume_id == ctl.volume_id
                     && meta.backend == VolumeBackend::Journal
                     && meta.mount_path.eq_ignore_ascii_case(&ctl.mount_text)
-                    && meta.exclusions == fingerprint
             })
         };
         let checkpoint = stored
@@ -1015,11 +832,15 @@ impl FileIndex {
                 let (Some(meta), Some(slot)) = (stored, store.volume_slot(&ctl.volume_id)) else {
                     return Err(JournalError::Failed("the saved volume is missing".to_string()));
                 };
+                let new_list = meta.exclusions != exclusions.fingerprint();
+                if new_list && !self.adopt_exclusions(ctl, &store, slot, &exclusions) {
+                    return Ok(None);
+                }
                 Ok(Some(JournalStart {
                     slot,
                     journal_id: meta.journal_id,
                     usn: meta.next_usn,
-                    rebuilt: false,
+                    rebuilt: new_list,
                 }))
             }
             JournalContinuity::Rebuild(reason) => {
@@ -1030,10 +851,9 @@ impl FileIndex {
                 meta.journal_id = query.journal_id;
                 meta.next_usn = query.next_usn;
                 let fast = force || store.volume_slot(&ctl.volume_id).is_none();
-                let slot = self
-                    .walk_into_store(ctl, meta, false, fast)
-                    .map_err(JournalError::Failed)?;
-                Ok(slot.map(|slot| JournalStart {
+                let walked = self.walk_into_store(ctl, meta, false, fast).map_err(JournalError::Failed)?;
+                let Walked::Replaced(slot) = walked else { return Ok(None) };
+                Ok(Some(JournalStart {
                     slot,
                     journal_id: query.journal_id,
                     usn: query.next_usn,
@@ -1045,12 +865,13 @@ impl FileIndex {
 
     /// Reads the journal and applies it, until the thread stops or the
     /// journal loses its history. The cursor is local. The store gets it with
-    /// each batch that has records, and at most every `CURSOR_PUBLISH_GAP`
-    /// otherwise (and when the loop stops).
+    /// each batch that changes an entry, and at most every
+    /// `CURSOR_PUBLISH_GAP` otherwise (and when the loop stops).
     fn read_loop(&self, ctl: &VolumeCtl, journal: &JournalVolume, start: &JournalStart) -> LoopEnd {
         let store = self.store();
         let exclusions = self.exclusions();
         let (slot, journal_id) = (start.slot, start.journal_id);
+        let disk = VolumeDisk { journal, reader: RefCell::default(), cancel: &ctl.stop };
         let mut cursor = start.usn;
         let mut published = cursor;
         let mut last_publish = Instant::now();
@@ -1067,69 +888,33 @@ impl FileIndex {
             }
             match journal.read_with(&mut buffer, cursor, journal_id) {
                 Ok(batch) => {
-                    if batch.records.is_empty() {
-                        backoff = BACKOFF_START;
-                        cursor = batch.next_usn;
-                        if cursor != published && last_publish.elapsed() >= CURSOR_PUBLISH_GAP {
-                            self.publish_cursor(&store, slot, journal_id, cursor);
-                            published = cursor;
-                            last_publish = Instant::now();
-                        }
-                        if unannounced && last_emit.elapsed() >= EMIT_GAP {
-                            unannounced = false;
-                            last_emit = Instant::now();
-                            self.emit_updated(true);
-                        }
-                        // Poll: a stop ends the pause, and the loop handles it.
-                        ctl.sleep(EMPTY_READ_PAUSE);
-                        continue;
-                    }
-                    let accepts = |record: u64| store.accepts_children(slot, record);
-                    let changes = journal.changes(&batch, &accepts, &exclusions.matcher);
-                    let folders = folders_to_walk(&changes, &accepts);
-                    // Most batches of build churn are records in excluded
-                    // folders: they change no entry, and the UI keeps its
-                    // results and previews.
-                    let changed = if folders.is_empty() {
-                        store.apply_and_checkpoint(slot, &changes, journal_id, batch.next_usn)
-                    } else {
-                        // Walk newly visible folders BEFORE mutating the store so
-                        // every snapshot sees either pre-batch or complete post-batch
-                        // state with all descendants and the advanced checkpoint.
-                        let Some(staged) = self.stage_new_folders(
-                            ctl,
-                            &store,
-                            slot,
-                            &folders,
-                            &changes,
-                            &exclusions.matcher,
-                        ) else {
-                            if ctl.stopped() {
-                                continue;
-                            }
-                            eprintln!(
-                                "[Prism Catalog] a new folder of {} was not walked, trying again",
-                                ctl.mount_text
-                            );
-                            if !ctl.sleep(backoff) {
-                                continue;
-                            }
-                            backoff = (backoff * 2).min(BACKOFF_MAX);
-                            continue;
-                        };
-                        store.apply_and_checkpoint(slot, &staged, journal_id, batch.next_usn);
-                        true
-                    };
                     backoff = BACKOFF_START;
-                    self.core.cursor_moved.store(true, Ordering::SeqCst);
+                    // `None`: a walk was stopped. The next run reads the batch again.
+                    let index = (&*store, slot);
+                    let Some(changes) = feed::changes_of(&batch.records, &index, &disk, &exclusions) else {
+                        continue;
+                    };
                     cursor = batch.next_usn;
-                    published = cursor;
-                    last_publish = Instant::now();
-                    unannounced |= changed;
+                    // Most records of a build are about excluded folders. They
+                    // change no entry, and the UI keeps its results.
+                    if !changes.is_empty() {
+                        unannounced |= store.apply_and_checkpoint(slot, &changes, journal_id, cursor);
+                        self.core.cursor_moved.store(true, Ordering::SeqCst);
+                    } else if cursor != published && last_publish.elapsed() >= CURSOR_PUBLISH_GAP {
+                        self.publish_cursor(&store, slot, journal_id, cursor);
+                    }
+                    if !changes.is_empty() || last_publish.elapsed() >= CURSOR_PUBLISH_GAP {
+                        published = cursor;
+                        last_publish = Instant::now();
+                    }
                     if unannounced && last_emit.elapsed() >= EMIT_GAP {
                         unannounced = false;
                         last_emit = Instant::now();
                         self.emit_updated(true);
+                    }
+                    if !batch.more {
+                        // Poll: a stop ends the pause, and the loop handles it.
+                        ctl.sleep(READ_PAUSE);
                     }
                 }
                 Err(JournalError::HistoryLost(message) | JournalError::NotActive(message)) => {
@@ -1154,47 +939,49 @@ impl FileIndex {
         self.core.cursor_moved.store(true, Ordering::SeqCst);
     }
 
-    /// Walks every newly visible folder before mutating the store, returning
-    /// `changes` followed by the ordered descendants of each walked folder.
-    /// Returns `None` only when stopped (leaving the store untouched).
-    fn stage_new_folders(
-        &self,
-        ctl: &VolumeCtl,
-        store: &FileStore,
-        slot: VolumeSlot,
-        folders: &[u64],
-        changes: &[FsChange],
-        exclusions: &Exclusions,
-    ) -> Option<Vec<FsChange>> {
-        let mut staged = changes.to_vec();
-        for &record in folders {
-            let Some(path) = resolve_staged_folder_path(store, slot, record, changes) else {
-                continue;
-            };
-            let mut nodes = Vec::new();
-            // One thread: a build makes thousands of new folders, and most hold a
-            // few entries. Multiple threads per folder cost more than the walk.
-            let result = walk::walk_volume_threads(
-                Path::new(&path),
-                exclusions,
-                &ctl.stop,
-                1,
-                false,
-                &mut |node| nodes.push(node),
-            );
-            match result {
-                Ok(_) => staged.extend(order_subtree(record, nodes)),
-                // Stopped (exit, rebuild): store was never touched; next run replays batch.
-                Err(_) if ctl.stopped() => return None,
-                // Any other error does not go away on a retry (folder is gone or
-                // unreadable): keep the folder entry without blocking the reader.
-                Err(error) => {
-                    eprintln!("[Prism Catalog] walk of new folder {path} failed: {error}");
-                }
+    /// Brings the entries of a volume in line with a changed exclusion list, with
+    /// no new walk of the volume: what a rule takes now goes out of the index,
+    /// and only the folders that no rule takes any more are walked. False when
+    /// the thread was stopped: the next start does it again.
+    fn adopt_exclusions(&self, ctl: &VolumeCtl, store: &FileStore, slot: VolumeSlot, rules: &Exclusions) -> bool {
+        let started = Instant::now();
+        let ListChange { hide, tagged, show } = store.compare_exclusions(slot, rules);
+        let has_tag = |path: &str| exclusions::is_cache_tag(&Path::new(path).join(exclusions::CACHE_TAG_FILE));
+        let mut changes: Vec<FsChange> = hide.into_iter().map(FsChange::Upsert).collect();
+        changes.extend(
+            tagged.into_iter().filter(|folder| has_tag(&folder.path)).map(|folder| FsChange::Upsert(folder.node)),
+        );
+        let hidden = changes.len();
+        let mut reader = FolderReader::default();
+        let mut nodes = Vec::new();
+        for FolderAt { node, path } in show {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+            if metadata.is_symlink() {
+                nodes.push(node);
+            } else if !reader.walk(&path, &node, rules, &ctl.stop, &mut nodes) {
+                return false;
             }
         }
-        Some(staged)
+        let shown = nodes.len();
+        changes.extend(nodes.into_iter().map(FsChange::Upsert));
+        let before = store.live_count(slot);
+        store.apply(slot, &changes);
+        store.finish_exclusions(slot, rules.fingerprint());
+        eprintln!(
+            "[Prism Catalog] new exclusion list for {}: {hidden} folders out, {shown} entries in, \
+             {before} -> {} entries in {} ms",
+            ctl.mount_text,
+            store.live_count(slot),
+            started.elapsed().as_millis(),
+        );
+        true
     }
+}
+
+/// How a walk of a whole volume ended.
+enum Walked {
+    Stopped,
+    Replaced(VolumeSlot),
 }
 
 /// How old the last save has to be before the next one.
@@ -1213,7 +1000,8 @@ struct JournalStart {
     slot: VolumeSlot,
     journal_id: u64,
     usn: i64,
-    /// The volume was walked now (the snapshot has to be saved).
+    /// The volume was walked now, or a new exclusion list changed its entries
+    /// (the snapshot has to be saved).
     rebuilt: bool,
 }
 
@@ -1430,121 +1218,6 @@ mod tests {
         FsNode { record, seq: 1, parent_record: parent, name: name.into(), is_dir, excluded, link: false }
     }
 
-    fn folder(record: u64, parent: u64) -> FsChange {
-        FsChange::Upsert(node(record, parent, "f", true, false))
-    }
-
-    // --- exclusion file ---
-
-    #[test]
-    fn the_exclusion_file_text_reads_back_as_the_same_items() {
-        let items = vec![
-            "node_modules".to_string(),
-            r"C:\Work\cache".to_string(),
-            r"<home>\.cargo\registry".to_string(),
-        ];
-        assert_eq!(parse_exclusion_list(&format_exclusion_file(&items)), items);
-    }
-
-    #[test]
-    fn comments_blank_lines_spaces_and_a_bom_are_ignored() {
-        let text = "\u{feff}# header\n\n  .git  \r\n   # indented comment\nnode_modules\n\n";
-        assert_eq!(parse_exclusion_list(text), vec![".git", "node_modules"]);
-        assert!(parse_exclusion_list("# only a comment\n").is_empty());
-    }
-
-    #[test]
-    fn a_missing_exclusion_file_is_written_with_the_default_list() {
-        let dir = data_dir("excl-default");
-        let items = load_exclusion_list(&dir);
-        assert_eq!(items, Exclusions::default_entries(&dir));
-        let text = std::fs::read_to_string(dir.join(EXCLUSIONS_FILE)).unwrap();
-        assert!(text.starts_with("# Prism file index"));
-        // The second start reads the file back: the same list.
-        assert_eq!(load_exclusion_list(&dir), items);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_edited_exclusion_file_replaces_the_default_list() {
-        let dir = data_dir("excl-edited");
-        let _ = load_exclusion_list(&dir);
-        std::fs::write(dir.join(EXCLUSIONS_FILE), "# mine\nbuild\n").unwrap();
-        assert_eq!(load_exclusion_list(&dir), vec!["build"]);
-        // An empty list is a list: nothing is excluded.
-        std::fs::write(dir.join(EXCLUSIONS_FILE), "# nothing\n").unwrap();
-        assert!(load_exclusion_list(&dir).is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_fingerprint_ignores_order_and_case_and_sees_a_change() {
-        let a = vec!["Node_Modules".to_string(), ".git".to_string()];
-        let b = vec![".GIT".to_string(), "node_modules".to_string()];
-        assert_eq!(exclusion_fingerprint(&a), exclusion_fingerprint(&b));
-        let c = vec![".git".to_string()];
-        assert_ne!(exclusion_fingerprint(&a), exclusion_fingerprint(&c));
-        assert_ne!(exclusion_fingerprint(&c), exclusion_fingerprint(&[]));
-    }
-
-    // --- newly visible folders ---
-
-    #[test]
-    fn a_folder_that_was_not_shown_before_is_walked() {
-        let changes = vec![folder(10, 5)];
-        assert_eq!(folders_to_walk(&changes, &|_| false), vec![10]);
-        // A folder that was a live, shown folder (a plain rename) is not.
-        assert!(folders_to_walk(&changes, &|record| record == 10).is_empty());
-    }
-
-    #[test]
-    fn files_removes_and_excluded_folders_are_not_walked() {
-        let changes = vec![
-            FsChange::Upsert(node(10, 5, "a.txt", false, false)),
-            FsChange::Upsert(node(11, 5, "node_modules", true, true)),
-            FsChange::Remove { record: 12, seq: 1 },
-        ];
-        assert!(folders_to_walk(&changes, &|_| false).is_empty());
-    }
-
-    #[test]
-    fn a_new_junction_or_symlink_folder_is_not_walked() {
-        let link = FsChange::Upsert(FsNode { link: true, ..node(10, 5, "x", true, false) });
-        assert!(folders_to_walk(&[link, folder(11, 5)], &|_| false) == vec![11]);
-    }
-
-    #[test]
-    fn a_folder_below_another_new_folder_is_left_to_the_walk_of_its_parent() {
-        let changes = vec![folder(10, 5), folder(11, 10), folder(12, 11), folder(20, 5)];
-        assert_eq!(folders_to_walk(&changes, &|_| false), vec![10, 20]);
-        // When the parent was shown before, the child needs its own walk.
-        assert_eq!(folders_to_walk(&changes, &|record| record == 10), vec![11, 20]);
-    }
-
-    #[test]
-    fn a_walked_subtree_is_ordered_with_each_folder_before_its_contents() {
-        let nodes = vec![
-            node(32, 31, "deep.txt", false, false),
-            node(31, 30, "inner", true, false),
-            node(33, 30, "skip", true, true),
-            node(30, 99, "stray", false, false),
-            node(34, 30, "top.txt", false, false),
-        ];
-        let ordered = order_subtree(30, nodes);
-        let records: Vec<u64> = ordered
-            .iter()
-            .map(|change| match change {
-                FsChange::Upsert(node) => node.record,
-                FsChange::Remove { record, .. } => *record,
-            })
-            .collect();
-        // The node whose parent is not below the root (30 under 99) is dropped.
-        assert_eq!(records.len(), 4);
-        let at = |record: u64| records.iter().position(|&held| held == record).unwrap();
-        assert!(at(31) < at(32));
-        assert!(!records.contains(&30));
-    }
-
     // --- FileIndex ---
 
     fn start(dir: &Path) -> FileIndex {
@@ -1561,7 +1234,7 @@ mod tests {
         assert!(volumes.is_empty());
         assert_eq!(total, 0);
         assert!(!index.search_with_generation("plan", None, 0).ready);
-        assert!(dir.join(EXCLUSIONS_FILE).exists());
+        assert!(dir.join(exclusions::EXCLUSIONS_FILE).exists());
         // An empty store is never written over a snapshot.
         index.save_snapshot("test", false);
         assert!(!dir.join(SNAPSHOT_CURRENT_FILE).exists());
@@ -1607,7 +1280,7 @@ mod tests {
             backend: VolumeBackend::Journal,
             journal_id: 3,
             next_usn: 40,
-            exclusions: first.exclusions().fingerprint,
+            exclusions: first.exclusions().fingerprint(),
         };
         first.store().replace_volume(
             meta,
@@ -1626,39 +1299,98 @@ mod tests {
     }
 
     #[test]
-    fn resolve_staged_folder_path_handles_live_and_renamed_parents() {
-        let store = FileStore::new();
-        let meta = VolumeMeta {
-            volume_id: "vol-stage".into(),
-            mount_path: r"C:\".into(),
-            root_record: 5,
-            backend: VolumeBackend::Journal,
-            journal_id: 1,
-            next_usn: 10,
-            exclusions: 0,
+    fn a_new_list_changes_the_index_without_a_walk_of_the_volume() {
+        // A volume whose root is a test folder: the paths are real ones.
+        let dir = data_dir("adopt");
+        let root = dir.canonicalize().unwrap();
+        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+        for (name, text) in [
+            (r"app\Cargo.toml", ""),
+            (r"app\target\out.bin", ""),
+            (r"tool\CACHEDIR.TAG", TAG),
+            (r"tool\blob.bin", ""),
+            (r"web\node_modules\pkg\index.js", ""),
+            (r"plain\target\plan.txt", ""),
+            (r"kept\CACHEDIR.TAG", TAG),
+            (r"kept\.tox\log.txt", ""),
+        ] {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let ctl = VolumeCtl {
+            volume_id: "vol-adopt".into(),
+            mount_text: mount_text(&root),
+            mount: root.clone(),
+            ntfs: true,
+            stop: AtomicBool::new(false),
+            shared: RunShared::new(),
         };
-        let slot = store.replace_volume(
-            meta,
-            vec![node(10, 5, "OldParent", true, false), node(11, 5, "skip", true, true)],
-        );
-        // Folder directly under an existing live folder.
-        let simple = vec![FsChange::Upsert(node(20, 10, "Sub", true, false))];
+        let index = FileIndex::default();
+        let use_list = |lines: &[&str]| {
+            *index.core.exclusions.write().unwrap() = Arc::new(Exclusions::with_home(lines, None));
+            index.exclusions()
+        };
+        let below_root = |store: &FileStore| {
+            let prefix = ctl.mount_text.to_lowercase();
+            let mut paths: Vec<String> =
+                store.paths_below(&prefix).into_iter().map(|(path, _)| path[prefix.len()..].to_string()).collect();
+            paths.sort();
+            paths
+        };
+
+        use_list(&["node_modules", ".tox"]);
+        let meta = index.volume_meta(&ctl, VolumeBackend::Journal, walk::root_record(&root).unwrap());
+        let Ok(Walked::Replaced(slot)) = index.walk_into_store(&ctl, meta, false, true) else {
+            panic!("the walk failed")
+        };
+        let store = index.store();
+        let before = store.live_count(slot);
+
+        // Two rules more, one rule less.
+        let list = use_list(&["<cachedir.tag>", "target <beside> cargo.toml", ".tox"]);
+        assert!(index.adopt_exclusions(&ctl, &store, slot, &list));
+        let adopted = below_root(&store);
         assert_eq!(
-            resolve_staged_folder_path(&store, slot, 20, &simple).as_deref(),
-            Some(r"C:\OldParent\Sub")
+            adopted,
+            [
+                "app",
+                r"app\Cargo.toml",
+                "plain",
+                r"plain\target",
+                r"plain\target\plan.txt",
+                "web",
+                r"web\node_modules",
+                r"web\node_modules\pkg",
+                r"web\node_modules\pkg\index.js",
+            ]
         );
-        // Folder under a parent renamed in the same batch uses the new parent name.
-        let with_rename = vec![
-            FsChange::Upsert(node(10, 5, "RenamedParent", true, false)),
-            FsChange::Upsert(node(20, 10, "Sub", true, false)),
-        ];
-        assert_eq!(
-            resolve_staged_folder_path(&store, slot, 20, &with_rename).as_deref(),
-            Some(r"C:\RenamedParent\Sub")
-        );
-        // Folder under an excluded parent is skipped.
-        let under_excluded = vec![FsChange::Upsert(node(21, 11, "Child", true, false))];
-        assert_eq!(resolve_staged_folder_path(&store, slot, 21, &under_excluded), None);
+        assert!(store.live_count(slot) < before + 3, "what is hidden takes no memory");
+        assert_eq!(store.volumes()[0].exclusions, list.fingerprint());
+        // The same as a walk with the new list, and nothing to do a second time.
+        let change = store.compare_exclusions(slot, &list);
+        assert!(change.hide.is_empty() && change.show.iter().all(|folder| folder.path.ends_with("tool") || folder.path.ends_with("kept")));
+        assert!(index.adopt_exclusions(&ctl, &store, slot, &list));
+        assert_eq!(below_root(&store), adopted);
+        let meta = index.volume_meta(&ctl, VolumeBackend::Journal, walk::root_record(&root).unwrap());
+        assert!(matches!(index.walk_into_store(&ctl, meta, false, true), Ok(Walked::Replaced(_))));
+        assert_eq!(below_root(&store), adopted);
+
+        // The first list again: the tagged folders come back with their contents.
+        let list = use_list(&["node_modules", ".tox"]);
+        assert!(index.adopt_exclusions(&ctl, &store, slot, &list));
+        let paths = below_root(&store);
+        for shown in [r"tool\blob.bin", r"app\target\out.bin", r"kept\CACHEDIR.TAG"] {
+            assert!(paths.iter().any(|path| path == shown), "{shown} is missing in {paths:?}");
+        }
+        assert!(!paths.iter().any(|path| path.contains("index.js") || path.contains("log.txt")));
+
+        // A stop leaves the volume on the old list, so the next start goes on.
+        let list = use_list(&[]);
+        ctl.request_stop(None);
+        assert!(!index.adopt_exclusions(&ctl, &store, slot, &list));
+        assert_ne!(store.volumes()[0].exclusions, list.fingerprint());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
