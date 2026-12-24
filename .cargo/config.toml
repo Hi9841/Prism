@@ -1,5 +1,12 @@
 # Link the C runtime statically, so prism.exe starts on a Windows without the VC++ Redistributable
 # (the installer ships only prism.exe). Before 1.0.27 a clean Windows failed with
 # "VCRUNTIME140.dll was not found".
+#
+# The Universal CRT is the exception: every Windows 10 and later has ucrtbase.dll, so its static copy (about 100 KB)
+# stays out. Microsoft calls this pair the hybrid CRT.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+  "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]
