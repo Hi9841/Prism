@@ -9,7 +9,8 @@
 //! Rules kept from the old scanner:
 //! - junctions and symlinks are leaves (no descent);
 //! - cloud placeholder folders (OneDrive and so on) are descended;
-//! - the walk runs at below-normal priority with power throttling.
+//! - the walk runs in Windows background mode: other programs get the disk and
+//!   the CPU first.
 //!
 //! A folder is sent when it is listed, with its contents after it: only then is
 //! it known whether it is a tagged cache (`exclusions.rs`). When more than one
@@ -34,8 +35,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+    THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    THREAD_POWER_THROTTLING_STATE,
 };
 
 use crate::win32::wide;
@@ -64,21 +66,19 @@ pub struct WalkStats {
 /// Threads of a background walk (`walk_volume`).
 pub const WALK_THREADS: usize = 3;
 
-/// Thread count for a cold first-time index build (balanced for NVMe + NTFS
-/// metadata concurrency without starving interactive UI).
+/// Threads of the first build of an index. More of them only wait for each
+/// other in the file system: 12 threads take 1.7 times the CPU cycles of 6, for
+/// the same time (generated tree, 1,265 folders).
 pub fn first_build_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(4, 12)
+    std::thread::available_parallelism().map_or(4, |cores| cores.get() / 2).clamp(2, 6)
 }
 
 /// Configuration for a volume walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkOptions {
     pub threads: usize,
-    /// When `true`, workers run at below-normal priority with Windows EcoQoS.
-    /// Cold first-time builds disable throttling so the first index finishes fast.
+    /// When `true`, workers also run under Windows EcoQoS (at the speed that
+    /// saves power). The first build of an index does not: a person waits for it.
     pub background_throttle: bool,
     pub synthetic: bool,
 }
@@ -402,7 +402,7 @@ impl WorkerScratch {
 /// contention and keeping parent/child nodes ordered in each batch), spilling
 /// shallowest folders to the shared queue whenever another worker is idle.
 fn worker(ctx: &Ctx<'_>, sender: SyncSender<Vec<FsNode>>) {
-    let _priority = ctx.background_throttle.then(BackgroundGuard::new);
+    let _priority = BackgroundGuard::new(ctx.background_throttle);
     let mut scratch = WorkerScratch::new(READ_BUFFER_BYTES);
     let mut pending: Vec<FsNode> = Vec::with_capacity(SEND_BATCH);
     let mut local: Vec<WorkItem> = Vec::with_capacity(64);
@@ -706,7 +706,7 @@ impl FolderReader {
             }
             folders += 1;
             if folders == FOREGROUND_FOLDERS {
-                _background = Some(BackgroundGuard::new());
+                _background = Some(BackgroundGuard::new(true));
             }
         }
         true
@@ -1065,19 +1065,26 @@ fn win32_long_path(dir: &str) -> String {
     }
 }
 
-/// File enumeration is background work. For its duration a thread runs at
-/// below-normal priority and under Windows power throttling (EcoQoS): the
-/// scheduler then runs the walk at efficiency speed. Priority alone only
-/// yields CPU time; it never lowers the power cost of the time it gets.
-struct BackgroundGuard;
+/// File enumeration is background work. For its duration a thread runs in
+/// Windows background mode: its disk reads wait for the reads of other programs,
+/// and it gets the CPU time that nothing else wants. On a quiet PC that costs no
+/// time. With `efficient` it also runs under power throttling (EcoQoS): the
+/// scheduler then uses the speed and the cores that save power.
+struct BackgroundGuard {
+    efficient: bool,
+}
 
 impl BackgroundGuard {
-    fn new() -> Self {
-        Self::apply(THREAD_PRIORITY_BELOW_NORMAL, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
-        Self
+    fn new(efficient: bool) -> Self {
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        if efficient {
+            Self::throttle(THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+        }
+        Self { efficient }
     }
 
-    fn apply(priority: windows::Win32::System::Threading::THREAD_PRIORITY, state_mask: u32) {
+    fn throttle(state_mask: u32) {
         let state = THREAD_POWER_THROTTLING_STATE {
             Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -1085,21 +1092,24 @@ impl BackgroundGuard {
         };
         // SAFETY: the pseudo handle of the current thread is always valid, and
         // `state` is a plain struct that outlives the call.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), priority);
-            let _ = SetThreadInformation(
+        let _ = unsafe {
+            SetThreadInformation(
                 GetCurrentThread(),
                 ThreadPowerThrottling,
                 (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
                 std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
+            )
+        };
     }
 }
 
 impl Drop for BackgroundGuard {
     fn drop(&mut self) {
-        Self::apply(THREAD_PRIORITY_NORMAL, 0);
+        if self.efficient {
+            Self::throttle(0);
+        }
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
     }
 }
 
