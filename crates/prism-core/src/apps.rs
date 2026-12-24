@@ -403,12 +403,12 @@ fn shortcuts_changed(dir: &Path, since: SystemTime, depth: u32) -> bool {
             continue;
         };
         if meta.is_dir() {
-            if depth > 0 && modified > since && shortcuts_changed(&entry.path(), since, depth - 1) {
+            if depth > 0 && is_after(modified, since) && shortcuts_changed(&entry.path(), since, depth - 1) {
                 return true;
             }
             continue;
         }
-        if modified <= since {
+        if !is_after(modified, since) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_lowercase();
@@ -423,7 +423,13 @@ fn mtime_after(path: &Path, since: SystemTime) -> bool {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
-        .is_some_and(|modified| modified > since)
+        .is_some_and(|modified| is_after(modified, since))
+}
+
+/// True for a time after `since`, up to now. An archive can leave files with a
+/// time in the future, and such a file would ask for a scan at each opening.
+fn is_after(time: SystemTime, since: SystemTime) -> bool {
+    time > since && time <= SystemTime::now()
 }
 
 fn scan_raw(icon_folder: PathBuf, memo: Memo) -> (Vec<AppEntry>, Memo) {
@@ -1616,7 +1622,7 @@ fn written_after(path: &Path, since: SystemTime) -> bool {
         [meta.modified(), meta.created()]
             .into_iter()
             .flatten()
-            .any(|time| time > since)
+            .any(|time| is_after(time, since))
     })
 }
 
@@ -1958,6 +1964,24 @@ mod tests {
         std::fs::remove_file(product.join("product.exe")).unwrap();
         let mut last = ScanCtx::new(folder.join("icons"), std::mem::take(&mut next.memo));
         assert_eq!(last.product_exe(&product, "Product"), None);
+    }
+
+    #[test]
+    fn a_file_with_a_time_in_the_future_is_no_change() {
+        let hour = Duration::from_secs(60 * 60);
+        let now = SystemTime::now();
+        assert!(is_after(now, now - hour) && !is_after(now - hour, now) && !is_after(now + hour, now));
+
+        let file = temp_folder("future").join("app.exe");
+        std::fs::write(&file, b"app").unwrap();
+        let set_modified = |time: SystemTime| {
+            let times = std::fs::FileTimes::new().set_modified(time);
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_times(times).unwrap();
+        };
+        let later = now + Duration::from_secs(1);
+        set_modified(now + hour);
+        assert!(!apps_updated_since(std::slice::from_ref(&file), later), "its creation is not after the scan");
+        assert!(apps_updated_since(std::slice::from_ref(&file), now - hour), "it is new");
     }
 
     #[test]

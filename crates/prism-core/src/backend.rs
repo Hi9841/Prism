@@ -25,6 +25,8 @@ const STARTUP_SHELL_RETRY_ATTEMPTS: usize = 480;
 const STARTUP_ALIGNMENT_DELAY: Duration = Duration::from_secs(1);
 /// How long an opening trusts the last look at the files of every app.
 const APP_FILES_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// After a scan that failed, the openings do not ask for another one this long.
+const APP_SCAN_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 
 pub struct Backend {
     /// The last scan, shared with the UI.
@@ -35,6 +37,7 @@ pub struct Backend {
     apps_scan_lock: crate::runtime::AsyncMutex,
     /// When an opening last looked at the files of every app.
     app_files_checked_at: Mutex<Option<Instant>>,
+    app_scan_failed_at: Mutex<Option<Instant>>,
     file_index: catalog::FileIndex,
     intent: query::IntentStore,
     launches: query::LaunchStore,
@@ -52,6 +55,7 @@ pub fn backend() -> &'static Backend {
         apps_indexed_at: Mutex::new(None),
         apps_scan_lock: Default::default(),
         app_files_checked_at: Mutex::new(None),
+        app_scan_failed_at: Mutex::new(None),
         file_index: catalog::FileIndex::default(),
         intent: query::IntentStore::new(),
         launches: query::LaunchStore::new(),
@@ -201,6 +205,10 @@ impl Backend {
     /// tells the UI when the scan found other apps.
     async fn rescan_apps_if(&self, changed: impl Fn(&query::AppList, SystemTime) -> bool + Copy + Send + 'static) {
         let is_changed = || async move {
+            let failed_at = self.app_scan_failed_at.lock().ok().and_then(|guard| *guard);
+            if failed_at.is_some_and(|at| at.elapsed() < APP_SCAN_RETRY_DELAY) {
+                return false;
+            }
             let since = self.apps_indexed_at.lock().ok().and_then(|guard| *guard);
             let (Some(apps), Some(since)) = (self.app_list(), since) else { return false };
             crate::runtime::spawn_blocking(move || changed(&apps, since)).await.unwrap_or(false)
@@ -214,11 +222,23 @@ impl Backend {
             return;
         }
         let last = self.app_list();
-        if let Ok(index) = self.scan_apps(reader::List::Apps).await {
-            let same = last.is_some_and(|last| **last == *index.apps);
-            self.publish_app_index(index);
-            if !same {
-                crate::host::emit(crate::host::CoreEvent::AppsUpdated);
+        match self.scan_apps(reader::List::Apps).await {
+            Ok(index) => {
+                if last.is_some_and(|last| **last == *index.apps) {
+                    // The UI keeps the list that it shares with the backend.
+                    if let Ok(mut indexed_at) = self.apps_indexed_at.lock() {
+                        *indexed_at = Some(index.scanned_at);
+                    }
+                } else {
+                    self.publish_app_index(index);
+                    crate::host::emit(crate::host::CoreEvent::AppsUpdated);
+                }
+            }
+            Err(error) => {
+                crate::logs::error("scan the apps", &error);
+                if let Ok(mut failed_at) = self.app_scan_failed_at.lock() {
+                    *failed_at = Some(Instant::now());
+                }
             }
         }
     }
@@ -227,10 +247,13 @@ impl Backend {
     async fn scan_apps(&self, list: reader::List) -> Result<apps::AppIndex, String> {
         crate::runtime::spawn_blocking(move || {
             let folder = crate::host::data_dir();
+            // The file has the time in whole milliseconds.
+            let started = SystemTime::now() - Duration::from_millis(1);
             reader::read(&folder, list)?;
-            // The reader could not write its file (a full disk, a folder
-            // without rights): scan here, for this run.
-            apps::load(&apps_file(&folder)).map_or_else(|| apps::scan_force(&apps_file(&folder)), Ok)
+            // No list, or the last one: the reader could not write its file (a
+            // full disk, a folder without rights). Scan here, for this run.
+            let saved = apps::load(&apps_file(&folder)).filter(|index| index.scanned_at >= started);
+            saved.map_or_else(|| apps::scan_force(&apps_file(&folder)), Ok)
         })
         .await
         .map_err(|error| join_error("app scan task failed", error))?
