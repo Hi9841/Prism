@@ -851,8 +851,7 @@ impl PaletteState {
         }
         let end = self.flat_items.len();
         let shown = self.rows_ahead.start.min(end)..self.rows_ahead.end.min(end);
-        let shown: HashSet<&str> =
-            self.flat_items[shown].iter().filter_map(|item| item.shell_path.as_deref()).collect();
+        let shown: HashSet<&str> = self.flat_items[shown].iter().filter_map(|item| item.path()).collect();
         self.file_results
             .iter()
             .enumerate()
@@ -881,7 +880,7 @@ impl PaletteState {
 
     /// The view reports the rows it shows (`shown`) and the rows within half
     /// a view of it (`ahead`), as flat-list indices. Only these rows get
-    /// previews: a page holds 50 file rows, and most are never scrolled to.
+    /// previews: a page holds 30 file rows, and most are never scrolled to.
     pub fn show_rows(&mut self, shown: Range<usize>, ahead: Range<usize>, cx: &mut Context<Self>) {
         if self.rows_shown == shown && self.rows_ahead == ahead {
             return;
