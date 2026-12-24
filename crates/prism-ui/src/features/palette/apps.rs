@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::SharedString;
 use prism_core::query::AppList;
 
 use crate::features::palette::sections::app_palette_item;
@@ -18,9 +19,7 @@ pub struct PaletteApps {
     /// The place of each app in `list`, in name order.
     order: Vec<usize>,
     rows: Vec<Rc<PaletteItem>>,
-    /// No `SharedString`: its hash is not the hash of its text, so a lookup by
-    /// `&str` never finds one.
-    by_id: HashMap<Arc<str>, usize>,
+    by_id: HashMap<SharedString, usize>,
 }
 
 impl PaletteApps {
@@ -28,7 +27,7 @@ impl PaletteApps {
         let mut order = one_for_each_name(&list);
         order.sort_by(|a, b| locale_compare(&list[*a].name, &list[*b].name));
         let rows: Vec<Rc<PaletteItem>> = order.iter().map(|&place| Rc::new(app_palette_item(&list[place]))).collect();
-        let id = |row: &PaletteItem| Arc::<str>::from(row.app_id().cloned().unwrap_or_default());
+        let id = |row: &PaletteItem| row.app_id().cloned().unwrap_or_default();
         let by_id = rows.iter().enumerate().map(|(index, row)| (id(row), index)).collect();
         Self { list, order, rows, by_id }
     }
