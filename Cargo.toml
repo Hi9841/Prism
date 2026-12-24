@@ -27,6 +27,13 @@ codegen-units = 1
 [profile.release.package."*"]
 opt-level = "z"
 
+# The window is drawn on the CPU: GPUI has the pixel loops, and taffy the layout of each frame.
+[profile.release.package.gpui]
+opt-level = "s"
+
+[profile.release.package.taffy]
+opt-level = "s"
+
 [profile.release.package.prism-app]
 opt-level = "z"
 

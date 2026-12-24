@@ -1,7 +1,7 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, ElementScale, Entity, EntityId,
@@ -118,6 +118,8 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            #[cfg(target_os = "windows")]
+            crate::request_frame();
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +132,12 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        self.inner.borrow_mut().dirty = dirty;
+        // PRISM PATCH 46: on Windows, a frame comes only when a window asks for it.
+        #[cfg(target_os = "windows")]
+        if dirty {
+            crate::request_frame();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -845,7 +852,6 @@ pub struct Window {
     element_scale: Option<ElementScale>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-    pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
@@ -1047,6 +1053,7 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let mut measured_input = last_input_timestamp.get();
             move |request_frame_options| {
                 let mut pending = next_frame_callbacks.take();
                 if !pending.is_empty() {
@@ -1084,7 +1091,14 @@ impl Window {
                                 arena_clear_needed.clear();
                             })
                             .log_err();
-                    })
+                    });
+                    crate::util::measured("frame shown at", *crate::util::MEASURING_SINCE);
+                    // The first frame after an input shows what it changed.
+                    let input = last_input_timestamp.get();
+                    if input != measured_input {
+                        measured_input = input;
+                        crate::util::measured("input to frame", input);
+                    }
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
@@ -1096,6 +1110,13 @@ impl Window {
                         window.complete_frame();
                     })
                     .log_err();
+
+                // PRISM PATCH 46: what this frame could not draw (the app was
+                // already updating), or what it left for the next one.
+                #[cfg(target_os = "windows")]
+                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
+                    crate::request_frame();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1289,7 +1310,6 @@ impl Window {
             pending_input_observers: SubscriberSet::new(),
             prompt: None,
             client_inset: None,
-            image_cache_stack: Vec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
         })
@@ -1695,6 +1715,8 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        #[cfg(target_os = "windows")]
+        crate::request_frame();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3142,7 +3164,7 @@ impl Window {
             let content_mask = snap_mask(self.content_mask().scale(scale_factor));
             self.insert_primitive(MonochromeSprite {
                 order: 0,
-                // 1 marks a glyph: the DirectX shader applies Skia's mask gamma
+                // 1 marks a glyph: the Windows renderer applies Skia's mask gamma
                 // to glyphs only, not to icons.
                 pad: 1,
                 bounds,
@@ -3526,21 +3548,6 @@ impl Window {
         let result = f(self);
         self.rendered_entity_stack.pop();
         result
-    }
-
-    /// Executes the provided function with the specified image cache.
-    pub fn with_image_cache<F, R>(&mut self, image_cache: Option<AnyImageCache>, f: F) -> R
-    where
-        F: FnOnce(&mut Self) -> R,
-    {
-        if let Some(image_cache) = image_cache {
-            self.image_cache_stack.push(image_cache);
-            let result = f(self);
-            self.image_cache_stack.pop();
-            result
-        } else {
-            f(self)
-        }
     }
 
     /// Sets an input handler, such as [`ElementInputHandler`][element_input_handler], which interfaces with the

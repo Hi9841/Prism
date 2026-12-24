@@ -942,36 +942,6 @@
       ]
     },
     {
-      "name": "gpu-loss-recovery",
-      "fixture": "base",
-      "steps": [
-        {
-          "open": true
-        },
-        {
-          "wait": 600
-        },
-        {
-          "capture": "before-loss"
-        },
-        {
-          "wait": 4500
-        },
-        {
-          "capture": "after-recovery"
-        },
-        {
-          "type": "note"
-        },
-        {
-          "wait": 500
-        },
-        {
-          "capture": "typed-after-recovery"
-        }
-      ]
-    },
-    {
       "name": "focus-after-row-click",
       "fixture": "base",
       "steps": [

@@ -195,7 +195,8 @@
     did no work. After a show the thread keeps its pace for 1 s before it tests visibility again
     (`WM_SHOWWINDOW` arrives before the window is visible). Measured in parity mode
     (`oploop/bench/uiidle.py`): hidden CPU 4.46 -> 0.61 ms/s, context switches 262 -> 67 per second.
-34. `src/platform/windows/directx_renderer.rs` `handle_device_lost`, `src/platform/windows/platform.rs`
+34. (Gone with Direct3D, patch 44.)
+    `src/platform/windows/directx_renderer.rs` `handle_device_lost`, `src/platform/windows/platform.rs`
     `handle_gpu_device_lost` and the vsync loop, `src/platform/windows/direct_write.rs` `handle_gpu_lost`,
     `src/platform/windows/events.rs`: a GPU device-lost recovery (a driver reset; the owner's machine logged
     nvlddmkm event 153 three times in two weeks) that fails is tried again, and a failed attempt leaves the
@@ -238,7 +239,7 @@
     `DROPFILES.pFiles` = `0x14` as an `HDROP` handle and caused `0xc0000005` in
     `windows.storage.dll!DragQueryFileAorW` during outgoing `DoDragDrop`), check `TYMED_HGLOBAL`, and
     guard `ReleaseStgMedium` with a drop guard so early returns never leak the medium.
-41. (Patch 33 again, with the device-lost check of patch 34 kept while hidden.)
+41. (Patch 46 replaced it. Patch 33 again.)
     `src/platform/windows/vsync.rs` (`notify_window_shown`, `wait_for_window_shown`),
     `src/platform/windows/platform.rs` `begin_vsync_thread`, and `src/platform/windows/events.rs`
     (`WM_SHOWWINDOW`, `WM_WINDOWPOSCHANGED` with `SWP_SHOWWINDOW`): while no window is visible, the vsync
@@ -246,7 +247,8 @@
     `DwmFlush` and `RedrawWindow` on each vertical blank. Patch 33 came out in 1.0.24 to find a palette
     freeze. The freeze came back on 1.0.24 without it, and its cause was a full reload of the old file
     index, so the patch was not at fault.
-42. `src/platform/windows/directx_renderer.rs` (`PathIntermediate`) and
+42. (Gone with Direct3D, patch 44.)
+    `src/platform/windows/directx_renderer.rs` (`PathIntermediate`) and
     `src/platform/windows/directx_devices.rs` (`get_adapter_and_device`): the two window-sized textures
     for path drawing (one with 4x MSAA: 20 bytes a pixel together) are made by the first path that a
     window draws, not with the window. Prism draws no paths. And the device that proves that an adapter
@@ -254,7 +256,54 @@
 43. `src/timer.rs` `Timer`: on a Windows without the high-resolution waitable timer of patch 31, a thread
     sleeps for each timer. Before, that case was a `smol::Timer`, which linked the async-io reactor into
     every build for a Windows older than 10 1803.
-60. (44 to 59 are free: another branch adds patches at the same time.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
+44. `src/platform/windows/software_renderer.rs`, `software_raster.rs` and `software_atlas.rs`, in place of
+    `directx_renderer.rs`, `directx_devices.rs`, `directx_atlas.rs`, `shaders.hlsl`, `alpha_correction.hlsl`,
+    `color_text_raster.hlsl` and the shader build in `build.rs` (no `fxc.exe` is needed now): the window is drawn
+    on the CPU, and Windows gets the pixels with `UpdateLayeredWindowIndirect`. No Direct3D device, no graphics
+    driver and none of their threads are in the process, and there is no device to lose. Patches 28, 34 and 42
+    have no subject any more, and patches 8, 9, 12, 15, 17, 18 and 23 live on in `software_raster.rs`: it has the
+    formulas of the pixel shaders, and their blend state (alpha adds up).
+    Damage: the window is a grid of 32 px tiles. The hash of a tile covers every primitive that touches it, in
+    paint order; a frame draws the tiles whose hash changed, and shows the rectangle around them. A frame that
+    changes nothing costs 0.02 ms. While the window is hidden, its bitmap is given back; Windows keeps what the
+    window shows, so the first frame of the next open also draws only what changed.
+    Cost: nothing under the topmost opaque item of a tile is painted, only the pixels at an edge or a corner take
+    the full formula, and frames of more than 120,000 pixels are split over up to 4 threads of the Windows pool.
+    Pixels: 85 captures against the Direct3D build on an RTX 4090: 73% of the pixels are equal, 26% differ by 1
+    of 255 levels, 0.8% by 2, 0.02% by 3. That is the rounding of the NVIDIA blend unit: the Direct3D build on
+    WARP (Microsoft's reference) differs from the same card as much, and from this renderer by 0 or 1 level in
+    99.99% of the pixels.
+    Windows rules: a layered window gets no `WM_PAINT` for `RedrawWindow`, so frames come as posted `WM_GPUI_FRAME`
+    messages (patch 46). It gets one `WM_PAINT` when it is shown, and `DefWindowProcW` must not see it
+    (`handle_paint_msg` in `events.rs`): `BeginPaint` turns the window into one that GDI paints, and it stays black.
+    The window has no redirection for a frame: its client area must be the whole window (`remove_frame` in
+    `prism-app`), and DWM draws no shadow around it.
+    A display change repaints every tile (`handle_display_change_msg`). It no longer shows a hidden window when the
+    window's monitor goes away.
+    Checked in parity mode: the rounded corners over a bright pattern that DWM blends under the window (at most 2 levels
+    from the Direct3D build); emoji, color fonts, CJK, Arabic, Hebrew, Devanagari and Thai at 100, 150 and 200%
+    (at most 3 levels); a second, inactive desktop, which is the state behind a lock or UAC screen (same frames and
+    pixels, no busy wait); display changes and scale changes on an open window. Not checked: a remote session.
+    Limits: x86-64 only (SSE2), no paths (`Window::paint_path`; Prism draws none), `gpu_specs` is `None`.
+    Why not WARP, the software renderer of Windows: with its worker threads counted, a frame takes 14-16 ms and
+    each second refresh is lost at 143 Hz (`oploop/bench/uirender.py`).
+45. `src/platform/windows/direct_write.rs` (`DirectWriteTextSystem::new`) and `src/platform/windows/window.rs`
+    (`drop_target_helper`): two waits that every start paid. `GetSystemFontCollection` no longer checks for new
+    fonts at the start (the check reads the whole font set, about 35 ms of CPU); a font that is not found still
+    asks for the check, as before. The shell's drag-image helper (10 ms, it loads the shell's DLLs) is made when
+    something is first dragged over the window.
+46. `src/platform/windows/vsync.rs`, `src/window.rs` (`WindowInvalidator`, `on_next_frame`, the frame callback) and
+    `src/platform/windows/platform.rs` (`draw_visible_windows`): a window draws when something asks for a frame, not
+    at each vertical blank. The first frame after a pause is drawn at once; a frame within one refresh of the last
+    one waits for the blank, so animations keep their pace and no refresh gets two frames. Before, each change waited
+    for the next blank (half a refresh on average) and only then began to draw. The frame callback asks again when
+    it could not draw (patch 6) or left callbacks for the next frame. While a window is visible, a frame check runs
+    every 250 ms: a lost request can cost that much, never a frozen palette, and a frame that Windows did not take is
+    shown again. While none is visible, nothing runs.
+    `ZED_MEASUREMENTS=1` also prints `input to frame`: from an input to the end of the first frame after it.
+    Parity mode, 143 Hz, 4 processors, medians: input to finished frame 5.5 -> 1.1 ms (typing), 8.2 -> 2.0 ms (wheel),
+    6.8 -> 4.1 ms (menu); idle and visible 299 -> 10 context switches a second; idle and hidden 1 -> 0.
+60. (47 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
     icons draw with a rasterizer of 100 lines, not with `resvg`, `usvg` and `tiny-skia`. All icons of Prism are strokes
     with round caps and joins. The build script of prism-ui reads the SVG files with `usvg` and writes the geometry in a
     compact format (`SvgRenderer` describes it); the app has no SVG parser. The mask is the area coverage of each line,

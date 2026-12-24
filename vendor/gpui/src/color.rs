@@ -799,7 +799,7 @@ pub fn linear_gradient(
 /// the gradient ray, from the center (0.0) to the ellipse (1.0). Before the
 /// first stop the color is `from`; after the last stop it is `to`. Colors
 /// interpolate with premultiplied alpha, as in CSS, so `transparent_black()`
-/// fades the other color without a dark band. Only the DirectX (Windows)
+/// fades the other color without a dark band. Only the Windows
 /// renderer draws it.
 ///
 /// ```

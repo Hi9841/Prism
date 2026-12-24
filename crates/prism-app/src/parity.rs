@@ -18,7 +18,7 @@ use prism_core::pixels::Bitmap;
 use prism_ui::lib::bridge::{self, BackendEvent, BridgeResult, ShellHandle};
 use prism_ui::lib::fixture::{self, Fixture};
 use serde_json::Value;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen,
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    GetWindowRect, IsWindowVisible, PostMessageW, SW_HIDE, SendMessageW, WM_DPICHANGED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP,
 };
@@ -63,6 +63,8 @@ const PW_RENDERFULLCONTENT: u32 = 2;
 struct ParityShell {
     hwnd: Cell<isize>,
     width: Cell<i32>,
+    /// The display scale to simulate (96 = 100%), from the scenario's `dpi` or a `dpi` step.
+    dpi: Cell<u32>,
 }
 
 impl ParityShell {
@@ -72,20 +74,46 @@ impl ParityShell {
 
 }
 
-fn place(hwnd: HWND, width: i32) {
+/// The physical size of the palette at a logical width and a display scale.
+fn physical_size(width: i32, dpi: u32) -> (i32, i32) {
+    let scale = |length: i32| length * dpi as i32 / 96;
+    (scale(width), scale(prism_core::palette_window::DEFAULT_LOGICAL_HEIGHT as i32))
+}
+
+fn place(hwnd: HWND, width: i32, dpi: u32) {
+    let (width, height) = physical_size(width, dpi);
     unsafe {
-        let height = prism_core::palette_window::DEFAULT_LOGICAL_HEIGHT as i32;
         let _ = SetWindowPos(hwnd, None, PARK_X, PARK_Y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+}
+
+/// Tells the window that its display has another scale, as Windows does when it moves there.
+fn simulate_display_scale(hwnd: HWND, width: i32, dpi: u32) {
+    let (width, height) = physical_size(width, dpi);
+    let frame = RECT { left: PARK_X, top: PARK_Y, right: PARK_X + width, bottom: PARK_Y + height };
+    let dpi = (dpi | dpi << 16) as usize;
+    unsafe { SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(dpi)), Some(LPARAM(&frame as *const RECT as isize))) };
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> windows::core::BOOL;
+}
+
+/// CPU cycles that all threads of this process have used.
+fn process_cycles() -> u64 {
+    let mut cycles = 0;
+    let _ = unsafe { QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut cycles) };
+    cycles
 }
 
 impl bridge::Shell for ParityShell {
     fn present_palette(&self, cx: &mut App) -> BridgeResult<bool> {
         // Native moves run outside GPUI updates (see shell::GpuiShell::present).
         let hwnd = self.hwnd.get();
-        let width = self.width.get();
+        let (width, dpi) = (self.width.get(), self.dpi.get());
         cx.spawn(async move |_: &mut AsyncApp| {
-            place(HWND(hwnd as *mut _), width);
+            place(HWND(hwnd as *mut _), width, dpi);
             unsafe {
                 let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
             }
@@ -114,8 +142,8 @@ impl bridge::Shell for ParityShell {
     fn set_window_width(&self, width: u32, cx: &mut App) -> BridgeResult<()> {
         fixture::record("set_window_width", serde_json::json!({ "width": width }));
         self.width.set(width as i32);
-        let hwnd = self.hwnd.get();
-        cx.spawn(async move |_: &mut AsyncApp| place(HWND(hwnd as *mut _), width as i32)).detach();
+        let (hwnd, dpi) = (self.hwnd.get(), self.dpi.get());
+        cx.spawn(async move |_: &mut AsyncApp| place(HWND(hwnd as *mut _), width as i32, dpi)).detach();
         Ok(())
     }
 
@@ -222,7 +250,10 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             Timer::after(Duration::from_millis(ms)).await;
             continue;
         }
-        if step.get("open").is_some() {
+        if let Some(dpi) = step.get("dpi").and_then(Value::as_u64) {
+            shell.dpi.set(dpi as u32);
+            simulate_display_scale(shell.hwnd(), shell.width.get(), dpi as u32);
+        } else if step.get("open").is_some() {
             cx.update(|cx| bridge::emit_event(BackendEvent::Toggle { open: true }, cx)).map_err(|e| e.to_string())?;
         } else if let Some(text) = step.get("type").and_then(Value::as_str) {
             let text = text.to_owned();
@@ -276,8 +307,14 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             let lparam = ((screen.x as u16 as u32) | ((screen.y as u16 as u32) << 16)) as i32 as isize;
             // GPUI reads modifiers from this thread's key state, not from the message.
             set_ctrl(ctrl);
-            unsafe {
-                let _ = PostMessageW(Some(shell.hwnd()), WM_MOUSEWHEEL, WPARAM(wparam), LPARAM(lparam));
+            // `times` messages, `every` milliseconds apart, as a touchpad sends them.
+            for sent in 0..step.get("times").and_then(Value::as_u64).unwrap_or(1) {
+                if sent > 0 {
+                    Timer::after(Duration::from_millis(step.get("every").and_then(Value::as_u64).unwrap_or(16))).await;
+                }
+                unsafe {
+                    let _ = PostMessageW(Some(shell.hwnd()), WM_MOUSEWHEEL, WPARAM(wparam), LPARAM(lparam));
+                }
             }
             Timer::after(Duration::from_millis(60)).await;
             set_ctrl(false);
@@ -292,7 +329,7 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             let viewport = cx
                 .update_window(window, |_, window, _| (window.viewport_size(), window.bounds(), window.scale_factor(), window.focused_bounds()))
                 .map_err(|e| e.to_string())?;
-            eprintln!("parity-info window={window_rect:?} client={client_rect:?} gpui={viewport:?}");
+            eprintln!("parity-info cycles={} window={window_rect:?} client={client_rect:?} gpui={viewport:?}", process_cycles());
         } else if let Some(name) = step.get("capture").and_then(Value::as_str) {
             // Let pending frames land.
             Timer::after(Duration::from_millis(120)).await;
@@ -320,6 +357,7 @@ pub fn run(args: &[String]) {
         .cloned()
         .expect("scenario");
     let backdrop = scenario.get("backdrop").or_else(|| script.get("backdrop")).and_then(Value::as_str).unwrap_or("#1c1d22");
+    let dpi = scenario.get("dpi").and_then(Value::as_u64).unwrap_or(96) as u32;
     let out = PathBuf::from(out_dir);
     std::fs::create_dir_all(&out).expect("create out dir");
     fixture::install(fixture);
@@ -329,7 +367,7 @@ pub fn run(args: &[String]) {
     Application::new().with_assets(prism_ui::gfx::Assets).run(move |cx: &mut App| {
         prism_ui::components::text_input::bind_keys(cx);
         bridge::install_event_hub(cx);
-        let shell = Rc::new(ParityShell { hwnd: Cell::new(0), width: Cell::new(640) });
+        let shell = Rc::new(ParityShell { hwnd: Cell::new(0), width: Cell::new(640), dpi: Cell::new(dpi) });
         cx.set_global(ShellHandle(shell.clone()));
         prism_ui::state::app::install(cx);
         prism_ui::state::palette::install(cx);
@@ -361,8 +399,10 @@ pub fn run(args: &[String]) {
         let any_window: AnyWindowHandle = window.into();
         let steps = scenario.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
         cx.spawn(async move |cx| {
-            // Settings load and the first layout.
-            Timer::after(Duration::from_millis(400)).await;
+            if dpi != 96 {
+                simulate_display_scale(shell.hwnd(), shell.width.get(), dpi);
+            }
+            crate::settings_loaded(cx).await;
             let calls_path = out.join(format!("{scenario_label}.calls.json"));
             if let Err(error) = run_steps(steps, any_window, shell, out, cx).await {
                 eprintln!("parity: {error}");
@@ -375,7 +415,11 @@ pub fn run(args: &[String]) {
     });
 }
 
+/// A color as `#rrggbb`, or `transparent`: then only what Prism itself draws is in the window.
 fn parse_hex(hex: &str) -> gpui::Rgba {
+    if hex == "transparent" {
+        return gpui::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    }
     let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x1c1d22);
     gpui::Rgba {
         r: ((value >> 16) & 0xff) as f32 / 255.0,

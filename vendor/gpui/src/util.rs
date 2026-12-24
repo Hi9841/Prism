@@ -104,15 +104,21 @@ pub fn post_inc<T: Copy + From<u8> + std::ops::AddAssign>(value: &mut T) -> T {
 /// `oploop/bench/uiframes.py` counts these lines.
 #[inline]
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    let start = std::time::Instant::now();
+    let result = f();
+    measured(label, start);
+    result
+}
+
+/// The zero of the times that a bench compares between lines.
+pub static MEASURING_SINCE: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Prints the time since `start` when `ZED_MEASUREMENTS` is set.
+pub fn measured(label: &str, start: std::time::Instant) {
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("ZED_MEASUREMENTS").is_some_and(|v| v == "1" || v == "true"));
     if *ENABLED {
-        let start = std::time::Instant::now();
-        let result = f();
         eprintln!("{label}: {:?}", start.elapsed());
-        result
-    } else {
-        f()
     }
 }
 

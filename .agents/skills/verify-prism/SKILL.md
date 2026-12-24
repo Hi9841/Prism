@@ -81,10 +81,8 @@ Journeys are in `.agents/skills/verify-prism/journeys.json`, one object per scen
 `empty`: no apps, no history, file index still indexing). Add a scenario for a new proof; keep the
 existing ones stable, the feature map names them.
 
-`gpu-loss-recovery` proves GPUI patch 34 only with its test hook set:
-`PRISM_TEST_GPU_LOSS=2500,1 uv run $H run gpu-loss-recovery` (device lost 2.5 s after start, first
-renderer recovery fails). `typed-after-recovery.png` must show the typed query and its result, and
-`output.log` must show `attempt fails` then `attempt runs`.
+A scenario can have `"dpi": 144`: the window then gets the display scale (96 = 100%, 144 = 150%) as Windows sends
+it. Click points stay physical pixels.
 
 Steps (all from `parity.rs`):
 
@@ -95,8 +93,9 @@ Steps (all from `parity.rs`):
 | `{"key": "spec"}` | One GPUI key stroke with its release: `enter`, `escape`, `down`, `up`, `tab`, `shift-tab`, `menu`, `shift-f10`, `ctrl-backspace`, `ctrl-=`, `ctrl-0`, `end`. |
 | `{"click": [x, y]}`, `"button": "right"` | Left or right click at client pixels. |
 | `{"move": [x, y]}`, `{"down": [x, y]}`, `{"up": [x, y]}` | Hover and drags. |
-| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. |
+| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. `"times": 90, "every": 15` repeats it as a touchpad does. |
 | `{"wait": ms}` | Lets timers and animations finish. |
+| `{"dpi": 144}` | The display gets another scale while the window is open (96 = 100%). |
 | `{"capture": "name"}` | Waits 120 ms, writes `name.png`. |
 | `{"info": true}` | Prints window, client and GPUI bounds to `output.log` (use it when clicks miss). |
 
