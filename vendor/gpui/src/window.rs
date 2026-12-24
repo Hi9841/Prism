@@ -3142,7 +3142,7 @@ impl Window {
             let content_mask = snap_mask(self.content_mask().scale(scale_factor));
             self.insert_primitive(MonochromeSprite {
                 order: 0,
-                // 1 marks a glyph: the DirectX shader applies Skia's mask gamma
+                // 1 marks a glyph: the Windows renderer applies Skia's mask gamma
                 // to glyphs only, not to icons.
                 pad: 1,
                 bounds,

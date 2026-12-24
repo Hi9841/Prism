@@ -81,10 +81,8 @@ Journeys are in `.agents/skills/verify-prism/journeys.json`, one object per scen
 `empty`: no apps, no history, file index still indexing). Add a scenario for a new proof; keep the
 existing ones stable, the feature map names them.
 
-`gpu-loss-recovery` proves GPUI patch 34 only with its test hook set:
-`PRISM_TEST_GPU_LOSS=2500,1 uv run $H run gpu-loss-recovery` (device lost 2.5 s after start, first
-renderer recovery fails). `typed-after-recovery.png` must show the typed query and its result, and
-`output.log` must show `attempt fails` then `attempt runs`.
+A scenario can have `"dpi": 144`: the window then gets the display scale (96 = 100%, 144 = 150%) as Windows sends
+it. Click points stay physical pixels.
 
 Steps (all from `parity.rs`):
 

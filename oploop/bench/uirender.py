@@ -1,0 +1,107 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["psutil>=5.9"]
+# ///
+"""What a frame costs: the time to the finished frame and the process CPU, for each kind of input (parity mode).
+
+    uv run oploop/bench/uirender.py <prism.exe>[@NAME=VALUE...] [...] [--rounds 3] [--dpi 96,144,192] [--cores 4]
+        [--fixture FIXTURE.json]
+
+Each run starts `prism.exe --parity` with `ZED_MEASUREMENTS=1`: GPUI prints one `frame duration` line for each
+frame. The renderer runs on the CPU and shows the frame before the line prints, so the time is the time to the
+finished frame. (Of a Direct3D build, the line covers only the CPU side unless the build waits for the GPU.) Marks
+in the output carry the CPU cycles of all threads of the process, so a phase also gives the cycles for each step:
+layout, drawing, and everything that the input starts. `--dpi` simulates the display scale (96 = 100%, 192 =
+200%, a window of 1280x1240 pixels), and `--cores` limits the process to that many logical processors.
+`exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
+exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import statistics
+import subprocess
+from pathlib import Path
+
+import psutil
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURE = REPO / ".agents/skills/verify-prism/fixtures/base.json"
+WORK = REPO / "target/tmp/bench/uirender"
+FRAME = re.compile(r"frame duration: ([0-9.]+)(ns|µs|ms|s)")
+CYCLES = re.compile(r"parity-info cycles=(\d+)")
+UNIT_MS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
+KEYS, SCROLLS = 16, 5
+
+
+def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
+    """Name, number of inputs, and steps of each phase."""
+    x, y = 320 * scale, 400 * scale
+    return [
+        ("open", 1, [{"open": True}, {"wait": 900}]),
+        ("arrow key", KEYS, [s for i in range(KEYS) for s in ({"key": "down" if i < 9 else "up"}, {"wait": 40})]),
+        ("scroll", SCROLLS, [s for i in range(SCROLLS) for s in (
+            {"wheel": [x, y, 300 if i % 2 == 0 else -300]}, {"wait": 220})]),
+        ("typing", 6, [s for c in "report" for s in ({"type": c}, {"wait": 160})] + [{"wait": 100}]),
+        ("menu", 1, [{"key": "shift-f10"}, {"wait": 400}, {"key": "escape"}, {"wait": 300}]),
+        ("settings", 1, [{"click": [593 * scale, 44 * scale]}, {"wait": 700}, {"key": "escape"}, {"wait": 300}]),
+        ("close, open", 1, [{"key": "escape"}, {"key": "escape"}, {"wait": 300}, {"open": True}, {"wait": 500}]),
+    ]
+
+
+def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], float]]:
+    exe, *settings = spec.split("@")
+    WORK.mkdir(parents=True, exist_ok=True)
+    plan = phases(dpi / 96)
+    steps: list[dict] = [{"info": True}]
+    for _, _, part in plan:
+        steps += [*part, {"info": True}]
+    script = WORK / "script.json"
+    script.write_text(json.dumps({"backdrop": "#1c1d22", "scenarios": [{"name": "r", "dpi": dpi, "steps": steps}]}))
+    env = {**os.environ, "ZED_MEASUREMENTS": "1", **dict(s.split("=", 1) for s in settings)}
+    proc = subprocess.Popen([Path(exe).resolve(), "--parity", fixture, script, "r", WORK],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    if cores:
+        psutil.Process(proc.pid).cpu_affinity(list(range(cores)))
+    text = proc.communicate(timeout=90)[1].decode("utf-8", "replace")
+    if proc.returncode:
+        raise SystemExit(f"{spec}: exit {proc.returncode}\n{text[-2000:]}")
+    marks = [int(m) for m in CYCLES.findall(text)]
+    parts = text.split("parity-info")
+    result = {}
+    for index, (name, inputs, _) in enumerate(plan):
+        frames = [float(t) * UNIT_MS[u] for t, u in FRAME.findall(parts[index + 1])]
+        result[name] = (frames, (marks[index + 1] - marks[index]) / inputs / 1e6)
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("exes", nargs="+")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--dpi", default="96")
+    parser.add_argument("--cores", type=int, default=0)
+    parser.add_argument("--fixture", type=Path, default=FIXTURE)
+    args = parser.parse_args()
+    for dpi in map(int, args.dpi.split(",")):
+        runs: dict[str, list] = {exe: [] for exe in args.exes}
+        for number in range(args.rounds):
+            for exe in args.exes[:: 1 if number % 2 == 0 else -1]:
+                runs[exe].append(run_once(exe, dpi, args.cores, args.fixture))
+        print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} processors, {args.rounds} rounds")
+        for name, _, _ in phases(1):
+            for exe, results in runs.items():
+                frames = sorted(t for result in results for t in result[name][0]) or [0.0]
+                cycles = [result[name][1] for result in results]
+                label = Path(exe.split("@")[0]).stem + "".join("@" + s for s in exe.split("@")[1:])
+                print(f"  {name:12} {label:34} {len(frames) / args.rounds:5.0f} frames, median {statistics.median(frames):6.2f}"
+                      f"  p95 {frames[int(len(frames) * 0.95)]:6.2f}  max {frames[-1]:6.2f} ms;"
+                      f"  {statistics.median(cycles):7.1f} ({min(cycles):.1f}-{max(cycles):.1f}) Mcycles an input")
+
+
+if __name__ == "__main__":
+    main()

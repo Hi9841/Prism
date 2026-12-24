@@ -19,6 +19,7 @@ release 1.0.11 it also measured the original React/Tauri app; that app left the 
 | `threads.py` | Read-only thread census of one process: name, start module, CPU time, and the CPU of each thread over a watch period. |
 | `uiidle.py` | UI layer at rest in parity mode: context switches and CPU (cycle counters) while the palette is open and while it is hidden. |
 | `uiframes.py` | Exact frame counts and frame time for the first open, the typed keys and a second open (parity mode, `ZED_MEASUREMENTS=1`). |
+| `uirender.py` | Time to the finished frame and process CPU cycles for each kind of input (open, arrow key, scroll, typing, menu, settings), at any display scale and with a limited number of processors (parity mode). |
 | `fsevents.py` | Records file name events below a folder (read-only) and tells how long new entries live. |
 | `launch_ab.py`, `launch_e2e.py` | The A/B drivers of session D (app launch). The catalog drivers of sessions C to H (`catalog_ab.py`, `churn_ab.py`, `sweep_check.py`) left with their harnesses in catalog v2 (`c7c237c`). |
 
