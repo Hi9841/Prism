@@ -2037,10 +2037,10 @@ before its merge. The owner's rule for this session: off-screen `--parity` runs 
 
 ### All steps together (parity mode, interleaved, `score.py` and `uiidle.py`)
 
-| Metric | 1.1.0 | 03fe92ad | Now (`f97e255e`) | n a side |
+| Metric | 1.1.0 | 03fe92ad | Now (`0f6edfa5`; CPU rows `f97e255e`) | n a side |
 |---|---|---|---|---|
-| prism.exe | 12,277,760 bytes | 11,665,408 | 6,947,328 | exact |
-| Private memory, hidden | 78.8 MiB | 71.0 | 7.5 | 3 |
+| prism.exe | 12,277,760 bytes | 11,665,408 | 6,972,928 | exact |
+| Private memory, hidden | 78.8 MiB | 71.0 | 7.4 | 3 |
 | Working set, hidden | 63.3 MiB | 62.4 | 24.5 | 3 |
 | Threads, hidden | 115 | 114 | 13 | 3 |
 | GPU memory | 19.4 MiB | 19.4 | 0 | 3 |
@@ -2079,6 +2079,10 @@ difference is the new tie rule: a program before its build by-products), 47,193 
 - `ArcCow` derived `PartialEq` and `Hash`, so a constant and an equal text made at run time were different
   `SharedString`s (patch 68; rule `derived-identity`).
 - The Explorer hook leaked one bitmap at each refresh of the Start icon (rule `static-image-copy`).
+- Hebrew and Arabic names were drawn mirrored, with the caret, clicks and selection to match (patch 48; rule
+  `text-range-as-one-box`; compared with DirectWrite in `crates/prism-ui/tests/bidi_text.rs`). Thai tone marks were
+  drawn into the vowel below them.
+- A long path in a toast ran out of its box (journey `toast-long-path`).
 
 ### Rejected
 
