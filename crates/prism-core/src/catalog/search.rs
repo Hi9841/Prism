@@ -2,6 +2,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use rayon::prelude::*;
+
 use super::store::{FileStore, IndexCandidates, NameQuery};
 use super::types::{
     CandidateEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse,
@@ -12,6 +14,9 @@ const DEFAULT_LIMIT: usize = 10;
 /// The most results one search returns. The palette asks for one page at a
 /// time and raises its limit as the user scrolls, up to this cap.
 pub const MAX_LIMIT: usize = 500;
+
+/// Path checks in one parallel task: a check takes 20 to 100 us.
+const PATH_CHECKS_PER_TASK: usize = 4;
 
 pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
@@ -125,13 +130,17 @@ pub fn search_with_generation(
 
     // Verify disk existence only for the items we are about to return. A row
     // can briefly outlive its file (the journal reader removes it within seconds),
-    // so the guarantee stays: results never point at missing files. Checking
-    // every candidate instead cost one stat syscall per candidate (up to 300)
-    // per keystroke.
+    // so the guarantee stays: results never point at missing files. The checks
+    // are most of the time of a search, and each waits for the file system, so
+    // the page is checked at once; more rows only stand in for missing files.
     let mut items: Vec<FileEntry> = Vec::with_capacity(limit);
     let mut seen_paths = std::collections::HashSet::new();
-    for (_, item) in scored {
-        if is_cancelled(search_generation, generation) {
+    let mut ranked = scored
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| seen_paths.insert(item.display_path.to_lowercase()));
+    while items.len() < limit {
+        if cancelled() {
             return response(
                 Vec::new(),
                 ready,
@@ -142,48 +151,53 @@ pub fn search_with_generation(
                 None,
             );
         }
-        if items.len() >= limit {
+        let page: Vec<CandidateEntry> = ranked.by_ref().take(limit - items.len()).collect();
+        if page.is_empty() {
             break;
         }
-        let path = Path::new(&item.display_path);
-        let exists = path.exists();
-        if super::catalog_debug_enabled() && item.lower_name == query_lower {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "search_path_check",
-                    "query": query_trimmed,
-                    "display_path": item.display_path,
-                    "path_exists": exists,
-                    "accepted": exists,
-                })
-            );
-        }
-        if !exists {
-            continue;
-        }
-        if !seen_paths.insert(item.display_path.to_lowercase()) {
-            continue;
-        }
-        let parent = path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| item.lower_name.clone());
-
-        items.push(FileEntry {
-            name,
-            path: item.display_path,
-            parent,
-            is_directory: item.is_directory,
-            thumbnail: None,
-        });
+        let checked: Vec<Option<FileEntry>> = page
+            .into_par_iter()
+            .with_min_len(PATH_CHECKS_PER_TASK)
+            .map(|item| {
+                let exists = !cancelled() && Path::new(&item.display_path).exists();
+                if super::catalog_debug_enabled() && item.lower_name == query_lower {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "search_path_check",
+                            "query": query_trimmed,
+                            "display_path": item.display_path,
+                            "path_exists": exists,
+                            "accepted": exists,
+                        })
+                    );
+                }
+                exists.then(|| file_entry(item))
+            })
+            .collect();
+        items.extend(checked.into_iter().flatten());
     }
 
     response(items, ready, indexing, false, volumes, total_indexed, None)
+}
+
+fn file_entry(item: CandidateEntry) -> FileEntry {
+    let path = Path::new(&item.display_path);
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(item.lower_name);
+    FileEntry {
+        name,
+        path: item.display_path,
+        parent,
+        is_directory: item.is_directory,
+        thumbnail: None,
+    }
 }
 
 /// The ranking of scored candidates: score, then the shorter and
