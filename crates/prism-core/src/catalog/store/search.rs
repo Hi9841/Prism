@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use super::{
     Inner, Segment, VolumeSlot, CANCEL_CHECK_INTERVAL, CLOSE_EDIT_STEP, CLOSE_TYPO_SCORE,
-    FLAG_DEAD, FLAG_DIRECTORY, FLAG_EXCLUDED, FLAG_PENALTY_MASK, MAX_SCAN_THREADS,
+    FLAG_DEAD, FLAG_DIRECTORY, FLAG_PENALTY_MASK, MAX_SCAN_THREADS,
     MIN_ROWS_PER_THREAD, MIN_TYPO_QUERY_CHARS, NONE, NO_PLACES, PENALTY_STEP, PROBE_TOKENS,
     TYPO_FAR, TYPO_MAX_CHUNKS,
 };
@@ -392,7 +392,7 @@ impl Inner {
             }
             entry = segment.next_of(current);
             let flags = segment.flags_of(current);
-            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+            if flags & FLAG_DEAD != 0 {
                 continue;
             }
             let dir_bonus = if flags & FLAG_DIRECTORY != 0 { DIRECTORY_BONUS } else { 0 };
@@ -506,7 +506,7 @@ impl Inner {
             }
             entry = segment.next_of(current);
             let flags = segment.flags_of(current);
-            if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+            if flags & FLAG_DEAD != 0 {
                 continue;
             }
             let dir_bonus = if flags & FLAG_DIRECTORY != 0 { DIRECTORY_BONUS } else { 0 };
@@ -771,7 +771,7 @@ impl Inner {
                 }
                 entry = segment.next_of(current);
                 let flags = segment.flags_of(current);
-                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
+                if flags & FLAG_DEAD != 0 {
                     continue;
                 }
                 let score = self.close_entry_rank(name_rank, segment, current);

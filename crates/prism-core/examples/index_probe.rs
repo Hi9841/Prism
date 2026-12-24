@@ -4,40 +4,39 @@
 //! `index_probe <data folder> <churn folder> [churn command ...]`
 //! 1. Starts the index (`warm`); waits until it is ready; prints the time.
 //! 2. Runs the churn command (if given), waits for the journal reader.
-//! 3. Compares the entries below the churn folder with a `std::fs` walk.
+//! 3. Compares the entries below the churn folder with a new walk of it.
 //!
 //! Run it twice: the second run loads the snapshot and replays the journal.
 //! Exit code 2 when the index and the disk differ.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use prism_core::catalog::{warm, FileIndex};
+use prism_core::catalog::store::FsNode;
+use prism_core::catalog::walk::{self, WalkOptions};
+use prism_core::catalog::{exclusions, warm, FileIndex};
 
-/// Folder names that the default exclusion list leaves out (names only; the
-/// churn folder holds no excluded absolute path).
-const EXCLUDED_NAMES: &[&str] = &["node_modules", ".git", "__pycache__", ".gradle", "$recycle.bin"];
-
-fn disk_paths(root: &Path) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(folder) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            let is_dir = entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false);
-            if is_dir && EXCLUDED_NAMES.contains(&name.as_str()) {
-                continue;
-            }
-            paths.insert(path.to_string_lossy().to_lowercase());
-            if is_dir {
-                stack.push(path);
-            }
+/// What a new walk with the exclusion list of `data` finds below `root`.
+fn disk_paths(root: &Path, data: &Path) -> BTreeSet<String> {
+    let mut nodes: HashMap<u64, FsNode> = HashMap::new();
+    let rules = exclusions::load(data);
+    let options = WalkOptions::default();
+    walk::walk_volume_options(root, &rules, &AtomicBool::new(false), options, &mut |node| {
+        nodes.insert(node.record, node);
+    })
+    .expect("walk of the churn folder");
+    let path_of = |node: &FsNode| {
+        let mut path = node.name.clone();
+        let mut above = nodes.get(&node.parent_record);
+        while let Some(parent) = above {
+            path = format!("{}\\{path}", parent.name);
+            above = nodes.get(&parent.parent_record);
         }
-    }
-    paths
+        format!("{}\\{path}", root.to_string_lossy().trim_end_matches('\\')).to_lowercase()
+    };
+    nodes.values().filter(|node| !node.excluded).map(path_of).collect()
 }
 
 fn wait_ready(index: &FileIndex, started: Instant) {
@@ -111,7 +110,7 @@ fn main() {
         .into_iter()
         .map(|(path, _)| path.to_lowercase())
         .collect();
-    let disk = disk_paths(&churn);
+    let disk = disk_paths(&churn, &data);
     let missing: Vec<&String> = disk.difference(&indexed).collect();
     let stale: Vec<&String> = indexed.difference(&disk).collect();
     println!(

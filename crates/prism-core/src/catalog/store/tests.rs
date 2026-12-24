@@ -274,9 +274,9 @@ fn a_move_under_an_excluded_or_unknown_parent_is_a_remove() {
         nodes.push(file(31, 30, "inside.js"));
         nodes
     });
-    // The excluded folder is stored but never shown, and has no children.
+    // The excluded folder is found by its name, and has no children.
     assert_eq!(store.live_count(slot), 7);
-    assert!(find(&store, "node_modules").is_empty());
+    assert_eq!(find(&store, "node_modules"), vec!["C:\\Users\\hi\\node_modules"]);
     assert!(find(&store, "inside").is_empty());
     assert!(!store.accepts_children(slot, 30));
 
@@ -1362,7 +1362,7 @@ fn sorted_pruned_search_matches_brute_force() {
         for seg in inner.segments() {
             for entry in 1..seg.entries() {
                 let flags = seg.flags_of(entry);
-                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 || !seg.parent_alive(entry) {
+                if flags & FLAG_DEAD != 0 || !seg.parent_alive(entry) {
                     continue;
                 }
                 let lower_id = seg.lower_of(entry);
