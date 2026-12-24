@@ -535,12 +535,10 @@ pub(super) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let places = (haystack.len() + 1).checked_sub(needle.len())?;
     // The needle can be at a place that has its first and its last byte.
     let (starts, ends) = (&haystack[..places], &haystack[needle.len() - 1..]);
-    let load = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
     let (first_bytes, last_bytes) = (LOW * u64::from(first), LOW * u64::from(last));
-    let mut chunks = starts.chunks_exact(8).zip(ends.chunks_exact(8));
     let mut at = 0;
-    for (start, end) in &mut chunks {
-        let differ = (load(start) ^ first_bytes) | (load(end) ^ last_bytes);
+    for (start, end) in starts.as_chunks::<8>().0.iter().zip(ends.as_chunks::<8>().0) {
+        let differ = (u64::from_le_bytes(*start) ^ first_bytes) | (u64::from_le_bytes(*end) ^ last_bytes);
         // A zero byte in `differ`; above the first one, a bit can be wrong.
         let mut equal = differ.wrapping_sub(LOW) & !differ & HIGH;
         while equal != 0 {
@@ -826,6 +824,24 @@ mod tests {
         // One word stays as it was: "pdf" is a name, not a type.
         let one = |name: &str| name_score(name, false, &["pdf"], "pdf").unwrap();
         assert!(one("pdf-tools") > one("report.pdf"));
+    }
+
+    #[test]
+    fn find_bytes_finds_the_first_place() {
+        let texts = ["", "a", "ab", "aab", "report", "a-report-report.pdf", "aaaaaaaaaaaaaaaaaaaaab", "xx\u{1}a\u{1}b", "éa-é.txt"];
+        for text in texts {
+            for needle in ["", "a", "b", "ab", "aab", "report", "port.", "\u{1}", "é", "é.t", "txt", "zz"] {
+                assert_eq!(find_bytes(text.as_bytes(), needle.as_bytes()), text.find(needle), "{needle:?} in {text:?}");
+            }
+        }
+        // Every place, also around the eight that it compares at a time.
+        for length in 0..40 {
+            for place in 0..=length {
+                let text = format!("{}needle{}", "n".repeat(place), "e".repeat(length - place));
+                assert_eq!(find_bytes(text.as_bytes(), b"needle"), text.find("needle"));
+                assert_eq!(find_bytes(text.as_bytes(), b"nex"), None);
+            }
+        }
     }
 
     #[test]

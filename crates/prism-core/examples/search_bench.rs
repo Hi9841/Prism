@@ -1,12 +1,15 @@
 //! Offline bench and result dump of the file search on a copy of an index
 //! snapshot. It opens no window and starts no watcher.
 //!
-//! `search_bench queries <snapshot> <count> <queries.txt>` makes a query set
-//! from the names in the snapshot (private: keep it out of the repository).
+//! `search_bench queries <snapshot> <count> <queries.txt> [typos]` makes a query
+//! set from the names in the snapshot (private: keep it out of the repository),
+//! of all kinds or with typing errors only.
 //! `search_bench dump <snapshot> <queries.txt> <out.txt> [limit]` writes the
 //! ranked rows of each query, without a check that they exist on disk, so that
 //! two builds can be compared line by line.
-//! `search_bench typing <snapshot> [rounds]` measures typed words key by key.
+//! `search_bench typing <snapshot> [rounds]` measures typed words key by key,
+//! `search_bench times <snapshot> <queries.txt> [step]` each query of a file.
+//! `search_bench convert <snapshot> <folder>` saves the index in today's format.
 
 use std::io::Write;
 use std::path::Path;
@@ -126,7 +129,7 @@ fn generate(kind: usize, name: &str, rng: &mut Rng) -> Option<String> {
     }
 }
 
-fn make_queries(store: &FileStore, count: usize) -> Vec<String> {
+fn make_queries(store: &FileStore, count: usize, kinds: std::ops::Range<usize>) -> Vec<String> {
     let mut names: Vec<String> = store
         .paths_below("")
         .iter()
@@ -149,7 +152,7 @@ fn make_queries(store: &FileStore, count: usize) -> Vec<String> {
             1..=5 => &names[rng.below(entries)],
             _ => &names[entries + rng.below(names.len() - entries)],
         };
-        if let Some(query) = generate(kind % 16, name, &mut rng) {
+        if let Some(query) = generate(kinds.start + kind % kinds.len(), name, &mut rng) {
             let query = query.trim();
             // A path is browsed, not searched.
             if !query.is_empty() && !query.contains(['\\', '/', '\n', '\r', '\t']) {
@@ -203,13 +206,14 @@ fn typing(store: &FileStore, rounds: usize) {
 }
 
 fn main() {
-    const USAGE: &str = "usage: search_bench queries|dump|typing <snapshot> ...";
+    const USAGE: &str = "usage: search_bench queries|dump|typing|times|convert <snapshot> ...";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |at: usize, default: usize| args.get(at).map_or(default, |text| text.parse().expect("a number"));
     let store = FileStore::load_fast(Path::new(args.get(1).expect(USAGE))).expect("load the snapshot");
     match args[0].as_str() {
         "queries" => {
-            let queries = make_queries(&store, number(2, 4_000));
+            let kinds = if args.get(4).is_some_and(|only| only == "typos") { 8..12 } else { 0..16 };
+            let queries = make_queries(&store, number(2, 4_000), kinds);
             std::fs::write(args.get(3).expect(USAGE), queries.join("\n")).expect("write the queries");
         }
         "dump" => {

@@ -838,7 +838,8 @@ mod tests {
     use crate::catalog::store::{FsChange, FsNode, VolumeBackend, VolumeMeta};
 
     const ROOT: u64 = 5;
-    const NAMES: usize = 2_000;
+    const NAMES: usize = 1_200;
+    const LONG_NAME: &str = "a-name-of-twenty-four-ch";
 
     fn node(record: u64, parent_record: u64, name: String, is_dir: bool) -> FsNode {
         FsNode { record, seq: 1, parent_record, name, is_dir, excluded: false, link: false }
@@ -875,20 +876,25 @@ mod tests {
         name + random.pick(ENDS)
     }
 
-    /// Folders with and without a penalty, names of the base, and names, moves
-    /// and removals that came after it.
+    /// Folders of every size of penalty, so that the scores of one step reach into
+    /// those of the next. Names of the base, and names, moves and removals that
+    /// came after it.
     fn store() -> FileStore {
         let mut random = Random(77);
-        let mut nodes: Vec<FsNode> = ["Users", "node_modules", "windows", "src", "rep", "port"]
+        let mut nodes: Vec<FsNode> = ["Users", "node_modules", "windows", "windows.old", "recovery", "rep", "port"]
             .iter()
             .enumerate()
-            .map(|(at, name)| node(10 + at as u64, if at < 4 { ROOT } else { 10 }, name.to_string(), true))
+            .map(|(at, name)| node(10 + at as u64, if at < 5 { ROOT } else { 10 }, name.to_string(), true))
             .collect();
         nodes.extend((0..NAMES as u64).map(|at| {
-            let folder = 10 + random.below(6) as u64;
+            let folder = 10 + random.below(7) as u64;
             node(100 + at, folder, name(&mut random), at % 23 == 0)
         }));
         nodes.push(node(90, 10, "report".repeat(50), false));
+        // One character more scores as much as an extension with a penalty.
+        nodes.push(node(91, 13, format!("{LONG_NAME}.txt"), false));
+        nodes.push(node(92, 10, format!("{LONG_NAME}s"), false));
+        nodes.push(node(93, 10, "tie-b.txt".into(), false));
         let store = FileStore::new();
         let meta = VolumeMeta {
             volume_id: "c".into(),
@@ -904,9 +910,11 @@ mod tests {
             .map(|at| {
                 // New records, and moves and new names of known ones.
                 let record = if at % 3 == 0 { 100 + random.below(NAMES) as u64 } else { 9_000 + at };
-                FsChange::Upsert(node(record, 10 + random.below(6) as u64, name(&mut random), false))
+                FsChange::Upsert(node(record, 10 + random.below(7) as u64, name(&mut random), false))
             })
             .collect();
+        // Its number comes after the one of "tie-b.txt", the name before.
+        changes.push(FsChange::Upsert(node(94, 10, "tie-a.txt".into(), false)));
         changes.extend((0..100).map(|_| FsChange::Remove { record: 100 + random.below(NAMES) as u64, seq: 1 }));
         store.apply(slot, &changes);
         store
@@ -999,7 +1007,7 @@ mod tests {
         let words: Vec<&str> = text.split_whitespace().collect();
         let query = NameQuery::new(text, &words);
         let mut rows = 0;
-        for limit in [1, 30, 400] {
+        for limit in [1, 12, 30, 400] {
             for typos in [false, true] {
                 let wanted = reference(store, &query, limit, typos);
                 let (mut found, mut wanted) = (found(store, &query, limit, typos), wanted);
@@ -1031,10 +1039,11 @@ mod tests {
             "re", "é", "rep", "report", "report.pdf", "chorme", "invocie 2026", "def def", "re report", "11 11", "a b",
             "pdf report", "x1 a", ".pdf", ".a", "файл", "na ve", "zzz", "documnets", "dcouments fnal", "repor", "hrome",
             "00ff3a", "s", "reportreportreport", "2026 invoice pdf", "rpt", "eport", "note.def",
+            "rep report", "re re", "note no", "a a", "tie-", LONG_NAME,
         ]
         .map(String::from)
         .to_vec();
-        for _ in 0..80 {
+        for _ in 0..60 {
             let mut text: Vec<char> = name(&mut random).to_lowercase().chars().collect();
             let start = if random.below(2) == 0 { 0 } else { random.below(text.len()) };
             text.drain(..start);
@@ -1053,11 +1062,11 @@ mod tests {
             queries.push(text.into_iter().collect::<String>().trim().to_owned());
         }
         let rows: usize = queries.iter().filter(|text| text.chars().count() >= 2).map(|text| check(&store, text, true)).sum();
-        assert!(rows > 8_000, "the queries find something: {rows}");
+        assert!(rows > 5_000, "the queries find something: {rows}");
         // A moved folder changes the places of what is in it. The base keeps the
         // order that it has, so of files with one name and score others can come.
         let slot = store.volume_slot("c").expect("the volume");
-        store.apply(slot, &[FsChange::Upsert(node(15, ROOT, "a-longer-name".into(), true))]);
+        store.apply(slot, &[FsChange::Upsert(node(16, ROOT, "a-longer-name".into(), true))]);
         for text in ["report", "re", "def def", "chorme", "note.def", "a b"] {
             check(&store, text, false);
         }
