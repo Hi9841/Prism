@@ -239,7 +239,7 @@
     `DROPFILES.pFiles` = `0x14` as an `HDROP` handle and caused `0xc0000005` in
     `windows.storage.dll!DragQueryFileAorW` during outgoing `DoDragDrop`), check `TYMED_HGLOBAL`, and
     guard `ReleaseStgMedium` with a drop guard so early returns never leak the medium.
-41. (Patch 33 again. The device-lost check that it kept while hidden is gone with patch 44.)
+41. (Patch 46 replaced it. Patch 33 again.)
     `src/platform/windows/vsync.rs` (`notify_window_shown`, `wait_for_window_shown`),
     `src/platform/windows/platform.rs` `begin_vsync_thread`, and `src/platform/windows/events.rs`
     (`WM_SHOWWINDOW`, `WM_WINDOWPOSCHANGED` with `SWP_SHOWWINDOW`): while no window is visible, the vsync
@@ -271,8 +271,8 @@
     of 255 levels, 0.8% by 2, 0.02% by 3. That is the rounding of the NVIDIA blend unit: the Direct3D build on
     WARP (Microsoft's reference) differs from the same card as much, and from this renderer by 0 or 1 level in
     99.99% of the pixels.
-    Windows rules: a layered window gets no `WM_PAINT` for `RedrawWindow`, so the vsync thread posts `WM_GPUI_FRAME`
-    (`platform.rs`), one at a time. It gets one `WM_PAINT` when it is shown, and `DefWindowProcW` must not see it
+    Windows rules: a layered window gets no `WM_PAINT` for `RedrawWindow`, so frames come as posted `WM_GPUI_FRAME`
+    messages (patch 46). It gets one `WM_PAINT` when it is shown, and `DefWindowProcW` must not see it
     (`handle_paint_msg` in `events.rs`): `BeginPaint` turns the window into one that GDI paints, and it stays black.
     The window has no redirection for a frame: its client area must be the whole window (`remove_frame` in
     `prism-app`), and DWM draws no shadow around it.
@@ -284,3 +284,13 @@
     fonts at the start (the check reads the whole font set, about 35 ms of CPU); a font that is not found still
     asks for the check, as before. The shell's drag-image helper (10 ms, it loads the shell's DLLs) is made when
     something is first dragged over the window.
+46. `src/platform/windows/vsync.rs`, `src/window.rs` (`WindowInvalidator`, `on_next_frame`, the frame callback) and
+    `src/platform/windows/platform.rs` (`draw_visible_windows`): a window draws when something asks for a frame, not
+    at each vertical blank. The first frame after a pause is drawn at once; a frame within one refresh of the last
+    one waits for the blank, so animations keep their pace and no refresh gets two frames. Before, each change waited
+    for the next blank (half a refresh on average) and only then began to draw. The frame callback asks again when
+    it could not draw (patch 6) or left callbacks for the next frame. While a window is visible, a frame check runs
+    every 250 ms: a lost request can cost that much, never a frozen palette. While none is visible, nothing runs.
+    `ZED_MEASUREMENTS=1` also prints `input to frame`: from an input to the end of the first frame after it.
+    Parity mode, 143 Hz, 4 processors, medians: input to finished frame 5.5 -> 1.1 ms (typing), 8.2 -> 2.0 ms (wheel),
+    6.8 -> 4.1 ms (menu); idle and visible 299 -> 10 context switches a second; idle and hidden 1 -> 0.

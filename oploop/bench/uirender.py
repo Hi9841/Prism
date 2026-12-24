@@ -2,15 +2,17 @@
 # requires-python = ">=3.10"
 # dependencies = ["psutil>=5.9"]
 # ///
-"""What a frame costs: the time to the finished frame and the process CPU, for each kind of input (parity mode).
+"""What a frame costs: the time to the finished frame, the wait from the input to it, and the process CPU, for each
+kind of input (parity mode).
 
     uv run oploop/bench/uirender.py <prism.exe>[@NAME=VALUE...] [...] [--rounds 3] [--dpi 96,144,192] [--cores 4]
         [--fixture FIXTURE.json]
 
 Each run starts `prism.exe --parity` with `ZED_MEASUREMENTS=1`: GPUI prints one `frame duration` line for each
 frame. The renderer runs on the CPU and shows the frame before the line prints, so the time is the time to the
-finished frame. (Of a Direct3D build, the line covers only the CPU side unless the build waits for the GPU.) Marks
-in the output carry the CPU cycles of all threads of the process, so a phase also gives the cycles for each step:
+finished frame. (Of a Direct3D build, the line covers only the CPU side unless the build waits for the GPU.) The
+`input to frame` lines give the time from an input to the end of the first frame after it: the wait for the frame
+and its drawing, which is the part of the latency that Prism decides. Marks in the output carry the CPU cycles of all threads of the process, so a phase also gives the cycles for each step:
 layout, drawing, and everything that the input starts. `--dpi` simulates the display scale (96 = 100%, 192 =
 200%, a window of 1280x1240 pixels), and `--cores` limits the process to that many logical processors.
 `exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
@@ -33,6 +35,7 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / ".agents/skills/verify-prism/fixtures/base.json"
 WORK = REPO / "target/tmp/bench/uirender"
 FRAME = re.compile(r"frame duration: ([0-9.]+)(ns|µs|ms|s)")
+INPUT = re.compile(r"input to frame: ([0-9.]+)(ns|µs|ms|s)")
 CYCLES = re.compile(r"parity-info cycles=(\d+)")
 UNIT_MS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
 KEYS, SCROLLS = 16, 5
@@ -53,7 +56,7 @@ def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
     ]
 
 
-def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], float]]:
+def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], list[float], float]]:
     exe, *settings = spec.split("@")
     WORK.mkdir(parents=True, exist_ok=True)
     plan = phases(dpi / 96)
@@ -74,8 +77,8 @@ def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[
     parts = text.split("parity-info")
     result = {}
     for index, (name, inputs, _) in enumerate(plan):
-        frames = [float(t) * UNIT_MS[u] for t, u in FRAME.findall(parts[index + 1])]
-        result[name] = (frames, (marks[index + 1] - marks[index]) / inputs / 1e6)
+        frames, waits = ([float(t) * UNIT_MS[u] for t, u in kind.findall(parts[index + 1])] for kind in (FRAME, INPUT))
+        result[name] = (frames, waits, (marks[index + 1] - marks[index]) / inputs / 1e6)
     return result
 
 
@@ -96,10 +99,12 @@ def main() -> None:
         for name, _, _ in phases(1):
             for exe, results in runs.items():
                 frames = sorted(t for result in results for t in result[name][0]) or [0.0]
-                cycles = [result[name][1] for result in results]
+                waits = sorted(t for result in results for t in result[name][1]) or [0.0]
+                cycles = [result[name][2] for result in results]
                 label = Path(exe.split("@")[0]).stem + "".join("@" + s for s in exe.split("@")[1:])
                 print(f"  {name:12} {label:34} {len(frames) / args.rounds:5.0f} frames, median {statistics.median(frames):6.2f}"
                       f"  p95 {frames[int(len(frames) * 0.95)]:6.2f}  max {frames[-1]:6.2f} ms;"
+                      f"  input to frame {statistics.median(waits):5.1f} (max {waits[-1]:5.1f}) ms;"
                       f"  {statistics.median(cycles):7.1f} ({min(cycles):.1f}-{max(cycles):.1f}) Mcycles an input")
 
 

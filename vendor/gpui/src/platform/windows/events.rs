@@ -37,12 +37,12 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // PRISM PATCH 41: `SetWindowPos` with `SWP_SHOWWINDOW` shows a window
-        // without `WM_SHOWWINDOW`; the vsync thread must run for it too.
+        // PRISM PATCH 46: `SetWindowPos` with `SWP_SHOWWINDOW` shows a window
+        // without `WM_SHOWWINDOW`.
         if msg == WM_WINDOWPOSCHANGED {
             let position = unsafe { &*(lparam.0 as *const WINDOWPOS) };
             if position.flags.contains(SWP_SHOWWINDOW) {
-                notify_window_shown();
+                window_shown();
             }
         }
         let handled = match msg {
@@ -1189,8 +1189,7 @@ impl WindowsWindowInner {
 
     fn handle_window_visibility_changed(&self, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == 1 {
-            // PRISM PATCH 41
-            notify_window_shown();
+            window_shown();
             self.draw_window();
         } else {
             self.state.borrow_mut().renderer.window_hidden();
@@ -1200,6 +1199,7 @@ impl WindowsWindowInner {
 
     pub(crate) fn draw_window(&self) -> Option<isize> {
         let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        frame_begins();
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render: false,

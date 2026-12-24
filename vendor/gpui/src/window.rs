@@ -118,6 +118,8 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            #[cfg(target_os = "windows")]
+            crate::request_frame();
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +132,12 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        self.inner.borrow_mut().dirty = dirty;
+        // PRISM PATCH 46: on Windows, a frame comes only when a window asks for it.
+        #[cfg(target_os = "windows")]
+        if dirty {
+            crate::request_frame();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -1047,6 +1054,7 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let mut measured_input = last_input_timestamp.get();
             move |request_frame_options| {
                 let mut pending = next_frame_callbacks.take();
                 if !pending.is_empty() {
@@ -1084,7 +1092,13 @@ impl Window {
                                 arena_clear_needed.clear();
                             })
                             .log_err();
-                    })
+                    });
+                    // The first frame after an input shows what it changed.
+                    let input = last_input_timestamp.get();
+                    if input != measured_input {
+                        measured_input = input;
+                        crate::util::measured("input to frame", input);
+                    }
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
@@ -1096,6 +1110,13 @@ impl Window {
                         window.complete_frame();
                     })
                     .log_err();
+
+                // PRISM PATCH 46: what this frame could not draw (the app was
+                // already updating), or what it left for the next one.
+                #[cfg(target_os = "windows")]
+                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
+                    crate::request_frame();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1695,6 +1716,8 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        #[cfg(target_os = "windows")]
+        crate::request_frame();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.

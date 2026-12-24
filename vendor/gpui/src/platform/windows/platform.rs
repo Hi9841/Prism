@@ -3,10 +3,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use crate::util::{ResultExt, paths::SanitizedPath};
@@ -47,8 +44,6 @@ struct WindowsPlatformInner {
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: flume::Receiver<Runnable>,
-    /// A frame message of the vsync thread waits in the queue.
-    frame_queued: Arc<AtomicBool>,
 }
 
 pub(crate) struct WindowsPlatformState {
@@ -220,54 +215,6 @@ impl WindowsPlatform {
             .find(|hwnd| hwnd.as_raw() == active_window_hwnd)
             .map(|hwnd| hwnd.as_raw())
     }
-
-    /// Asks the main thread for a frame at each vertical blank. A layered
-    /// window gets no `WM_PAINT` (patch 44), so the thread posts a message; the
-    /// next one waits until the main thread has taken the last one.
-    fn begin_vsync_thread(&self) {
-        let platform_window: SafeHwnd = self.handle.into();
-        let validation_number = self.inner.validation_number;
-        let all_windows = Arc::downgrade(&self.raw_window_handles);
-        let frame_queued = self.inner.frame_queued.clone();
-        std::thread::Builder::new()
-            .name("VSyncProvider".to_owned())
-            .spawn(move || {
-                let vsync_provider = VSyncProvider::new();
-                // PRISM PATCH 41: no vsync wakeups while no window is visible.
-                let mut awake_until = std::time::Instant::now() + WINDOW_SHOWN_GRACE;
-                loop {
-                    if take_window_shown() {
-                        awake_until = std::time::Instant::now() + WINDOW_SHOWN_GRACE;
-                    }
-                    let visible = {
-                        let Some(windows) = all_windows.upgrade() else {
-                            break;
-                        };
-                        let windows = windows.read();
-                        windows
-                            .iter()
-                            .any(|hwnd| unsafe { IsWindowVisible(hwnd.as_raw()) }.as_bool())
-                    };
-                    if !visible && std::time::Instant::now() >= awake_until {
-                        wait_for_window_shown();
-                        continue;
-                    }
-                    vsync_provider.wait_for_vsync();
-                    if visible && !frame_queued.swap(true, Ordering::AcqRel) {
-                        unsafe {
-                            PostMessageW(
-                                Some(platform_window.as_raw()),
-                                WM_GPUI_FRAME,
-                                WPARAM(validation_number),
-                                LPARAM(0),
-                            )
-                            .log_err();
-                        }
-                    }
-                }
-            })
-            .unwrap();
-    }
 }
 
 impl Platform for WindowsPlatform {
@@ -305,7 +252,7 @@ impl Platform for WindowsPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
-        self.begin_vsync_thread();
+        begin_vsync_thread(self.handle.into(), self.inner.validation_number);
 
         let mut msg = MSG::default();
         unsafe {
@@ -680,7 +627,6 @@ impl WindowsPlatformInner {
             raw_window_handles: context.raw_window_handles.clone(),
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.take().unwrap(),
-            frame_queued: Arc::default(),
         }))
     }
 
@@ -780,17 +726,20 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
+    /// PRISM PATCH 46: one frame for each visible window that has something to draw.
     fn draw_visible_windows(&self) -> Option<isize> {
-        self.frame_queued.store(false, Ordering::Release);
         // Copy the handles: a frame can add or remove a window.
-        let windows: SmallVec<[HWND; 4]> =
-            self.raw_window_handles.upgrade()?.read().iter().map(|window| window.as_raw()).collect();
-        for hwnd in windows {
-            if unsafe { IsWindowVisible(hwnd) }.as_bool()
-                && let Some(window) = window_from_hwnd(hwnd)
-            {
-                window.draw_window();
-            }
+        let windows: SmallVec<[HWND; 4]> = self
+            .raw_window_handles
+            .upgrade()?
+            .read()
+            .iter()
+            .map(|window| window.as_raw())
+            .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+            .collect();
+        frame_taken(!windows.is_empty());
+        for window in windows.into_iter().filter_map(window_from_hwnd) {
+            window.draw_window();
         }
         Some(0)
     }
