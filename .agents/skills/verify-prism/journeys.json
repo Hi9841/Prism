@@ -1321,6 +1321,66 @@
           "wait": 300
         }
       ]
+    },
+    {
+      "name": "file-gone-row",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "ledger"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "without-the-gone-file"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "file-old-reply",
+      "fixture": "late-files",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "ho"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "type": "sts"
+        },
+        {
+          "wait": 650
+        },
+        {
+          "capture": "after-the-old-reply"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "after-the-new-reply"
+        }
+      ]
     }
   ]
 }

@@ -87,9 +87,10 @@ fn main() {
         parity::run(&args[2..]);
         return;
     }
-    if prism_core::backend::run_start_restore_watchdog_if_requested() {
+    if prism_core::backend::run_start_restore_watchdog_if_requested() || prism_core::reader::run_if_requested() {
         return;
     }
+    prism_core::reader::use_child_process();
     let autostart = launched_for_autostart();
     // The sign-in task starts Prism even when Task Manager's switch is off.
     if autostart && autostart_disabled_by_user() {

@@ -13,6 +13,7 @@ windows = { version = "0.61", features = [
   "Win32_Devices_HumanInterfaceDevice",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
+  "Win32_Globalization",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging",
   "Win32_NetworkManagement_NetManagement",
@@ -22,12 +23,14 @@ windows = { version = "0.61", features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_IO",
+  "Win32_System_JobObjects",
   "Win32_System_Ioctl",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
   "Win32_System_Power",
   "Win32_System_Shutdown",
   "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
@@ -48,9 +51,6 @@ windows = { version = "0.61", features = [
 # Windows has the other codecs (`pixels`).
 image-webp = "0.2.4"
 base64 = "0.22"
-# FFF's typo-tolerant SIMD matcher (the engine inside fff-search).
-neo_frizbee = "0.13.3"
 memmap2 = "0.9"
 crc32fast = "1"
-rayon = "1"
 windows-core = "0.61"

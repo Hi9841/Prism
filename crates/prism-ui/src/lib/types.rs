@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use gpui::SharedString;
 pub use prism_core::apps::AppEntry;
 pub use prism_core::catalog::types::{
     FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, QuickAccessEntry, VolumeCoverage, VolumeState,
 };
+pub use prism_core::icons::Icon;
 pub use prism_core::power::PowerPlanHit;
 pub use prism_core::query::{Phase1Hit, Phase1Kind, Phase1Response};
 use prism_vocab::settings;
@@ -21,89 +23,136 @@ pub type TileTint = &'static str; // "iris" | "azure" | "mint" | "amber" | "rose
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LucideIcon(pub &'static str);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteIcon {
     Tile { icon: LucideIcon, tint: TileTint },
     Emoji { char: String },
     /// `src` is a data URL shared across cache and rebuilt rows without copying.
-    Image { src: Arc<str>, name: String },
-    /// `icon` is a data URL shared across list rebuilds without copying.
-    App { name: String, icon: Option<Arc<str>> },
+    Image { src: Arc<str>, name: SharedString },
+    App { name: SharedString, icon: Option<Icon> },
 }
 
 /// Typed action attached to a palette row or context menu entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowAction {
     None,
-    LaunchApp { id: String },
-    LaunchAppAsAdmin { id: String },
-    OpenPath { path: String },
-    OpenPathLocation { path: String },
-    RunPathAsAdmin { path: String },
-    ShowPathProperties { path: String },
+    LaunchApp { id: SharedString },
+    LaunchAppAsAdmin { id: SharedString },
+    OpenPath { path: SharedString },
+    OpenPathLocation { path: SharedString },
+    RunPathAsAdmin { path: SharedString },
+    ShowPathProperties { path: SharedString },
     /// Reads the live taskbar pin state at click time, then flips it.
-    TogglePin { path: String },
-    ExecuteAction { id: String },
-    SetPowerPlan { guid: String },
+    TogglePin { path: SharedString },
+    ExecuteAction { id: SharedString },
+    SetPowerPlan { guid: SharedString },
     FocusWindow { hwnd: i64 },
     /// Writes text to the clipboard; the palette stays open.
-    Clipboard(String),
+    Clipboard(SharedString),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// One row. The lists hold it as an `Rc`: a rebuild, a frame, and a listener
+/// share it. Its texts are shared too, so the actions of its menu are made
+/// when they are asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteItem {
     /// Stable unique id, e.g. "app::{appId}" or "file::d::{path}".
-    pub id: String,
-    pub title: String,
-    pub subtitle: Option<String>,
-    pub keywords: Option<Vec<String>>,
+    pub id: SharedString,
+    pub title: SharedString,
+    pub subtitle: Option<SharedString>,
+    /// The search keywords of a Quick Access row.
+    pub keywords: Vec<String>,
     pub icon: PaletteIcon,
     pub run: RowAction,
-    pub run_as_admin: Option<RowAction>,
-    pub open_location: Option<RowAction>,
-    pub shell_path: Option<String>,
+    /// The file or folder of the row: a file, an app's shortcut or program.
+    pub shell_path: Option<SharedString>,
+    pub is_directory: bool,
+    /// The row runs a program or a script that can run as administrator.
+    pub elevatable: bool,
     /// What "Copy as path" copies (quoted, as Explorer does): a file or
     /// folder path, an app's exe or shortcut, `shell:AppsFolder\{AUMID}`, or
     /// a settings URI.
-    pub copy_path: Option<String>,
-    pub toggle_taskbar_pin: Option<RowAction>,
-    pub show_properties: Option<RowAction>,
-    pub is_picture: Option<bool>,
-    /// True when the row can be dragged out as a Windows shell file.
-    pub draggable: bool,
-    /// Display title used when persisting to history.
-    pub history_title: String,
+    pub copy_path: Option<SharedString>,
+    /// Display title used when persisting to history, when it is not `title`.
+    pub history_title: Option<SharedString>,
     /// Extra line shown in the toast after a clipboard-style run.
-    pub toast_detail: Option<String>,
-    pub app_id: Option<String>,
-    pub quick_access_kind: Option<String>,
-    pub power_plan_guid: Option<String>,
+    pub toast_detail: Option<SharedString>,
+    pub quick_access_kind: Option<SharedString>,
 }
 
 impl PaletteItem {
     /// An item with every optional field empty.
-    pub fn new(id: String, title: String, icon: PaletteIcon, history_title: String, run: RowAction) -> Self {
+    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>, icon: PaletteIcon, run: RowAction) -> Self {
         Self {
-            id,
-            title,
+            id: id.into(),
+            title: title.into(),
             subtitle: None,
-            keywords: None,
+            keywords: Vec::new(),
             icon,
             run,
-            run_as_admin: None,
-            open_location: None,
             shell_path: None,
+            is_directory: false,
+            elevatable: false,
             copy_path: None,
-            toggle_taskbar_pin: None,
-            show_properties: None,
-            is_picture: None,
-            draggable: false,
-            history_title,
+            history_title: None,
             toast_detail: None,
-            app_id: None,
             quick_access_kind: None,
-            power_plan_guid: None,
         }
+    }
+
+    pub fn app_id(&self) -> Option<&SharedString> {
+        match &self.run {
+            RowAction::LaunchApp { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn is_power_plan(&self) -> bool {
+        matches!(self.run, RowAction::SetPowerPlan { .. })
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.shell_path.as_ref().map(AsRef::as_ref)
+    }
+
+    /// `shell_path` when it names something. Such a row can be dragged out as
+    /// a Windows shell file.
+    pub fn shell_target(&self) -> Option<&SharedString> {
+        self.shell_path.as_ref().filter(|path| !path.is_empty())
+    }
+
+    /// A file whose content is its preview.
+    pub fn is_picture(&self) -> bool {
+        matches!(self.run, RowAction::OpenPath { .. })
+            && !self.is_directory
+            && is_picture_path(self.path())
+    }
+
+    pub fn run_as_admin(&self) -> Option<RowAction> {
+        match &self.run {
+            RowAction::LaunchApp { id } if self.elevatable => Some(RowAction::LaunchAppAsAdmin { id: id.clone() }),
+            RowAction::OpenPath { path } if self.elevatable => Some(RowAction::RunPathAsAdmin { path: path.clone() }),
+            _ => None,
+        }
+    }
+
+    pub fn open_location(&self) -> Option<RowAction> {
+        self.shell_target().map(|path| RowAction::OpenPathLocation { path: path.clone() })
+    }
+
+    /// The context menu labels itself from the live pin state, so the toggle
+    /// re-checks at click time (`RowAction::TogglePin`).
+    pub fn toggle_taskbar_pin(&self) -> Option<RowAction> {
+        let can_pin = |path: &&SharedString| !self.is_directory && is_taskbar_pinable_path(Some(path));
+        self.shell_target().filter(can_pin).map(|path| RowAction::TogglePin { path: path.clone() })
+    }
+
+    pub fn show_properties(&self) -> Option<RowAction> {
+        self.shell_target().map(|path| RowAction::ShowPathProperties { path: path.clone() })
+    }
+
+    pub fn history_title(&self) -> &SharedString {
+        self.history_title.as_ref().unwrap_or(&self.title)
     }
 }
 

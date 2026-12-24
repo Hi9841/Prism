@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows::core::{BOOL, PCWSTR};
@@ -32,15 +32,17 @@ const ALIGNMENT_WATCH_INTERVAL: Duration = Duration::from_millis(750);
 /// When Explorer keeps reverting a move (layout churn), re-apply at most once
 /// per this window instead of fighting it on every poll.
 const ALIGNMENT_REAPPLY_DEBOUNCE: Duration = Duration::from_secs(3);
-/// On stock Windows 11 there are no classic taskbar HWNDs to move, so full
-/// desktop enumerations are wasted work. Re-check occasionally in case the
-/// shell is replaced (Explorer restart, StartAllBack install), but poll 20x
-/// less often while the last pass found nothing to act on.
-const ALIGNMENT_IDLE_WATCH_INTERVAL: Duration = Duration::from_secs(15);
+/// On stock Windows 11 there are no classic taskbar HWNDs to move, and the
+/// watcher ends after this many looks without one. It starts again with each
+/// opening of the palette and with each new taskbar.
+const LOOKS_AT_OPEN: u32 = 1;
+/// A new taskbar can take a few seconds to get its classic buttons, and an
+/// Explorer that restarts has none for a while.
+const LOOKS_AT_NEW_TASKBAR: u32 = 40;
 
 static ACTIVE_ALIGNMENT: AtomicU8 = AtomicU8::new(ALIGNMENT_UNSET);
 static INITIAL_REPAIR_DONE: AtomicBool = AtomicBool::new(false);
-static ALIGNMENT_WATCHER: OnceLock<()> = OnceLock::new();
+static WATCHER: Mutex<Watcher> = Mutex::new(Watcher { running: false, looks_left: 0 });
 static ALIGNMENT_APPLY_LOCK: Mutex<()> = Mutex::new(());
 /// Signature of the last moves the watcher applied, with the time it applied
 /// them, so identical geometry is not reapplied in a tight loop.
@@ -264,18 +266,58 @@ pub fn current() -> Alignment {
     Alignment::from_code(ACTIVE_ALIGNMENT.load(Ordering::Acquire)).unwrap_or(Alignment::Center)
 }
 
+/// The thread that keeps classic taskbars aligned, while there are any.
+#[derive(Debug, PartialEq, Eq)]
+struct Watcher {
+    running: bool,
+    /// The looks without a classic taskbar until it ends.
+    looks_left: u32,
+}
+
+impl Watcher {
+    /// Asks for `looks`. Returns true when the caller must start the thread.
+    fn ask(&mut self, looks: u32) -> bool {
+        self.looks_left = self.looks_left.max(looks);
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    /// Counts a look. Returns false when the thread ends.
+    fn goes_on(&mut self, found: bool) -> bool {
+        self.looks_left = if found { LOOKS_AT_NEW_TASKBAR } else { self.looks_left.saturating_sub(1) };
+        self.running = self.looks_left > 0;
+        self.running
+    }
+}
+
+fn watcher() -> MutexGuard<'static, Watcher> {
+    WATCHER.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Explorer made a new taskbar (it restarted, or the shell was replaced).
+pub(crate) fn taskbar_created() {
+    if ACTIVE_ALIGNMENT.load(Ordering::Acquire) != ALIGNMENT_UNSET {
+        watch_alignment(LOOKS_AT_NEW_TASKBAR);
+    }
+}
+
 fn start_alignment_watcher() {
-    ALIGNMENT_WATCHER.get_or_init(|| {
-        std::thread::spawn(|| loop {
-            // When the last pass found no classic taskbars (stock Windows 11),
-            // back off to a long interval; the only possible actors that can
-            // change that state are an Explorer restart or a shell provider
-            // install, which are rare.
-            std::thread::sleep(if has_classic_taskbars() {
-                ALIGNMENT_WATCH_INTERVAL
-            } else {
-                ALIGNMENT_IDLE_WATCH_INTERVAL
-            });
+    watch_alignment(LOOKS_AT_OPEN);
+}
+
+fn watch_alignment(looks: u32) {
+    if !watcher().ask(looks) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(ALIGNMENT_WATCH_INTERVAL);
+            let found = has_classic_taskbars();
+            if !watcher().goes_on(found) {
+                break;
+            }
+            if !found {
+                continue;
+            }
             let Ok(_apply_guard) = ALIGNMENT_APPLY_LOCK.lock() else {
                 continue;
             };
@@ -307,7 +349,7 @@ fn start_alignment_watcher() {
             if let Ok(mut last) = LAST_ALIGNMENT_APPLY.lock() {
                 *last = Some((signature, std::time::Instant::now()));
             }
-        });
+        }
     });
 }
 
@@ -682,5 +724,31 @@ impl Drop for RegistryKey {
         unsafe {
             let _ = RegCloseKey(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_watcher_ends_without_a_classic_taskbar_and_keeps_every_request() {
+        let mut watcher = Watcher { running: false, looks_left: 0 };
+        assert!(watcher.ask(LOOKS_AT_OPEN), "the first request starts it");
+        assert!(!watcher.goes_on(false), "stock Windows: one look");
+        assert!(watcher.ask(LOOKS_AT_NEW_TASKBAR));
+        assert!(!watcher.ask(LOOKS_AT_OPEN), "it runs");
+        for _ in 1..LOOKS_AT_NEW_TASKBAR {
+            assert!(watcher.goes_on(false));
+        }
+        assert!(!watcher.goes_on(false));
+
+        // A classic taskbar keeps it, and an Explorer that restarts does not end it.
+        assert!(watcher.ask(LOOKS_AT_OPEN));
+        assert!(watcher.goes_on(true) && watcher.goes_on(true));
+        for _ in 1..LOOKS_AT_NEW_TASKBAR {
+            assert!(watcher.goes_on(false));
+        }
+        assert!(watcher.goes_on(true));
     }
 }

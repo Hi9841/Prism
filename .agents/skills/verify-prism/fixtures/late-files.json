@@ -177,6 +177,12 @@
   ],
   "thumbnails": {},
   "files": {
+    "ho": {
+      "items": [
+        {"name": "only-for-ho.txt", "path": "C:\\Users\\demo\\only-for-ho.txt", "parent": "C:\\Users\\demo", "isDirectory": false}
+      ],
+      "pathBrowse": false
+    },
     "hosts": {
       "items": [
         {

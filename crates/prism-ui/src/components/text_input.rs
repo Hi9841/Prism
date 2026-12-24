@@ -101,6 +101,8 @@ pub struct TextInput {
     is_selecting: bool,
     caret_visible: bool,
     blink: Option<Task<()>>,
+    /// A frame showed the input since the caret last blinked.
+    painted: bool,
     /// Focused, but drawn at rest (no ring, no caret) until the first input
     /// or click. The palette opens this way: typing still lands here.
     quiet_focus: bool,
@@ -128,6 +130,7 @@ impl TextInput {
             is_selecting: false,
             caret_visible: true,
             blink: None,
+            painted: false,
             quiet_focus: false,
             style,
         }
@@ -213,18 +216,26 @@ impl TextInput {
     }
 
     /// Chromium blinks the caret every 500 ms and shows it solid right after input.
+    ///
+    /// Each blink paints a frame. When none came, the palette is hidden: the
+    /// blinking ends, or it would wake a hidden Prism twice a second for weeks.
+    /// The next frame starts it again.
     fn restart_blink(&mut self, cx: &mut Context<Self>) {
         self.caret_visible = true;
+        self.painted = true;
         self.blink = Some(cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(500)).await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        this.caret_visible = !this.caret_visible;
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
+                let goes_on = this.update(cx, |this, cx| {
+                    if !std::mem::take(&mut this.painted) {
+                        this.blink = None;
+                        return false;
+                    }
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                    true
+                });
+                if !matches!(goes_on, Ok(true)) {
                     return;
                 }
             }
@@ -840,6 +851,7 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Blink only while the caret can be seen: a hidden or unfocused input
         // would otherwise wake the app twice a second forever.
+        self.painted = true;
         let blinking = self.shows_focus(window);
         if blinking && self.blink.is_none() {
             self.restart_blink(cx);

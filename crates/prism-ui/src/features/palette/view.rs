@@ -3,7 +3,7 @@
 //! menu, empty and error states, and the footer.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,20 @@ const SEARCH_PLACEHOLDER: &str = "Search files, folders, and apps\u{2026}";
 const SECTION_HEADER_HEIGHT: f32 = 36.0;
 /// The space between two row highlights. It belongs to the rows' hit areas.
 const ROW_GAP: f32 = 2.0;
+/// The space above and below the icon of a row.
+const ROW_PADDING: f32 = 6.0;
+const ROW_HEIGHT: f32 = RESULT_ICON_SIZE + 2.0 * ROW_PADDING;
+/// From one row to the next.
+const ROW_STEP: f32 = ROW_HEIGHT + ROW_GAP;
+/// The header of an app collection.
+const GROUP_HEADER_HEIGHT: f32 = 30.0;
+/// The margin, the line, and the padding between two app collections.
+const GROUP_GAP: f32 = 9.0;
+/// The "Other apps" divider: margin, paddings, and one line of 11 px text.
+const OTHER_APPS_HEIGHT: f32 = 20.0 + 11.0 * 1.45;
+/// The file error above the list, with its margin.
+const NOTICE_HEIGHT: f32 = 52.0;
+const LIST_BOTTOM: f32 = 8.0;
 /// animatePreviewOut.
 const PREVIEW_LEAVE_MS: u64 = 110;
 /// `reorder-drag-pickup`.
@@ -91,7 +105,7 @@ fn preview_motion(picked_at: Option<Instant>, leaving: Option<Instant>, window: 
 
 #[derive(Clone, Debug)]
 struct ReorderDragState {
-    item: PaletteItem,
+    item: Rc<PaletteItem>,
     start: Point<Pixels>,
     pos: Point<Pixels>,
     active: bool,
@@ -102,7 +116,7 @@ struct ReorderDragState {
 
 #[derive(Clone, Debug)]
 struct FileDragState {
-    item: PaletteItem,
+    item: Rc<PaletteItem>,
     start: Point<Pixels>,
     /// The press was on the row, not on its grip: the row's own click runs it.
     from_row: bool,
@@ -141,7 +155,7 @@ enum DragState {
     Reorder(ReorderDragState),
     Category(CategoryDragState),
     FilePending(FileDragState),
-    FileNative { item: PaletteItem, _task: Task<()> },
+    FileNative { item: Rc<PaletteItem>, _task: Task<()> },
 }
 
 impl DragState {
@@ -155,119 +169,109 @@ impl DragState {
 }
 
 fn reorder_item_id(item: &PaletteItem) -> Option<String> {
-    if let Some(app_id) = &item.app_id {
+    if let Some(app_id) = item.app_id() {
         return Some(format!("app:{app_id}"));
     }
     item.quick_access_kind.as_ref().map(|kind| format!("quick:{kind}"))
 }
 
+/// The bounds of the rows by their index in the flat list. Every frame writes
+/// them all, so they are a list and not a map.
+#[derive(Default)]
+struct RowPlaces(Vec<Option<Bounds<Pixels>>>);
+
+impl RowPlaces {
+    fn get(&self, index: usize) -> Option<Bounds<Pixels>> {
+        self.0.get(index).copied().flatten()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn insert(&mut self, index: usize, bounds: Bounds<Pixels>) {
+        if index >= self.0.len() {
+            self.0.resize(index + 1, None);
+        }
+        self.0[index] = Some(bounds);
+    }
+}
+
 /// Hit-test targets recorded during prepaint (A6), in window coordinates.
 #[derive(Default)]
 struct HitTargets {
-    rows: HashMap<usize, Bounds<Pixels>>,
+    rows: RowPlaces,
     reorder: Vec<(String, Bounds<Pixels>)>,
     sections: Vec<(String, Bounds<Pixels>)>,
     groups: Vec<(String, Bounds<Pixels>)>,
     viewport: Option<Bounds<Pixels>>,
     /// The results' scroll offset when the bounds above were recorded.
     painted_offset: Point<Pixels>,
-    /// The layout that placed `rows` (see [`layout_runs`]).
-    layout: Vec<(u64, usize)>,
     /// A row box showed in the viewport and the next frame builds it.
     refresh_scheduled: bool,
 }
 
-/// The results layout as runs of rows: one entry per row list, with a hash of
-/// everything above it since the last run, and its row count. Rows have one
-/// height, so two frames with equal runs place every row at the same y.
-fn layout_runs(sections: &[Section], notice: bool, reorderable: bool, zoom: f32) -> Vec<(u64, usize)> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut runs = Vec::new();
-    let mut head = DefaultHasher::new();
-    (notice, reorderable, zoom.to_bits()).hash(&mut head);
-    for section in sections {
-        (&section.id, &section.label, section.collapsible, section.collapsed).hash(&mut head);
-        let groups = section.groups.as_deref().unwrap_or_default();
-        for group in groups {
-            (&group.id, &group.label, group.collapsed).hash(&mut head);
-            runs.push((std::mem::take(&mut head).finish(), group.items.len()));
-        }
-        (groups.is_empty(), section.items.is_empty()).hash(&mut head);
-        runs.push((std::mem::take(&mut head).finish(), section.items.len()));
-    }
-    runs
+/// The top of each row in the content of the list, and the height of the
+/// content, in CSS px. Rows and headers have fixed heights, so the places are
+/// known before a frame is laid out.
+struct RowPlan {
+    tops: Vec<f32>,
+    height: f32,
 }
 
-/// The number of leading rows that keep their place from `old` to `new`.
-fn stable_rows(old: &[(u64, usize)], new: &[(u64, usize)]) -> usize {
-    let mut stable = 0;
-    for (&(old_head, old_rows), &(new_head, new_rows)) in old.iter().zip(new) {
-        if old_head != new_head {
-            break;
-        }
-        stable += old_rows.min(new_rows);
-        if old_rows != new_rows {
-            break;
-        }
-    }
-    stable
-}
-
-/// The rows that last frame placed in the view (content y from `top`, `height`
-/// tall), and the rows within half a view of it, as flat-list index ranges.
-/// `rows` are window bounds; `origin` is the window y of content y 0.
-fn rows_in_view(
-    rows: &HashMap<usize, Bounds<Pixels>>,
-    origin: Pixels,
-    top: Pixels,
-    height: Pixels,
-) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    let within = |from: Pixels, to: Pixels| {
-        let mut range: Option<(usize, usize)> = None;
-        for (&index, bounds) in rows {
-            let row_top = bounds.origin.y - origin;
-            if row_top + bounds.size.height > from && row_top < to {
-                range = Some(range.map_or((index, index), |(low, high)| (low.min(index), high.max(index))));
+impl RowPlan {
+    fn new(sections: &[Section], notice: bool) -> Self {
+        let mut plan = Self { tops: Vec::new(), height: if notice { NOTICE_HEIGHT } else { 0. } };
+        for section in sections {
+            plan.height += SECTION_HEADER_HEIGHT;
+            let groups = section.groups.as_deref().unwrap_or_default();
+            for (index, group) in groups.iter().enumerate() {
+                plan.height += GROUP_HEADER_HEIGHT + if index > 0 { GROUP_GAP } else { 0. };
+                plan.add_rows(group.items.len());
             }
+            if !groups.is_empty() && !section.items.is_empty() {
+                plan.height += OTHER_APPS_HEIGHT;
+            }
+            plan.add_rows(section.items.len());
         }
-        range.map(|(low, high)| low..high + 1)
-    };
-    let shown = within(top, top + height)?;
-    let ahead = within(top - height * 0.5, top + height * 1.5).unwrap_or_else(|| shown.clone());
-    Some((shown, ahead))
+        plan.height += LIST_BOTTOM;
+        plan
+    }
+
+    fn add_rows(&mut self, count: usize) {
+        for _ in 0..count {
+            self.tops.push(self.height);
+            self.height += ROW_STEP;
+        }
+    }
+
+    /// The rows that cross the content from `from` to `to`.
+    fn rows_between(&self, from: f32, to: f32) -> Range<usize> {
+        let start = self.tops.partition_point(|top| top + ROW_STEP <= from);
+        start..self.tops.partition_point(|top| *top < to).max(start)
+    }
 }
 
-/// Rows far from the view render as empty boxes of their measured height:
-/// a frame that built every app (or 500 files) took 16-30 ms. A box holds the
-/// row's place, so the layout, the scroll range, and the hit targets stay the
-/// same.
+/// The rows that a frame builds. The others are not on screen: a frame that
+/// built every app (or 500 files) took 16-30 ms. One empty box stands for each
+/// run of them, so the layout, the scroll range, and the hit targets stay the same.
 struct RowCulling {
-    /// Last frame's row bounds, in window coordinates.
-    previous: HashMap<usize, Bounds<Pixels>>,
-    /// Rows from this index on may have moved since last frame: they build.
-    stable: usize,
-    selected: usize,
-    /// Window y of content y 0 when `previous` was recorded.
-    origin: Pixels,
-    /// Content y ranges that build: around the scroll position and around
-    /// the selection (a key move scrolls the selection into view).
-    keep: Vec<(Pixels, Pixels)>,
+    /// Around the scroll position, and around the place where it ends up when
+    /// the list got shorter than that.
+    built: [Range<usize>; 2],
 }
 
 impl RowCulling {
-    /// Rows this near the selection always build.
-    const NEAR_SELECTION: usize = 12;
+    /// Rows this far out of view are built too.
+    const MARGIN: f32 = 2. * ROW_STEP;
 
-    /// The box height for a row far from the view, or `None` to build it.
-    fn placeholder(&self, index: usize) -> Option<Pixels> {
-        if index >= self.stable || index.abs_diff(self.selected) <= Self::NEAR_SELECTION {
-            return None;
-        }
-        let bounds = self.previous.get(&index)?;
-        let top = bounds.origin.y - self.origin;
-        let bottom = top + bounds.size.height;
-        let near = self.keep.iter().any(|&(from, to)| bottom > from && top < to);
-        (!near).then_some(bounds.size.height)
+    fn new(plan: &RowPlan, top: f32, view_height: f32) -> Self {
+        let around = |top: f32| plan.rows_between(top - Self::MARGIN, top + view_height + Self::MARGIN);
+        Self { built: [around(top), around(top.min(plan.height - view_height).max(0.))] }
+    }
+
+    fn hides(&self, index: usize) -> bool {
+        !self.built.iter().any(|rows| rows.contains(&index))
     }
 }
 
@@ -472,7 +476,7 @@ impl Palette {
         };
         // Every result has a menu: Open is always in it.
         let Some(item) = item else { return };
-        let bounds = self.targets.borrow().rows.get(&selected).copied();
+        let bounds = self.targets.borrow().rows.get(selected);
         let viewport = window.viewport_size();
         let point = match bounds {
             Some(b) => point(b.right() - px(12. * self.zoom(cx)), b.top() + px(12. * self.zoom(cx))),
@@ -488,7 +492,7 @@ impl Palette {
             self.choose_menu_action(choice, item, window, cx);
         } else {
             self.app.update(cx, |app, cx| {
-                app.show_toast(format!("{} is not available", choice.label()), Some(item.title), ToastKind::Error, cx)
+                app.show_toast(format!("{} is not available", choice.label()), Some(item.title.to_string()), ToastKind::Error, cx)
             });
         }
     }
@@ -499,7 +503,7 @@ impl Palette {
 
     fn open_result_menu(
         &mut self,
-        item: PaletteItem,
+        item: Rc<PaletteItem>,
         index: usize,
         position: Point<Pixels>,
         window: &mut Window,
@@ -537,7 +541,7 @@ impl Palette {
         cx.notify();
     }
 
-    fn choose_menu_action(&mut self, choice: MenuChoice, item: PaletteItem, _window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_menu_action(&mut self, choice: MenuChoice, item: Rc<PaletteItem>, _window: &mut Window, cx: &mut Context<Self>) {
         let app = self.app.clone();
         match choice {
             MenuChoice::Open => self.palette.update(cx, |p, cx| p.run_item(item, cx)),
@@ -545,11 +549,11 @@ impl Palette {
                 if let Some(path) = item.copy_path.clone() {
                     // Explorer's "Copy as path" quotes the path.
                     bridge::copy_text(&format!("\"{path}\""), cx);
-                    app.update(cx, |app, cx| app.show_toast("Copied path", Some(path), ToastKind::Success, cx));
+                    app.update(cx, |app, cx| app.show_toast("Copied path", Some(path.into()), ToastKind::Success, cx));
                 }
             }
             MenuChoice::OpenLocation => {
-                if let Some(action) = item.open_location.clone() {
+                if let Some(action) = item.open_location() {
                     let task = run_action(action, cx);
                     cx.spawn(async move |_, cx| {
                         if let Err(error) = task.await {
@@ -563,14 +567,14 @@ impl Palette {
             }
             MenuChoice::RunAsAdmin => self.palette.update(cx, |p, cx| p.run_item_as_admin(item, cx)),
             MenuChoice::ToggleTaskbarPin(was_pinned) => {
-                let Some(action) = item.toggle_taskbar_pin.clone() else { return };
+                let Some(action) = item.toggle_taskbar_pin() else { return };
                 let task = run_action(action, cx);
                 cx.spawn(async move |_, cx| {
                     let result = task.await;
                     let _ = app.update(cx, |app, cx| match result {
                         Ok(()) => app.show_toast(
                             if was_pinned { "Unpinned from taskbar" } else { "Pinned to taskbar" },
-                            Some(item.title.clone()),
+                            Some(item.title.to_string()),
                             ToastKind::Success,
                             cx,
                         ),
@@ -595,7 +599,7 @@ impl Palette {
                 .detach();
             }
             MenuChoice::ShowProperties => {
-                let Some(action) = item.show_properties.clone() else { return };
+                let Some(action) = item.show_properties() else { return };
                 let task = run_action(action, cx);
                 cx.spawn(async move |_, cx| {
                     if let Err(error) = task.await {
@@ -610,9 +614,9 @@ impl Palette {
     }
 
     fn toggle_pin(&mut self, item: &PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(app_id) = item.app_id.clone() else { return };
+        let Some(app_id) = item.app_id().map(|id| id.to_string()) else { return };
         let pinned_apps = self.app.read(cx).settings.pinned_apps.clone();
-        let title = item.title.clone();
+        let title = item.title.to_string();
         if pinned_apps.contains(&app_id) {
             self.app.update(cx, |app, cx| {
                 app.update_settings(cx, |s| s.pinned_apps.retain(|candidate| candidate != &app_id));
@@ -649,7 +653,7 @@ impl Palette {
 
     fn reorder_item(&mut self, source: &PaletteItem, target_item_id: &str, cx: &mut Context<Self>) {
         let settings = self.app.read(cx).settings.clone();
-        if let (Some(app_id), Some(target)) = (&source.app_id, target_item_id.strip_prefix("app:")) {
+        if let (Some(app_id), Some(target)) = (source.app_id(), target_item_id.strip_prefix("app:")) {
             let pinned = reorder_pinned_apps(&settings.pinned_apps, app_id, target);
             if pinned != settings.pinned_apps {
                 self.app.update(cx, |app, cx| app.update_settings(cx, |s| s.pinned_apps = pinned));
@@ -671,7 +675,7 @@ impl Palette {
             let index = list.iter().position(|candidate| candidate == id)? as i32 + direction;
             usize::try_from(index).ok().and_then(|index| list.get(index)).cloned()
         };
-        if let Some(app_id) = &item.app_id {
+        if let Some(app_id) = item.app_id() {
             if let Some(target) = neighbor(&settings.pinned_apps, app_id) {
                 self.reorder_item(item, &format!("app:{target}"), cx);
             }
@@ -686,7 +690,7 @@ impl Palette {
 
     /* ---------------- pointer drags (A6) ---------------- */
 
-    fn start_reorder_drag(&mut self, item: PaletteItem, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn start_reorder_drag(&mut self, item: Rc<PaletteItem>, position: Point<Pixels>, cx: &mut Context<Self>) {
         if self.drag.is_native() {
             return;
         }
@@ -701,7 +705,7 @@ impl Palette {
         cx.notify();
     }
 
-    fn start_file_drag(&mut self, item: PaletteItem, position: Point<Pixels>, from_row: bool, cx: &mut Context<Self>) {
+    fn start_file_drag(&mut self, item: Rc<PaletteItem>, position: Point<Pixels>, from_row: bool, cx: &mut Context<Self>) {
         if self.drag.is_native() {
             return;
         }
@@ -763,7 +767,7 @@ impl Palette {
 
     fn apply_drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let zoom = self.zoom(cx);
-        let mut launch_file_item: Option<PaletteItem> = None;
+        let mut launch_file_item: Option<Rc<PaletteItem>> = None;
         match &mut self.drag {
             DragState::Reorder(drag) => {
                 let targets = self.targets.borrow();
@@ -805,8 +809,8 @@ impl Palette {
     }
 
     /// The OLE drag runs from a foreground task outside every GPUI callback (A7).
-    fn start_native_file_drag(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
-        let paths: Vec<String> = item.shell_path.clone().into_iter().collect();
+    fn start_native_file_drag(&mut self, item: Rc<PaletteItem>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<String> = item.shell_path.iter().map(|path| path.to_string()).collect();
         let app = self.app.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let drag = cx.update(|_, cx| bridge::shell(cx).start_file_drag(paths, cx));
@@ -899,7 +903,7 @@ impl Palette {
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
         let selected = self.palette.read(cx).selected;
         let targets = self.targets.borrow();
-        let (Some(row), Some(viewport)) = (targets.rows.get(&selected).copied(), targets.viewport) else { return };
+        let (Some(row), Some(viewport)) = (targets.rows.get(selected), targets.viewport) else { return };
         let mut offset = self.scroll.offset();
         // The row bounds are from the last frame; a scroll since then moved the row.
         let row = Bounds { origin: point(row.origin.x, row.origin.y + offset.y - targets.painted_offset.y), size: row.size };
@@ -938,11 +942,11 @@ struct RowFlags {
 
 impl Palette {
     #[allow(clippy::too_many_arguments)]
-    fn render_row(&self, item: &PaletteItem, scope: &str, flags: RowFlags, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, item: &Rc<PaletteItem>, scope: &str, flags: RowFlags, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let RowFlags { index, selected, pinned, reorderable, removable, dragged, drop_target } = flags;
         let item_reorder_id = reorder_item_id(item);
         let can_reorder = reorderable && item_reorder_id.is_some();
-        let can_drag_file = !can_reorder && item.shell_path.is_some() && item.draggable;
+        let can_drag_file = !can_reorder && item.shell_target().is_some();
         let targets = self.targets.clone();
         let reorder_target = can_reorder.then(|| item_reorder_id.clone()).flatten();
 
@@ -1020,7 +1024,7 @@ impl Palette {
             .items_center()
             .gap(r(RESULT_LABEL_GAP))
             .w_full()
-            .py(r(6.))
+            .py(r(ROW_PADDING))
             .px(r(row_inset))
             .rounded(r(row_radius))
             .bg(hsla(background))
@@ -1036,13 +1040,15 @@ impl Palette {
             .when(dragged, |d| d.opacity(0.42));
         if selected || drop_target {
             // The selected/drop ring is an inset shadow in CSS; compensate the 1px border.
-            row = row.py(r(5.)).px(r(row_inset - 1.));
+            row = row.py(r(ROW_PADDING - 1.)).px(r(row_inset - 1.));
         }
 
         // Record hit targets for drags and reveal (A6).
         row = row.child(
             canvas(
                 move |bounds, _, _| {
+                    // The plan of the rows out of view stands on this height.
+                    debug_assert!((f32::from(bounds.size.height) - ROW_HEIGHT * zoom).abs() < 0.1, "{bounds:?}");
                     let mut targets = targets.borrow_mut();
                     targets.rows.insert(index, bounds);
                     if let Some(id) = &reorder_target {
@@ -1090,40 +1096,41 @@ impl Palette {
         hit.child(row.child(icon_cell).child(text_cell).child(trailing)).into_any_element()
     }
 
-    /// An empty box in place of a row far from the view (see [`RowCulling`]).
-    fn row_placeholder(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    /// One empty box in place of the rows `hidden` (see [`RowCulling`]).
+    fn hidden_rows(&self, hidden: Range<usize>, zoom: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if hidden.is_empty() {
+            return None;
+        }
+        let height = hidden.len() as f32 * ROW_STEP;
         let targets = self.targets.clone();
         let this = cx.entity().downgrade();
-        let row = div()
-            .flex_none()
-            .h(height)
-            .child(
-                canvas(
-                    move |bounds, window, _| {
-                        let mut targets = targets.borrow_mut();
-                        targets.rows.insert(index, bounds);
-                        // A jump past the kept range (a scrollbar drag) showed
-                        // the box: the next frame builds the row.
-                        if !targets.refresh_scheduled && targets.viewport.is_some_and(|v| v.intersects(&bounds)) {
-                            targets.refresh_scheduled = true;
-                            let this = this.clone();
-                            window.on_next_frame(move |_, cx| {
-                                let _ = this.update(cx, |_, cx| cx.notify());
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
-        div().flex_none().py(r(ROW_GAP / 2.)).child(row).into_any_element()
+        let place = canvas(
+            move |bounds, window, _| {
+                let mut targets = targets.borrow_mut();
+                for (place, index) in hidden.clone().enumerate() {
+                    let top = bounds.top() + px((place as f32 * ROW_STEP + ROW_GAP / 2.) * zoom);
+                    let size = gpui::size(bounds.size.width, px(ROW_HEIGHT * zoom));
+                    targets.rows.insert(index, Bounds { origin: point(bounds.left(), top), size });
+                }
+                // The list scrolled after this frame was planned: the next one
+                // builds the rows.
+                if !targets.refresh_scheduled && targets.viewport.is_some_and(|v| v.intersects(&bounds)) {
+                    targets.refresh_scheduled = true;
+                    let this = this.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+        Some(div().flex_none().h(r(height)).child(place.absolute().size_full()).into_any_element())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_trailing(
         &self,
-        item: &PaletteItem,
+        item: &Rc<PaletteItem>,
         row_key: &str,
         index: usize,
         selected: bool,
@@ -1228,7 +1235,7 @@ impl Palette {
                 .child(icon("x", 15., text))
                 .child(hover)
         };
-        if item.app_id.is_some() && show_affordance {
+        if item.app_id().is_some() && show_affordance {
             // Pin toggle: visible on the selected row; the two icons cross-fade (`.icon-swap`).
             let swap = window.use_keyed_state(gpui::ElementId::Name(format!("pin-swap-{row_key}").into()), cx, |_, _| {
                 Tween::at(if pinned { 1.0 } else { 0.0 })
@@ -1391,7 +1398,7 @@ impl Palette {
         let section_reorderable = query.trim().is_empty();
         let dragged_id = match &self.drag {
             DragState::Reorder(d) if d.active => reorder_item_id(&d.item),
-            DragState::FileNative { item, .. } => Some(item.id.clone()),
+            DragState::FileNative { item, .. } => Some(item.id.to_string()),
             _ => None,
         };
         let drop_target = match &self.drag {
@@ -1403,34 +1410,25 @@ impl Palette {
             _ => None,
         };
 
-        let mut rows_seen = None;
-        let culling = {
+        let plan = RowPlan::new(&sections, file_error.is_some());
+        let (culling, rows_seen) = {
             let mut targets = self.targets.borrow_mut();
-            let previous = std::mem::take(&mut targets.rows);
+            targets.rows.clear();
             targets.reorder.clear();
             targets.sections.clear();
             targets.groups.clear();
             targets.refresh_scheduled = false;
-            let layout = layout_runs(&sections, file_error.is_some(), section_reorderable, zoom);
-            let stable = if targets.viewport.is_some() { stable_rows(&targets.layout, &layout) } else { 0 };
-            targets.layout = layout;
-            let origin = targets.viewport.map_or(px(0.), |v| v.origin.y) + targets.painted_offset.y;
-            let mut keep = Vec::new();
-            if let Some(viewport) = targets.viewport {
-                let height = viewport.size.height;
-                let top = px(0.) - self.scroll.offset().y;
-                if let Some((shown, ahead)) = rows_in_view(&previous, origin, top, height) {
-                    rows_seen = Some((shown, ahead));
-                }
-                keep.push((top - height * 0.5, top + height * 1.5));
-                if let Some(row) = previous.get(&selected) {
-                    let y = row.origin.y - origin;
-                    keep.push((y - height, y + height));
-                }
-            }
-            RowCulling { previous, stable, selected, origin, keep }
+            let top = -f32::from(self.scroll.offset().y) / zoom;
+            // Before the first frame the view is at most the window.
+            let view = targets.viewport.map(|viewport| f32::from(viewport.size.height) / zoom);
+            let height = view.unwrap_or(f32::from(window.viewport_size().height) / zoom);
+            let seen = view.map(|_| {
+                let half = height * 0.5;
+                (plan.rows_between(top, top + height), plan.rows_between(top - half, top + height + half))
+            });
+            (RowCulling::new(&plan, top, height), seen)
         };
-        // Previews load for the rows in view (last frame's places).
+        // Previews load for the rows in view.
         if let Some((shown, ahead)) = rows_seen {
             self.palette.update(cx, |palette, cx| palette.show_rows(shown, ahead, cx));
         }
@@ -1482,7 +1480,7 @@ impl Palette {
             .flex_col()
             .line_height(relative(1.45))
             .px(r(list_inset))
-            .pb(r(8.));
+            .pb(r(LIST_BOTTOM));
 
         if let Some(error) = file_error.clone().filter(|_| !sections_empty) {
             list = list.child(self.file_error_notice(&error, t, window, cx));
@@ -1504,7 +1502,7 @@ impl Palette {
                 .as_ref()
                 .is_some_and(|c| c.active && c.kind == CategoryKind::Section && c.id == section.id);
             let targets = self.targets.clone();
-            let section_target = section_reorderable.then(|| section.id.clone());
+            let section_target = section_reorderable.then(|| section.id.to_string());
             let mut block = div()
                 .id(gpui::ElementId::Name(format!("section-{}", section.id).into()))
                 .relative()
@@ -1610,7 +1608,7 @@ impl Palette {
                     .as_ref()
                     .is_some_and(|c| c.active && c.kind == CategoryKind::Group && c.id == group.group_id);
                 let targets = self.targets.clone();
-                let group_target = section_reorderable.then(|| group.group_id.clone());
+                let group_target = section_reorderable.then(|| group.group_id.to_string());
                 let group_id = group.group_id.clone();
                 let this = cx.entity().downgrade();
                 let group_hdr = format!("group-hdr-{}", group.id);
@@ -1657,7 +1655,7 @@ impl Palette {
                             .px(r(header_inset))
                             .pb(r(2.))
                             .pt(r(4.))
-                            .min_h(r(30.))
+                            .min_h(r(GROUP_HEADER_HEIGHT))
                             .child(div().flex_1().min_w_0().child(header))
                             .when(section_reorderable, |d| {
                                 d.child(self.category_grip(
@@ -1674,24 +1672,28 @@ impl Palette {
                             }),
                     );
                 let mut rows = div().flex().flex_col();
+                let mut hidden = flat..flat;
                 for item in &group.items {
                     let index = flat;
                     flat += 1;
-                    if let Some(height) = culling.placeholder(index).filter(|_| dragged_id.as_deref() != Some(item.id.as_str())) {
-                        rows = rows.child(self.row_placeholder(index, height, cx));
+                    if culling.hides(index) && dragged_id.as_deref() != Some(item.id.as_ref()) {
+                        hidden.end = flat;
                         continue;
                     }
+                    rows = rows.children(self.hidden_rows(hidden, zoom, cx));
+                    hidden = flat..flat;
                     let flags = RowFlags {
                         index,
                         selected: selected == index,
-                        pinned: item.app_id.as_ref().is_some_and(|id| pinned_apps.contains(id)),
+                        pinned: item.app_id().is_some_and(|id| pinned_apps.iter().any(|pinned| *id == *pinned)),
                         reorderable: false,
                         removable: false,
-                        dragged: dragged_id.as_deref() == Some(item.id.as_str()),
+                        dragged: dragged_id.as_deref() == Some(item.id.as_ref()),
                         drop_target: false,
                     };
                     rows = rows.child(self.render_row(item, &group.id, flags, t, zoom, window, cx));
                 }
+                rows = rows.children(self.hidden_rows(hidden, zoom, cx));
                 group_block = group_block.child(rows);
                 block = block.child(group_block);
             }
@@ -1717,32 +1719,33 @@ impl Palette {
             let reorderable = section.id == "pinned" || section.id == "quick";
             let removable = section.id == "recent";
             let mut rows = div().flex().flex_col();
+            let mut hidden = flat..flat;
             for item in &section.items {
                 let index = flat;
                 flat += 1;
                 // Reorder targets come from built rows; a file drag keeps its row.
-                if let Some(height) = culling
-                    .placeholder(index)
-                    .filter(|_| !reorderable && dragged_id.as_deref() != Some(item.id.as_str()))
-                {
-                    rows = rows.child(self.row_placeholder(index, height, cx));
+                if !reorderable && culling.hides(index) && dragged_id.as_deref() != Some(item.id.as_ref()) {
+                    hidden.end = flat;
                     continue;
                 }
+                rows = rows.children(self.hidden_rows(hidden, zoom, cx));
+                hidden = flat..flat;
                 let item_reorder_id = reorder_item_id(item);
                 let can_reorder = reorderable && item_reorder_id.is_some();
-                let can_drag_file = !can_reorder && item.shell_path.is_some() && item.draggable;
+                let can_drag_file = !can_reorder && item.shell_target().is_some();
                 let flags = RowFlags {
                     index,
                     selected: selected == index,
-                    pinned: item.app_id.as_ref().is_some_and(|id| pinned_apps.contains(id)),
+                    pinned: item.app_id().is_some_and(|id| pinned_apps.iter().any(|pinned| *id == *pinned)),
                     reorderable,
                     removable,
                     dragged: (can_reorder && dragged_id.is_some() && dragged_id == item_reorder_id)
-                        || (can_drag_file && dragged_id.as_deref() == Some(item.id.as_str())),
+                        || (can_drag_file && dragged_id.as_deref() == Some(item.id.as_ref())),
                     drop_target: can_reorder && drop_target.is_some() && drop_target == item_reorder_id,
                 };
                 rows = rows.child(self.render_row(item, &section.id, flags, t, zoom, window, cx));
             }
+            rows = rows.children(self.hidden_rows(hidden, zoom, cx));
             block = block.child(rows);
             list = list.child(block);
         }
@@ -2059,7 +2062,7 @@ impl Palette {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let verb = palette.flat_items.get(palette.selected).map(enter_verb);
+        let verb = palette.flat_items.get(palette.selected).map(|item| enter_verb(item));
         let status_shown = (!apps_loaded && query_empty) || (file_indexing && apps_loaded) || (apps_error && query_empty);
         // The hints give way to the buttons when the window is narrow or zoomed.
         let room = f32::from(window.viewport_size().width) / self.zoom(cx)
@@ -2330,21 +2333,61 @@ impl Render for Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, size};
+    use crate::features::palette::sections::AppGroupSection;
+    use crate::lib::types::{PaletteIcon, RowAction};
+
+    fn rows(count: usize) -> Vec<Rc<PaletteItem>> {
+        let row = |index: usize| {
+            PaletteItem::new(index.to_string(), "Row", PaletteIcon::Emoji { char: String::new() }, RowAction::None)
+        };
+        (0..count).map(|index| Rc::new(row(index))).collect()
+    }
+
+    fn section(groups: &[usize], items: usize) -> Section {
+        let group = |count: &usize| AppGroupSection {
+            group_id: "g".into(),
+            id: "g".into(),
+            label: "Group".into(),
+            items: rows(*count),
+            collapsed: false,
+        };
+        Section {
+            id: "apps".into(),
+            label: "Apps".into(),
+            items: rows(items),
+            collapsible: None,
+            collapsed: None,
+            groups: (!groups.is_empty()).then(|| groups.iter().map(group).collect()),
+        }
+    }
 
     #[test]
-    fn rows_in_view_are_the_rows_that_cross_the_view_and_half_a_view_around_it() {
-        // Rows of 40 px from content y 0; the viewport starts at window y 100.
-        let rows: HashMap<usize, Bounds<Pixels>> = (0..50)
-            .map(|index| (index, Bounds::new(point(px(0.), px(100. + 40. * index as f32)), size(px(600.), px(40.)))))
-            .collect();
-        // Scrolled to content y 400, 200 px tall: rows 10 to 14 show.
-        let (shown, ahead) = rows_in_view(&rows, px(100.), px(400.), px(200.)).expect("rows");
-        assert_eq!(shown, 10..15);
-        assert_eq!(ahead, 7..18);
-        // At the top, nothing is ahead above the first row.
-        let (shown, ahead) = rows_in_view(&rows, px(100.), px(0.), px(200.)).expect("rows");
-        assert_eq!((shown, ahead), (0..5, 0..8));
-        assert!(rows_in_view(&HashMap::new(), px(100.), px(0.), px(200.)).is_none());
+    fn the_plan_places_each_row_below_its_headers() {
+        let plan = RowPlan::new(&[section(&[], 2), section(&[1, 2], 1)], false);
+        let second = 36. + 2. * 46. + 36.;
+        let other_apps = second + 30. + 46. + 39. + 2. * 46. + 20. + 11. * 1.45;
+        assert_eq!(plan.tops, [36., 82., second + 30., second + 30. + 46. + 39., second + 30. + 2. * 46. + 39., other_apps]);
+        assert_eq!(plan.height, other_apps + 46. + 8.);
+        assert_eq!(RowPlan::new(&[section(&[], 1)], true).tops, [52. + 36.]);
+    }
+
+    #[test]
+    fn a_frame_builds_the_rows_in_view_and_two_around_it() {
+        let plan = RowPlan::new(&[section(&[], 400)], false);
+        // Rows of 46 px from y 36. Scrolled to 460, 460 px tall: rows 9 to 19 show.
+        assert_eq!(plan.rows_between(460., 920.), 9..20);
+        let culling = RowCulling::new(&plan, 460., 460.);
+        let built: Vec<usize> = (0..400).filter(|&index| !culling.hides(index)).collect();
+        assert_eq!(built, (7..22).collect::<Vec<_>>());
+        // At the top.
+        assert_eq!(plan.rows_between(0., 460.), 0..10);
+        // The offset of a long list that got short: the rows where it ends up.
+        let short = RowPlan::new(&[section(&[], 20)], false);
+        let culling = RowCulling::new(&short, 9_000., 460.);
+        assert!(!culling.hides(19) && culling.hides(0));
+        // A list without rows, and one that is shorter than the view.
+        assert_eq!(RowPlan::new(&[], false).rows_between(0., 460.), 0..0);
+        let culling = RowCulling::new(&RowPlan::new(&[section(&[], 3)], false), 0., 460.);
+        assert!((0..3).all(|index| !culling.hides(index)));
     }
 }

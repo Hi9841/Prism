@@ -148,12 +148,39 @@ pub mod arc_cow {
     use super::*;
 
     /// Borrowed or `Arc`-owned value.
-    #[derive(Eq, PartialEq, PartialOrd, Ord, Hash)]
     pub enum ArcCow<'a, T: ?Sized + 'a> {
         /// Borrowed reference.
         Borrowed(&'a T),
         /// Reference-counted owned value.
         Owned(Arc<T>),
+    }
+
+    // PRISM PATCH 68: these compare the value, as upstream does, and not whether
+    // it is borrowed or owned. `SharedString` is `Borrow<str>`, so a map needs it.
+    impl<T: ?Sized + PartialEq> PartialEq for ArcCow<'_, T> {
+        fn eq(&self, other: &Self) -> bool {
+            **self == **other
+        }
+    }
+
+    impl<T: ?Sized + Eq> Eq for ArcCow<'_, T> {}
+
+    impl<T: ?Sized + PartialOrd> PartialOrd for ArcCow<'_, T> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            (**self).partial_cmp(&**other)
+        }
+    }
+
+    impl<T: ?Sized + Ord> Ord for ArcCow<'_, T> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            (**self).cmp(&**other)
+        }
+    }
+
+    impl<T: ?Sized + std::hash::Hash> std::hash::Hash for ArcCow<'_, T> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            (**self).hash(state)
+        }
     }
 
     impl<T: ?Sized> Clone for ArcCow<'_, T> {

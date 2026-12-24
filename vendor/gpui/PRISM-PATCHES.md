@@ -330,3 +330,6 @@
 66. `Cargo.toml` `taffy`, `src/style.rs`, `src/styled.rs`, `src/geometry.rs`, `src/taffy.rs`: no CSS grid. Prism had four
     grids of equal columns; `gfx::columns` in prism-ui makes them from flex rows, with the same pixels.
 67. `Cargo.toml` `log`: `release_max_level_off`. Prism installs no logger, so nothing ever printed these messages.
+68. `src/util.rs` `ArcCow` (the text of a `SharedString`): equality, order and hash are those of the value, as in
+    upstream's `gpui_util`. The vendored copy derived them, so a constant and an equal text made at run time were
+    different, and `SharedString` broke the rules of `Borrow<str>`: a map lookup by `&str` found nothing.

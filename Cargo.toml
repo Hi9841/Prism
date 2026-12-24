@@ -39,9 +39,6 @@ opt-level = 3
 [profile.release.package.crc32fast]
 opt-level = 3
 
-[profile.release.package.neo_frizbee]
-opt-level = 3
-
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"

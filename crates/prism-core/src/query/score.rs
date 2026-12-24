@@ -97,14 +97,14 @@ impl MatchClass {
 /// title and keyword of the app, tool, setting, and action indexes (about
 /// 11,000 targets), so nothing here is computed again for each target.
 pub struct Query {
-    lower: String,
+    pub(super) lower: String,
     /// The query without separators: "7-zip" and "7 zip" are "7zip". Empty
     /// when the query has other symbols ("c++"), which must count.
-    squashed: Vec<u8>,
+    pub(super) squashed: Vec<u8>,
     /// The letters of the query, as `letter_mask`.
     letters: u32,
     /// The words of the query, without separators.
-    words: Vec<Vec<u8>>,
+    pub(super) words: Vec<Vec<u8>>,
 }
 
 pub fn score_with_keywords(query: &str, title: &str, keywords: &[&str]) -> Option<i32> {
@@ -135,14 +135,7 @@ impl Query {
     /// The score of a title, by the table at the top of this file. Case does
     /// not count.
     pub fn score(&self, title: &str) -> Option<i32> {
-        // Lowercase of ASCII text is ASCII lowercase, byte for byte: compare in
-        // place. In other text only the case of a word start inside a word
-        // ("OneDrive") is lost.
-        if title.is_ascii() {
-            self.score_title(title.as_bytes())
-        } else {
-            self.score_title(title.to_lowercase().as_bytes())
-        }
+        with_scored_text(title, |text| self.score_title(text))
     }
 
     /// `score` plus the keywords (see [`KEYWORD_CAP`]).
@@ -181,15 +174,12 @@ impl Query {
         if self.lower.len() < 2 || self.lower.len() > keyword.len() + 1 {
             return None;
         }
-        if keyword.is_ascii() {
-            self.score_keyword(keyword.as_bytes())
-        } else {
-            self.score_keyword(keyword.to_lowercase().as_bytes())
-        }
+        with_scored_text(keyword, |text| self.score_keyword(text))
     }
 
-    /// The best `keyword_score` of a text with one keyword a line.
-    pub fn best_keyword(&self, lines: &str) -> Option<i32> {
+    /// The best `keyword_score` of a text with one keyword a line, or the first
+    /// one that is `enough`.
+    pub fn best_keyword(&self, lines: &str, enough: i32) -> Option<i32> {
         let text = lines.as_bytes();
         let pair = match self.words.first().map(Vec::as_slice) {
             Some([first, second, ..]) if first.is_ascii() && second.is_ascii() && lines.is_ascii() => [*first, *second],
@@ -218,6 +208,9 @@ impl Query {
             let line_start = text[..at].iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
             let line_end = text[at..].iter().position(|byte| *byte == b'\n').map_or(text.len(), |length| at + length);
             best = best.max(self.keyword_score(&lines[line_start..line_end]));
+            if best.is_some_and(|best| best >= enough) {
+                break;
+            }
             start = line_end + 1;
         }
         best
@@ -235,10 +228,11 @@ impl Query {
         if title.is_ascii() && missing > self.words.iter().map(|word| allowed_typos(word)).sum::<usize>().max(2) {
             return None;
         }
-        let lower = title.to_lowercase();
-        let text = lower.as_bytes();
-        let original = if title.is_ascii() { title.as_bytes() } else { text };
-        let starts = WordStarts::of(original);
+        with_scored_text(title, |text| self.score_typos(text))
+    }
+
+    fn score_typos(&self, text: &[u8]) -> Option<i32> {
+        let starts = WordStarts::of(text);
         // "gogle chrome" word by word, "fire fox" as one word.
         let by_word = self.words.iter().try_fold(0, |edits, word| {
             Some(edits + starts.iter().filter_map(|start| typo_edits(word, &text[start..])).min()?)
@@ -256,6 +250,12 @@ impl Query {
         }
         let first = typo_edits(&self.words[0], text).is_some();
         Some(TYPO - 30 * edits as i32 + 5 * i32::from(first))
+    }
+
+    /// The bytes of a query with symbols ("c++"), where every byte counts.
+    pub(super) fn symbols(&self) -> Option<&[u8]> {
+        let plain = self.lower.bytes().all(|byte| is_letter(byte) || is_separator(byte));
+        (!plain).then_some(self.lower.as_bytes())
     }
 
     /// A word of the query starts with `text`.
@@ -497,7 +497,7 @@ fn scattered(text: &[u8], starts: &WordStarts, query: &[u8]) -> Option<i32> {
     Some(SCATTERED - 10 * gaps as i32)
 }
 
-fn allowed_typos(word: &[u8]) -> usize {
+pub(super) fn allowed_typos(word: &[u8]) -> usize {
     match word.len() {
         4..=7 => 1,
         8..=MAX_TYPO_BYTES => 2,
@@ -505,17 +505,26 @@ fn allowed_typos(word: &[u8]) -> usize {
     }
 }
 
-/// The typing errors (at most 2) that make `word` the start of `text`, or
-/// `None`. The first letter must be right, or swapped with the second.
+/// The typing errors (at most 2) that make `word` (lowercase) the start of
+/// `text`, or `None`. The first letter must be right, or swapped with the second.
 fn typo_edits(word: &[u8], text: &[u8]) -> Option<usize> {
-    if text.starts_with(word) {
+    let letter = |at: usize| text.get(at).map(u8::to_ascii_lowercase);
+    let first = word.first().copied();
+    if letter(0) != first && (letter(1) != first || letter(0) != word.get(1).copied()) {
+        return None;
+    }
+    if literal_at(text, 0, word) {
         return Some(0);
     }
     let allowed = allowed_typos(word);
-    if allowed == 0 || !(text.first() == word.first() || text.get(1) == word.first() && text.first() == word.get(1)) {
+    if allowed == 0 {
         return None;
     }
-    let text = &text[..text.len().min(word.len() + allowed)];
+    let mut lower = [0; MAX_TYPO_BYTES + 2];
+    let length = text.len().min(word.len() + allowed);
+    lower[..length].copy_from_slice(&text[..length]);
+    lower.make_ascii_lowercase();
+    let text = &lower[..length];
     // Edit distance with swaps, three rows at a time.
     let mut rows = [[0usize; MAX_TYPO_BYTES + 3]; 3];
     for (column, cell) in rows[0].iter_mut().enumerate() {
@@ -557,8 +566,15 @@ fn all_letters(text: &[u8], squashed: &[u8]) -> bool {
     text.iter().filter(|byte| is_letter(**byte)).count() == squashed.len()
 }
 
+/// The text that the rules compare: ASCII text as it is, because its lowercase
+/// is ASCII lowercase, byte for byte. In other text only the case of a word
+/// start inside a word ("OneDrive") is lost.
+pub(super) fn with_scored_text<T>(text: &str, score: impl FnOnce(&[u8]) -> T) -> T {
+    if text.is_ascii() { score(text.as_bytes()) } else { score(text.to_lowercase().as_bytes()) }
+}
+
 /// Letters and digits. A byte outside ASCII is part of a letter.
-fn is_letter(byte: u8) -> bool {
+pub(super) fn is_letter(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || !byte.is_ascii()
 }
 
@@ -566,7 +582,7 @@ fn is_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/' | b'\\' | b',' | b'&' | b'(' | b')')
 }
 
-fn starts_word(text: &[u8], at: usize) -> bool {
+pub(super) fn starts_word(text: &[u8], at: usize) -> bool {
     let byte = text[at];
     if !is_letter(byte) {
         return false;
@@ -684,9 +700,10 @@ mod tests {
         for query in ["night", "wifi", "wi fi", "wireless", "7zip", "7", "mode night", "email", "zzz", "off", "brightnes", "c++"] {
             let query = Query::new(query);
             let each = lines.lines().filter_map(|line| query.keyword_score(line)).max();
-            assert_eq!(query.best_keyword(lines), each, "{}", query.lower);
+            assert_eq!(query.best_keyword(lines, EXACT), each, "{}", query.lower);
+            assert_eq!(query.best_keyword(lines, 0).is_some(), each.is_some(), "{}", query.lower);
         }
-        assert_eq!(Query::new("mail").best_keyword(""), None);
+        assert_eq!(Query::new("mail").best_keyword("", EXACT), None);
     }
 
     #[test]

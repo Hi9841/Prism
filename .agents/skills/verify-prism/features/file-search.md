@@ -14,6 +14,8 @@ the selected file or folder and adds it to Recent. Before the first index finish
 - `file-path-browse`: `C:\Users\demo\` shows Folder Contents only: Enter opens what the path names.
 - `file-exact-name`: a file of exactly the typed name goes above weak matches of other sections, and
   below every row that starts a word with the query, so late file results do not move a real match.
+- `file-gone`: the rows show at once, and a row whose file is gone leaves the list when its check says so.
+- `file-old-reply`: the reply for an older text never shows.
 - `file-indexing`: with the index not ready, the search shows the indexing placeholder.
 - States not reached: a search error, thumbnails (the fixture has none), many pages of results.
 
@@ -34,6 +36,11 @@ Preconditions: `doctor: ready`.
 - **Late files.** Run `run late-files-keep-selection --expect 'execute_action:id=settings.ghosts' --forbid open_path`
   (fixture `late-files`: the rows come 900 ms after the others). Down selects "Show host names"; the file `hosts`
   then goes first, and the highlight and Enter stay on "Show host names".
+- **Gone file.** Run `run file-gone-row --expect 'open_path:path=C:\Users\demo\Documents\ledger-2026.xlsx'`.
+  The answer for `ledger` has `ledger-old.xlsx` first, which is in `goneFiles` of the fixture. The
+  capture shows the other two rows, and Enter opens the first of them.
+- **Old reply.** Run `run file-old-reply`. The rows for `ho` come while `hosts` is typed. Neither
+  capture shows `only-for-ho.txt`; `after-the-new-reply.png` shows the file `hosts`.
 - **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows
   Folder Contents (Desktop, Documents, `notes.txt`) and no Quick Access rows.
 - **Indexing.** Run `run file-search-indexing` (fixture `empty`). `indexing.png` shows "Searching

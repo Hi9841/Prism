@@ -1,21 +1,65 @@
 //! Palette items built from backend Phase 1 hits.
 
-use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui::SharedString;
+use prism_vocab::ActionSection;
 
 use crate::lib::types::{
-    AppEntry, LucideIcon, PaletteIcon, PaletteItem, Phase1Hit, Phase1Response, PowerPlanHit, RowAction, TileTint,
+    LucideIcon, PaletteIcon, PaletteItem, Phase1Hit, Phase1Response, PowerPlanHit, RowAction, TileTint,
     is_elevatable_path,
 };
 
-pub fn phase1_matches_query(phase1: Option<&Phase1Response>, query: &str) -> bool {
-    phase1.is_some_and(|p| {
-        p.query.trim().eq_ignore_ascii_case(query.trim())
-            || p.query.trim().to_lowercase() == query.trim().to_lowercase()
-    })
+/// A Phase 1 reply as rows. They are made once: the file results arrive later,
+/// and the list is then built again with the same rows.
+pub struct Phase1Rows {
+    /// The query that the reply answers, lowercase.
+    query: String,
+    pub windows: Hits,
+    /// The app hits. Their rows are the ones of the palette's own list.
+    pub apps: Vec<Phase1Hit>,
+    pub tools: Hits,
+    pub commands: Hits,
+    pub settings: Hits,
 }
 
-fn non_empty(text: &str) -> Option<String> {
-    (!text.is_empty()).then(|| text.to_owned())
+/// The rows of one section, and the best score of them.
+#[derive(Default)]
+pub struct Hits {
+    pub rows: Vec<Rc<PaletteItem>>,
+    pub best: i32,
+}
+
+impl Hits {
+    fn push(&mut self, hit: &Phase1Hit, row: PaletteItem) {
+        self.rows.push(Rc::new(row));
+        self.best = self.best.max(hit.score);
+    }
+}
+
+impl Phase1Rows {
+    pub fn new(reply: Phase1Response) -> Self {
+        let mut windows = Hits::default();
+        reply.windows.iter().for_each(|hit| windows.push(hit, window_palette_item(hit)));
+        let (mut tools, mut commands, mut settings) = (Hits::default(), Hits::default(), Hits::default());
+        for hit in &reply.actions {
+            let section = match ActionSection::of(hit.kind.as_str(), hit.source.as_deref(), hit.uri.as_deref()) {
+                ActionSection::WindowsTools => &mut tools,
+                ActionSection::Commands => &mut commands,
+                ActionSection::Settings => &mut settings,
+            };
+            section.push(hit, action_palette_item(hit));
+        }
+        Self { query: reply.query.trim().to_lowercase(), windows, apps: reply.apps, tools, commands, settings }
+    }
+
+    pub fn answers(&self, query: &str) -> bool {
+        self.query == query.trim().to_lowercase()
+    }
+}
+
+fn non_empty(text: &str) -> Option<SharedString> {
+    (!text.is_empty()).then(|| text.to_owned().into())
 }
 
 fn icon_for_key(key: &str) -> Option<(LucideIcon, TileTint)> {
@@ -46,81 +90,68 @@ fn icon_for_key(key: &str) -> Option<(LucideIcon, TileTint)> {
     })
 }
 
-pub fn action_palette_item(hit: &Phase1Hit) -> PaletteItem {
+fn action_palette_item(hit: &Phase1Hit) -> PaletteItem {
     let (icon, tint) = icon_for_key(hit.icon_key.as_deref().unwrap_or("settings"))
         .unwrap_or((LucideIcon("House"), "azure"));
     let action_id = match &hit.action_id {
         Some(id) => id.clone(),
         None => hit.id.strip_prefix("action::").unwrap_or(&hit.id).to_owned(),
     };
-    let icon = match hit.icon.as_deref().filter(|icon| !icon.is_empty()) {
-        Some(src) => PaletteIcon::App { name: hit.title.clone(), icon: Some(src.to_owned().into()) },
+    let title = SharedString::from(hit.title.clone());
+    let icon = match hit.icon.as_ref().filter(|icon| !icon.is_empty()) {
+        Some(icon) => PaletteIcon::App { name: title.clone(), icon: Some(icon.clone()) },
         None => PaletteIcon::Tile { icon, tint },
     };
-    let mut item = PaletteItem::new(
-        hit.id.clone(),
-        hit.title.clone(),
-        icon,
-        hit.title.clone(),
-        RowAction::ExecuteAction { id: action_id },
-    );
-    item.subtitle = non_empty(&hit.subtitle);
-    item.copy_path = hit.uri.clone().filter(|uri| !uri.is_empty());
-    item
+    PaletteItem {
+        subtitle: non_empty(&hit.subtitle),
+        copy_path: hit.uri.as_deref().and_then(non_empty),
+        ..PaletteItem::new(hit.id.clone(), title, icon, RowAction::ExecuteAction { id: action_id.into() })
+    }
 }
 
 pub fn power_plan_palette_item(hit: &PowerPlanHit) -> PaletteItem {
-    let mut item = PaletteItem::new(
-        format!("power-plan::{}", hit.guid),
-        hit.name.clone(),
-        PaletteIcon::Tile { icon: LucideIcon("Power"), tint: if hit.active { "mint" } else { "slate" } },
-        hit.name.clone(),
-        RowAction::SetPowerPlan { guid: hit.guid.clone() },
-    );
-    item.subtitle = Some(if hit.active { "Power plan · Active now" } else { "Power plan" }.into());
-    item.power_plan_guid = Some(hit.guid.clone());
-    item
+    PaletteItem {
+        subtitle: Some(if hit.active { "Power plan · Active now" } else { "Power plan" }.into()),
+        ..PaletteItem::new(
+            format!("power-plan::{}", hit.guid),
+            hit.name.clone(),
+            PaletteIcon::Tile { icon: LucideIcon("Power"), tint: if hit.active { "mint" } else { "slate" } },
+            RowAction::SetPowerPlan { guid: hit.guid.clone().into() },
+        )
+    }
 }
 
-pub fn window_palette_item(hit: &Phase1Hit) -> PaletteItem {
+fn window_palette_item(hit: &Phase1Hit) -> PaletteItem {
     let (icon, tint) = icon_for_key("window").expect("window icon");
     let run = match hit.hwnd {
         None => RowAction::None,
         Some(hwnd) => RowAction::FocusWindow { hwnd },
     };
-    let mut item =
-        PaletteItem::new(hit.id.clone(), hit.title.clone(), PaletteIcon::Tile { icon, tint }, hit.title.clone(), run);
-    item.subtitle = non_empty(&hit.subtitle);
-    item
+    PaletteItem {
+        subtitle: non_empty(&hit.subtitle),
+        ..PaletteItem::new(hit.id.clone(), hit.title.clone(), PaletteIcon::Tile { icon, tint }, run)
+    }
 }
 
-pub fn app_hit_palette_item(
-    hit: &Phase1Hit,
-    apps_by_id: &HashMap<&str, &AppEntry>,
-    to_item: impl Fn(&AppEntry) -> PaletteItem,
-) -> Option<PaletteItem> {
+/// The row of an app that Phase 1 knows and the palette's list does not have yet.
+pub fn app_hit_palette_item(hit: &Phase1Hit) -> Option<PaletteItem> {
     let app_id = hit.app_id.as_deref().filter(|id| !id.is_empty())?;
-    if let Some(entry) = apps_by_id.get(app_id) {
-        return Some(to_item(entry));
-    }
-    let mut item = PaletteItem::new(
-        hit.id.clone(),
-        hit.title.clone(),
-        PaletteIcon::App {
-            name: hit.title.clone(),
-            icon: hit.icon.as_deref().filter(|icon| !icon.is_empty()).map(|icon| icon.to_owned().into()),
-        },
-        hit.title.clone(),
-        RowAction::LaunchApp { id: app_id.to_owned() },
-    );
-    item.subtitle = non_empty(&hit.subtitle);
-    item.app_id = Some(app_id.to_owned());
-    item.run_as_admin =
-        is_elevatable_path(hit.path.as_deref()).then(|| RowAction::LaunchAppAsAdmin { id: app_id.to_owned() });
-    item.copy_path = hit
+    let title = SharedString::from(hit.title.clone());
+    let icon = hit.icon.clone().filter(|icon| !icon.is_empty());
+    let copy_path = hit
         .path
         .clone()
         .filter(|path| !path.is_empty())
         .or_else(|| crate::features::palette::sections::apps_folder_path(Some(app_id)));
-    Some(item)
+    Some(PaletteItem {
+        subtitle: non_empty(&hit.subtitle),
+        elevatable: is_elevatable_path(hit.path.as_deref()),
+        copy_path: copy_path.map(SharedString::from),
+        ..PaletteItem::new(
+            hit.id.clone(),
+            title.clone(),
+            PaletteIcon::App { name: title, icon },
+            RowAction::LaunchApp { id: app_id.to_owned().into() },
+        )
+    })
 }

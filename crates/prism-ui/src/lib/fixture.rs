@@ -18,6 +18,8 @@ pub struct Fixture {
     pub existing_paths: Vec<String>,
     pub thumbnails: HashMap<String, String>,
     pub files: HashMap<String, Value>,
+    /// Rows of `files` whose file is gone from the disk.
+    pub gone_files: Vec<String>,
     pub file_status: Value,
     pub phase1: HashMap<String, Value>,
     pub power_plans: HashMap<String, Value>,
