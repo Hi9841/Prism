@@ -17,7 +17,9 @@ use crate::components::settings_sheet::display_shortcut;
 use crate::components::text_input::{Changed, TextInput};
 use crate::components::focus;
 use crate::components::power_menu::PowerMenu;
-use crate::components::ui::{IconButtonProps, icon_button, kbd, row_icon, section_label, title_tooltip, truncate, weight};
+use crate::components::ui::{
+    IconButtonProps, icon_button, kbd, row_icon, section_label, text_width, title_tooltip, truncate, weight,
+};
 use crate::state::app::theme;
 use crate::features::palette::palette_search_input::{
     SearchInputProps, SearchKey, input_style, render_search_input, search_key,
@@ -29,6 +31,7 @@ use crate::features::palette::sections::{Section, is_clipboard_kind};
 use crate::features::updater::update_control::UpdateControl;
 use crate::gfx::{Tween, icon, motion_ms, r, rotated, zoomed};
 use crate::lib::bridge::{self, BackendEvent};
+use crate::lib::row_detail::{confirm_prompt, enter_verb, fit_path, is_path, row_detail};
 use crate::lib::types::{
     FileSearchError, FileSearchErrorKind, PINNED_APP_LIMIT, PaletteItem, reorder_app_groups, reorder_pinned_apps,
     reorder_quick_access, reorder_sections,
@@ -42,6 +45,12 @@ use super::{FRAME_INSET, RESULT_ICON_SIZE, RESULT_LABEL_GAP, RESULT_ROW_INSET};
 
 /// Palette.tsx: `Math.hypot(dx, dy) >= 4`.
 const DRAG_THRESHOLD: f32 = 4.0;
+const SEARCH_PLACEHOLDER: &str = "Search files, folders, and apps\u{2026}";
+/// A section header with its paddings. The reorder grip (24 px) is only in
+/// the idle view, and the header keeps its height without it.
+const SECTION_HEADER_HEIGHT: f32 = 36.0;
+/// The space between two row highlights. It belongs to the rows' hit areas.
+const ROW_GAP: f32 = 2.0;
 /// animatePreviewOut.
 const PREVIEW_LEAVE_MS: u64 = 110;
 /// `reorder-drag-pickup`.
@@ -95,6 +104,8 @@ struct ReorderDragState {
 struct FileDragState {
     item: PaletteItem,
     start: Point<Pixels>,
+    /// The press was on the row, not on its grip: the row's own click runs it.
+    from_row: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +307,7 @@ impl Palette {
         let app = app_state(cx);
         let (t, _) = theme(cx);
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("Search files, folders, and apps\u{2026}", input_style(&t), cx);
+            let mut input = TextInput::new(SEARCH_PLACEHOLDER, input_style(&t), cx);
             input.ctrl_backspace_clears = true;
             input
         });
@@ -419,6 +430,7 @@ impl Palette {
             SearchKey::Move(delta) => self.palette.update(cx, |p, cx| p.move_selection(delta, cx)),
             SearchKey::RunSelected => self.palette.update(cx, |p, cx| p.run_selected(cx)),
             SearchKey::OpenSelectedMenu => self.open_selected_menu(window, cx),
+            SearchKey::Shortcut(choice) => self.run_menu_shortcut(choice, window, cx),
             SearchKey::Dismiss => self.dismiss(cx),
             SearchKey::Close => bridge::emit_event(BackendEvent::CloseRequested, cx),
             SearchKey::ClearQuery => self.palette.update(cx, |p, cx| p.set_query("", cx)),
@@ -467,6 +479,18 @@ impl Palette {
             None => point(viewport.width / 2., viewport.height / 2.),
         };
         self.open_result_menu(item, selected, point, window, cx);
+    }
+
+    /// A context menu item's own shortcut, on the selected row.
+    fn run_menu_shortcut(&mut self, choice: MenuChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.palette.update(cx, |p, cx| p.selected_item(cx)) else { return };
+        if choice.is_available(&item) {
+            self.choose_menu_action(choice, item, window, cx);
+        } else {
+            self.app.update(cx, |app, cx| {
+                app.show_toast(format!("{} is not available", choice.label()), Some(item.title), ToastKind::Error, cx)
+            });
+        }
     }
 
     fn zoom(&self, cx: &App) -> f32 {
@@ -677,11 +701,11 @@ impl Palette {
         cx.notify();
     }
 
-    fn start_file_drag(&mut self, item: PaletteItem, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn start_file_drag(&mut self, item: PaletteItem, position: Point<Pixels>, from_row: bool, cx: &mut Context<Self>) {
         if self.drag.is_native() {
             return;
         }
-        self.drag = DragState::FilePending(FileDragState { item, start: position });
+        self.drag = DragState::FilePending(FileDragState { item, start: position, from_row });
         cx.notify();
     }
 
@@ -925,13 +949,11 @@ impl Palette {
         // The selection is the only highlighted row. Pointer movement over a
         // row selects it, so a separate hover color only ever marked a second
         // row: the one under a resting pointer after the keyboard or a new
-        // query moved the selection. `transition-colors duration-50` moves the
-        // background color; the ring changes at once.
-        // One app can show in two sections (Recent and Apps): the animation
-        // keys include the section, or the two rows share one animation state
-        // and the unselected copy resets the selected one.
+        // query moved the selection. The highlight moves at once: a fade on
+        // every arrow key trails the keyboard and redraws the window for it.
+        // One app can show in two sections (Recent and Apps): the keys of the
+        // row's buttons include the section.
         let row_key = format!("{scope}/{}", item.id);
-        let key = gpui::ElementId::Name(format!("row-{row_key}").into());
         let background = if drop_target {
             t.drop_target_fill()
         } else if selected {
@@ -939,12 +961,60 @@ impl Palette {
         } else {
             TRANSPARENT
         };
-        let background = transition::color(&key, "bg", background, Timing::tw(50), window, cx);
         let row_inset = RESULT_ROW_INSET;
-        let row_radius = 11.;
-        let mut row = div()
+        let row_radius = 10.;
+        // The hit area of two neighbor rows meets: a press between two
+        // highlights belongs to one of them.
+        let hit = div()
             .id(("row", index))
             .group("row")
+            .w_full()
+            .py(r(ROW_GAP / 2.))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                // A drag holds the pointer (pointer capture): other rows do not select.
+                if !this.drag.is_idle() || this.row_pointer == Some(event.position) {
+                    return;
+                }
+                this.row_pointer = Some(event.position);
+                // `onMouseEnter`: hovering selects. Any move also takes the
+                // selection back after the keyboard moved it off this row.
+                if this.palette.read(cx).selected != index {
+                    this.palette.update(cx, |p, cx| p.select(index, cx));
+                }
+            }))
+            .on_click({
+                let item = item.clone();
+                cx.listener(move |this, _, _, cx| {
+                    if std::mem::take(&mut this.suppress_click) {
+                        return;
+                    }
+                    this.cancel_drags(cx);
+                    let item = item.clone();
+                    this.palette.update(cx, |p, cx| p.run_item(item, cx));
+                })
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let item = item.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The menu takes focus; the row must not take it back on
+                    // this press (Escape then reaches the menu).
+                    window.prevent_default();
+                    this.open_result_menu(item.clone(), index, event.position, window, cx);
+                })
+            })
+            .when(can_drag_file, |d| {
+                let item = item.clone();
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        // A press on a row button took the focus: it is not a drag.
+                        if !window.default_prevented() {
+                            this.start_file_drag(item.clone(), event.position, true, cx);
+                        }
+                    }),
+                )
+            });
+        let mut row = div()
             .relative()
             .flex()
             .items_center()
@@ -963,41 +1033,11 @@ impl Palette {
                     d
                 }
             })
-            .when(dragged, |d| d.opacity(0.42))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                // A drag holds the pointer (pointer capture): other rows do not select.
-                if !this.drag.is_idle() || this.row_pointer == Some(event.position) {
-                    return;
-                }
-                this.row_pointer = Some(event.position);
-                // `onMouseEnter`: hovering selects. Any move also takes the
-                // selection back after the keyboard moved it off this row.
-                if this.palette.read(cx).selected != index {
-                    this.palette.update(cx, |p, cx| p.select(index, cx));
-                }
-            }));
+            .when(dragged, |d| d.opacity(0.42));
         if selected || drop_target {
             // The selected/drop ring is an inset shadow in CSS; compensate the 1px border.
             row = row.py(r(5.)).px(r(row_inset - 1.));
         }
-        let run_item = item.clone();
-        row = row
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if std::mem::take(&mut this.suppress_click) {
-                    return;
-                }
-                let item = run_item.clone();
-                this.palette.update(cx, |p, cx| p.run_item(item, cx));
-            }))
-            .on_mouse_down(MouseButton::Right, {
-                let item = item.clone();
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // The menu takes focus; the row must not take it back on
-                    // this press (Escape then reaches the menu).
-                    window.prevent_default();
-                    this.open_result_menu(item.clone(), index, event.position, window, cx);
-                })
-            });
 
         // Record hit targets for drags and reveal (A6).
         row = row.child(
@@ -1037,38 +1077,24 @@ impl Palette {
         // cell), so Chromium never routes a press to it: the icon acts as the row.
         let icon_cell = div().flex_none().child(row_icon(&item.icon, RESULT_ICON_SIZE, t, zoom, window, cx));
 
-        // `transition-colors duration-150`.
         let title_color = if selected { t.fg } else { Rgba { a: t.fg.a * 0.9, ..t.fg } };
-        let title_color = hsla(transition::color(&key, "title", title_color, Timing::tw(150), window, cx));
-        let text_cell = div()
-            .flex_1()
-            .min_w_0()
-            .child(
-                truncate(item.title.clone())
-                    .text_size(r(13.5))
-                    .line_height(relative(1.25))
-                    .font_weight(weight(500.))
-                    .text_color(title_color),
-            )
-            .when_some(item.subtitle.clone().filter(|s| !is_path_subtitle(s)), |d, subtitle| {
-                d.child(
-                    truncate(subtitle)
-                        .mt(r(3.))
-                        .text_size(r(11.5))
-                        .line_height(relative(1.25))
-                        .text_color(hsla(t.fg_tertiary)),
-                )
-            });
+        let text_cell = div().flex_1().min_w_0().child(
+            truncate(item.title.clone())
+                .text_size(r(13.5))
+                .line_height(relative(1.25))
+                .font_weight(weight(500.))
+                .text_color(hsla(title_color)),
+        );
 
         let trailing = self.render_trailing(item, &row_key, index, selected, pinned, can_reorder, can_drag_file, removable, dragged, t, window, cx);
-        row.child(icon_cell).child(text_cell).child(trailing).into_any_element()
+        hit.child(row.child(icon_cell).child(text_cell).child(trailing)).into_any_element()
     }
 
     /// An empty box in place of a row far from the view (see [`RowCulling`]).
     fn row_placeholder(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let targets = self.targets.clone();
         let this = cx.entity().downgrade();
-        div()
+        let row = div()
             .flex_none()
             .h(height)
             .child(
@@ -1090,8 +1116,8 @@ impl Palette {
                 )
                 .absolute()
                 .size_full(),
-            )
-            .into_any_element()
+            );
+        div().flex_none().py(r(ROW_GAP / 2.)).child(row).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1113,14 +1139,26 @@ impl Palette {
         let mut trailing = div().relative().flex().flex_none().items_center().gap(r(8.)).ml(r(8.));
         // Row buttons belong to the selected row only (see `render_row`).
         let show_affordance = selected;
-        if let Some(path) = item.subtitle.as_ref().filter(|s| is_path_subtitle(s)) {
-            let max_path_w = if selected && can_drag_file { 165. } else { 210. };
+        let armed = selected && self.palette.read(cx).is_armed(&item.id);
+        if let Some(prompt) = confirm_prompt(&item.id).filter(|_| armed) {
+            trailing = trailing.child(row_hint(prompt, t.danger));
+        } else if let Some(detail) = row_detail(item) {
+            // The title gets the larger share of a narrow or zoomed window.
+            let room = f32::from(window.viewport_size().width) / self.zoom(cx);
+            let max = (room * 0.36).clamp(110., 260.);
+            let detail = if is_path(detail) {
+                // About 6 px a character: a short path fits without a measure.
+                let fits = |text: &str| text.len() < 18 || text_width(text, 11.5, 400., window) <= max;
+                fit_path(detail, fits)
+            } else {
+                detail.to_owned()
+            };
             trailing = trailing.child(
-                truncate(path.clone())
-                    .max_w(r(max_path_w))
+                truncate(detail)
+                    .max_w(r(max))
                     .text_size(r(11.5))
                     .line_height(relative(1.45))
-                    .text_color(hsla(t.fg_tertiary)),
+                    .text_color(hsla(if selected { t.fg_secondary } else { t.fg_tertiary })),
             );
         }
         let square = |id: (&'static str, usize)| {
@@ -1133,7 +1171,7 @@ impl Palette {
             // Keyed by item, so focus follows the item when it moves.
             let key = gpui::ElementId::Name(format!("reorder-grip-{row_key}").into());
             let (hovered, hover) = transition::hover(&key, window, cx);
-            let text = if hovered { t.fg } else if grabbing { t.accent } else { t.fg_quiet };
+            let text = if hovered { t.fg } else if grabbing { t.accent_text } else { t.fg_tertiary };
             let text = transition::color(&key, "text", text, Timing::tw(100), window, cx);
             let background = if grabbing { t.accent_soft } else if hovered { t.surface_hover } else { TRANSPARENT };
             let background = transition::color(&key, "bg", background, Timing::tw(100), window, cx);
@@ -1204,9 +1242,9 @@ impl Palette {
             // `.press`: color, background-color, and scale.
             let key = gpui::ElementId::Name(format!("pin-{row_key}").into());
             let (hovered, hover) = transition::hover(&key, window, cx);
-            let text = if pinned { t.accent } else if hovered { t.fg } else { t.fg_tertiary };
+            let text = if hovered { t.fg } else { t.fg_tertiary };
             let text = transition::color(&key, "text", text, Timing::PRESS, window, cx);
-            let background = if pinned { t.accent_soft } else if hovered { t.surface_hover } else { TRANSPARENT };
+            let background = if hovered { t.surface_active } else { TRANSPARENT };
             let background = transition::color(&key, "bg", background, Timing::PRESS, window, cx);
             let scaled = |name: &str, visible: f32| {
                 let scale = 0.93 + 0.07 * visible;
@@ -1236,65 +1274,29 @@ impl Palette {
         } else if removable && show_affordance {
             trailing = trailing.child(remove_button(self, window, cx));
         } else if is_clipboard_kind(&item.id) && selected {
-            trailing = trailing.child(
-                tabular_nums(div())
-                    .text_size(r(12.))
-                    .font_weight(weight(600.))
-                    .line_height(relative(1.45))
-                    .text_color(hsla(t.accent))
-                    .child("Enter to copy"),
-            );
+            trailing = trailing.child(row_hint("Enter to copy", t.accent_text));
         } else if can_drag_file && (show_affordance || dragged) {
             let drag_item = item.clone();
             let key = gpui::ElementId::Name(format!("file-grip-{row_key}").into());
             let (hovered, hover) = transition::hover(&key, window, cx);
-            let text = transition::color(&key, "text", if hovered { t.accent } else { t.fg_quiet }, Timing::tw(100), window, cx);
+            let text = transition::color(&key, "text", if hovered { t.fg } else { t.fg_tertiary }, Timing::tw(100), window, cx);
             let background = transition::color(&key, "bg", if hovered { t.surface_hover } else { TRANSPARENT }, Timing::tw(100), window, cx);
+            // The whole row drags; the grip shows that it does.
             trailing = trailing.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(r(6.))
-                    .when(selected, |d| {
-                        d.child(div().h(r(14.)).w(px(1.)).bg(hsla(t.divider)))
-                            .child(
-                                div()
-                                    .rounded(r(5.))
-                                    .bg(hsla(t.surface))
-                                    .px(r(6.))
-                                    .py(r(2.))
-                                    .text_size(r(10.5))
-                                    .font_weight(weight(500.))
-                                    .line_height(relative(1.35))
-                                    .text_color(hsla(t.fg_secondary))
-                                    .child("Drag"),
-                            )
-                    })
-                    .child(
-                        focus::button(square(("file-grip", index)), selected, t)
-                            .tooltip(title_tooltip(format!("Drag {} into another app (Discord, Explorer, etc.)", item.title), t.mode))
-                            .cursor_grab()
-                            .bg(hsla(background))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                    this.start_file_drag(drag_item.clone(), event.position, cx);
-                                }),
-                            )
-                            .child(icon("grip-vertical", 14., text))
-                            .child(hover),
-                    ),
-            );
-        } else if selected && item.id.starts_with("file::") {
-            trailing = trailing.child(
-                div()
-                    .text_size(r(11.5))
-                    .font_weight(weight(500.))
-                    .line_height(relative(1.45))
-                    .text_color(hsla(t.fg_tertiary))
-                    .child("Enter to open"),
+                focus::button(square(("file-grip", index)), selected, t)
+                    .tooltip(title_tooltip(format!("Drag {} into another app", item.title), t.mode))
+                    .cursor_grab()
+                    .bg(hsla(background))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.start_file_drag(drag_item.clone(), event.position, false, cx);
+                        }),
+                    )
+                    .child(icon("grip-vertical", 14., text))
+                    .child(hover),
             );
         }
         trailing.into_any_element()
@@ -1307,7 +1309,7 @@ impl Palette {
         let drag_label = label.to_owned();
         let header_group = header_group.to_owned();
         let prefix = if kind == CategoryKind::Section { "section-grip" } else { "group-grip" };
-        focus::button(div().id(gpui::ElementId::Name(format!("{prefix}-{id}").into())), true, t)
+        focus::button(div().id(gpui::ElementId::Name(format!("{prefix}-{id}").into())), false, t)
             .group("category-grip")
             .flex()
             .flex_none()
@@ -1342,7 +1344,7 @@ impl Palette {
         cx: &mut App,
         on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let CollapsibleHeaderProps { id, label, uppercase, trailing_chevron, collapsed, label_color, hover_color } = props;
+        let CollapsibleHeaderProps { id, label, trailing_chevron, collapsed, label_color, hover_color } = props;
         let chevron = window.use_keyed_state(gpui::ElementId::Name(format!("chevron-{id}").into()), cx, |_, _| {
             Tween::at(if collapsed { 1.0 } else { 0.0 })
         });
@@ -1355,7 +1357,7 @@ impl Palette {
         let (t, _) = theme(cx);
         let chevron_el = rotated(icon("chevron-down", 12., label_color), -std::f32::consts::FRAC_PI_2 * turn)
             .group_hover(group.clone(), |s| s.text_color(hsla(hover_color)));
-        let text_el = truncate(if uppercase { label.to_uppercase() } else { label.to_owned() });
+        let text_el = truncate(label.to_owned());
         let button = focus::button(div().id(gpui::ElementId::Name(format!("collapse-{id}").into())), true, &t)
             .group(group)
             .flex()
@@ -1364,7 +1366,7 @@ impl Palette {
             .items_center()
             .gap(r(4.))
             .rounded(r(6.))
-            .text_size(r(if uppercase { 10.5 } else { 11. }))
+            .text_size(r(12.))
             .font_weight(weight(600.))
             .line_height(relative(1.45))
             .text_color(hsla(label_color))
@@ -1471,7 +1473,6 @@ impl Palette {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .pr(self.wheel.borrow().gutter())
             .key_context("PaletteResults")
             .line_height(px(crate::gfx::SCROLL_LINE_PX));
         let list_inset = FRAME_INSET - RESULT_ROW_INSET;
@@ -1532,11 +1533,10 @@ impl Palette {
                     CollapsibleHeaderProps {
                         id: &section.id,
                         label: &section.label,
-                        uppercase: true,
                         trailing_chevron: true,
                         collapsed: section.collapsed == Some(true),
-                        label_color: t.fg_quiet,
-                        hover_color: t.fg_secondary,
+                        label_color: t.fg_tertiary,
+                        hover_color: t.fg,
                     },
                     window,
                     cx,
@@ -1553,8 +1553,9 @@ impl Palette {
                         .items_center()
                         .gap(r(4.))
                         .px(r(header_inset))
-                        .pb(r(4.))
-                        .pt(r(12.))
+                        .pb(r(2.))
+                        .pt(r(10.))
+                        .min_h(r(SECTION_HEADER_HEIGHT))
                         .child(div().flex_1().min_w_0().child(header))
                         .when(section_reorderable, |d| {
                             d.child(self.category_grip(
@@ -1578,8 +1579,9 @@ impl Palette {
                         .items_center()
                         .gap(r(4.))
                         .px(r(header_inset))
-                        .pb(r(4.))
-                        .pt(r(12.))
+                        .pb(r(2.))
+                        .pt(r(10.))
+                        .min_h(r(SECTION_HEADER_HEIGHT))
                         .child(div().flex_1().min_w_0().child(section_label(&section.label, t)))
                         .when(section_reorderable, |d| {
                             d.child(self.category_grip(
@@ -1616,7 +1618,6 @@ impl Palette {
                     CollapsibleHeaderProps {
                         id: &group.id,
                         label: &group.label,
-                        uppercase: false,
                         trailing_chevron: false,
                         collapsed: group.collapsed,
                         label_color: t.fg_secondary,
@@ -1654,8 +1655,9 @@ impl Palette {
                             .items_center()
                             .gap(r(4.))
                             .px(r(header_inset))
-                            .pb(r(4.))
-                            .pt(r(8.))
+                            .pb(r(2.))
+                            .pt(r(4.))
+                            .min_h(r(30.))
                             .child(div().flex_1().min_w_0().child(header))
                             .when(section_reorderable, |d| {
                                 d.child(self.category_grip(
@@ -1671,7 +1673,7 @@ impl Palette {
                                 ))
                             }),
                     );
-                let mut rows = div().flex().flex_col().gap(r(2.));
+                let mut rows = div().flex().flex_col();
                 for item in &group.items {
                     let index = flat;
                     flat += 1;
@@ -1703,18 +1705,18 @@ impl Palette {
                         .px(r(RESULT_ROW_INSET))
                         .pb(r(4.))
                         .pt(r(8.))
-                        .text_size(r(10.))
+                        .text_size(r(11.))
                         .font_weight(weight(600.))
                         .line_height(relative(1.45))
-                        .text_color(hsla(t.fg_quiet))
+                        .text_color(hsla(t.fg_tertiary))
                         .child(div().h(px(1.)).flex_1().bg(hsla(t.line)))
-                        .child("OTHER APPS")
+                        .child("Other apps")
                         .child(div().h(px(1.)).flex_1().bg(hsla(t.line))),
                 );
             }
             let reorderable = section.id == "pinned" || section.id == "quick";
             let removable = section.id == "recent";
-            let mut rows = div().flex().flex_col().gap(r(2.));
+            let mut rows = div().flex().flex_col();
             for item in &section.items {
                 let index = flat;
                 flat += 1;
@@ -1796,6 +1798,10 @@ impl Palette {
         let query = palette.list_query().to_owned();
         let loading = if query.is_empty() { !palette.apps_loaded } else { palette.files_busy() };
         let show_loading = loading && self.announce_loading;
+        if loading && !show_loading && !query.is_empty() {
+            // Results are due in a moment: an empty list, not the idle copy.
+            return div().flex_1().size_full().into_any_element();
+        }
         let path_browsing = palette.path_browsing();
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum EmptyError {
@@ -1834,8 +1840,12 @@ impl Palette {
                     .justify_center()
                     .size(r(56.))
                     .rounded(r(20.))
-                    .bg(hsla(t.surface))
-                    .child(crate::gfx::icon_stroke("search", 1.75, 24., t.fg_quiet)),
+                    .bg(hsla(if error_kind.is_some() { t.danger_soft } else { t.surface }))
+                    .child(if error_kind.is_some() {
+                        icon("circle-alert", 24., t.danger)
+                    } else {
+                        crate::gfx::icon_stroke("search", 1.75, 24., t.fg_tertiary)
+                    }),
             );
         if let Some(kind) = error_kind {
             let (title, body) = match kind {
@@ -1867,7 +1877,7 @@ impl Palette {
                         .flex()
                         .items_center()
                         .gap(r(6.))
-                        .min_h(r(44.))
+                        .min_h(r(34.))
                         .rounded(r(10.))
                         .bg(hsla(background))
                         .px(r(12.))
@@ -1894,9 +1904,9 @@ impl Palette {
                     ("Searching local files\u{2026}", "The first file index finishes in the background")
                 }
             } else if path_browsing {
-                ("No matching items", "This folder is empty, or no item matches the partial path")
+                ("Nothing here", "This folder is empty, or nothing in it matches what you typed")
             } else {
-                ("Start typing to search", "Find local files, folders, apps, or calculate 12 \u{00D7} 8")
+                ("Start typing to search", "Find apps, files, folders and settings, or work out 12 \u{00D7} 8")
             };
             cell = cell
                 .child(title_style(div()).child(title))
@@ -2049,10 +2059,33 @@ impl Palette {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let hint = |label: &str| {
-            div().px(r(4.)).child(label.to_owned())
+        let verb = palette.flat_items.get(palette.selected).map(enter_verb);
+        let status_shown = (!apps_loaded && query_empty) || (file_indexing && apps_loaded) || (apps_error && query_empty);
+        // The hints give way to the buttons when the window is narrow or zoomed.
+        let room = f32::from(window.viewport_size().width) / self.zoom(cx)
+            - if status_shown { 116. } else { 0. }
+            - if self.update_control.read(cx).is_labeled() { 80. } else { 0. };
+        let hint = |keys: &[&str], label: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(r(6.))
+                .children(keys.iter().map(|key| kbd(key, t)))
+                .child(label)
         };
-        let dot = || div().text_color(hsla(fade(t.fg_quiet, 55.0))).child("\u{00B7}");
+        let hints = div()
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .gap(r(14.))
+            .text_size(r(11.))
+            .line_height(relative(1.45))
+            .text_color(hsla(t.fg_tertiary))
+            .when_some(verb, |d, verb| d.child(hint(&["\u{21B5}"], verb)))
+            .when(room >= 330., |d| d.child(hint(&["esc"], if query_empty { "close" } else { "clear" })))
+            .when(room >= 440. && verb.is_some(), |d| d.child(hint(&["\u{2191}", "\u{2193}"], "navigate")));
         let palette_entity = self.palette.clone();
         let palette_entity2 = self.palette.clone();
         let spinner = |label: &'static str| {
@@ -2085,25 +2118,7 @@ impl Palette {
             ))
             // `inset 0 1px 0 rgb(255 255 255 / .012)`: inside the 1px top border.
             .child(crate::components::ui::inset_top_highlight(white(0.012), 0.))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(r(6.))
-                    .text_size(r(11.))
-                    .line_height(relative(1.45))
-                    .text_color(hsla(t.fg_quiet))
-                    .child(kbd("\u{2191}", t))
-                    .child(kbd("\u{2193}", t))
-                    .child(hint("navigate"))
-                    .child(dot())
-                    .child(kbd("\u{21B5}", t))
-                    .child(hint("open"))
-                    .child(dot())
-                    .child(kbd("esc", t))
-                    .child(hint("dismiss")),
-            )
+            .child(hints)
             .child({
                 let status = |d: gpui::Div| {
                     d.when(!apps_loaded && query_empty, |d| d.child(spinner("indexing apps")))
@@ -2152,7 +2167,7 @@ impl Palette {
                 );
                 // `ms-auto` is redundant beside `justify-between`, and taffy
                 // ends an auto-margin item one gap short of the edge.
-                let right = div().flex().min_w_0().items_center().justify_end().gap(r(6.));
+                let right = div().flex().flex_none().items_center().justify_end().gap(r(6.));
                 status(right.child(self.update_control.clone()))
                     .child(rebuild)
                     .child(refresh)
@@ -2167,7 +2182,6 @@ impl Palette {
 struct CollapsibleHeaderProps<'a> {
     id: &'a str,
     label: &'a str,
-    uppercase: bool,
     trailing_chevron: bool,
     collapsed: bool,
     label_color: Rgba,
@@ -2178,8 +2192,15 @@ fn drop_ring(t: &Theme) -> gpui::Div {
     ring(div().absolute().inset_0().rounded(r(14.)), fade(t.accent, 42.0))
 }
 
-fn is_path_subtitle(subtitle: &str) -> bool {
-    subtitle.contains('\\') || subtitle.contains('/')
+/// A short instruction at the right end of the selected row.
+fn row_hint(text: &'static str, color: Rgba) -> gpui::Div {
+    tabular_nums(div())
+        .flex_none()
+        .text_size(r(12.))
+        .font_weight(weight(600.))
+        .line_height(relative(1.45))
+        .text_color(hsla(color))
+        .child(text)
 }
 
 impl Render for Palette {
@@ -2192,12 +2213,25 @@ impl Render for Palette {
         let shortcut = display_shortcut(&self.app.read(cx).settings.shortcut);
         let settings_open = self.app.read(cx).open_settings;
         let app = self.app.clone();
+        let has_text = !self.input.read(cx).text().is_empty();
+        let narrow = f32::from(window.viewport_size().width) / zoom < 440.;
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(if narrow { "Search\u{2026}" } else { SEARCH_PLACEHOLDER }, cx)
+        });
+        let clear = {
+            let (palette, input) = (self.palette.clone(), self.input.clone());
+            move |window: &mut Window, cx: &mut App| {
+                palette.update(cx, |p, cx| p.set_query("", cx));
+                input.read(cx).focus(window);
+            }
+        };
         let search = render_search_input(
-            SearchInputProps { input: &self.input, shortcut, settings_open },
+            SearchInputProps { input: &self.input, shortcut, settings_open, has_text },
             &t,
             zoom,
             window,
             cx,
+            clear,
             move |_, cx| {
                 app.update(cx, |app, cx| {
                     let open = !app.open_settings;
@@ -2218,7 +2252,15 @@ impl Render for Palette {
                     let w = weak.clone();
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
-                            let _ = w.update(cx, |this, cx| this.pointer_move(e.position, window, cx));
+                            let _ = w.update(cx, |this, cx| {
+                                // A tap can end before these listeners exist. A
+                                // move with no button down is not a drag.
+                                if e.dragging() || this.drag.is_native() {
+                                    this.pointer_move(e.position, window, cx)
+                                } else {
+                                    this.cancel_drags(cx)
+                                }
+                            });
                         }
                     });
                     let w = weak.clone();
@@ -2226,7 +2268,7 @@ impl Render for Palette {
                         if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                             let _ = w.update(cx, |this, cx| {
                                 let file_item = match &this.drag {
-                                    DragState::FilePending(d) => Some(d.item.clone()),
+                                    DragState::FilePending(d) if !d.from_row => Some(d.item.clone()),
                                     _ => None,
                                 };
                                 let dragged = this.pointer_up(window, cx);
@@ -2257,6 +2299,18 @@ impl Render for Palette {
             .id("palette-shell")
             .key_context("Palette")
             .on_key_down(cx.listener(Self::on_search_key))
+            // A press on a row, a header, or empty space keeps the keyboard in
+            // the search field. A press on a button already moved the focus.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        window.prevent_default();
+                        this.input.update(cx, |input, _| input.wake());
+                        this.input.read(cx).focus(window);
+                    }
+                }),
+            )
             .on_scroll_wheel(|_: &ScrollWheelEvent, _, _| {})
             .relative()
             .flex()

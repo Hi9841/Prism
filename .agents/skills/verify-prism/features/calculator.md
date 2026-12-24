@@ -1,12 +1,12 @@
 # Calculator and copy
 
-A math expression shows its result under CALCULATOR. Enter copies the result to the clipboard,
+A math expression shows its result under Calculator. Enter copies the result to the clipboard,
 shows a "Copied to clipboard" toast, and adds the calculation to Recent. A query with no match offers
 to copy the query text.
 
 ## Sub-features
 
-- `calc-result`: `12*8` shows `96` with "Copy result to clipboard".
+- `calc-result`: `12*8` shows `96` with "Enter to copy".
 - `calc-copy`: Enter writes `96` to the clipboard and shows the toast; the palette stays open.
 - `nomatch-copy`: Enter on `Copy "<query>"` writes the query text (see app-search `app-nomatch`).
 
@@ -20,7 +20,7 @@ Preconditions: `doctor: ready`; fixture `base`.
 
 - **Result and copy.** Run `run calculator-copy --expect 'plugin:clipboard-manager|write_text:text=96'
   --expect 'save_state:state.history.0.id=calc::96' --forbid hide_palette`. `calc-result.png` shows
-  CALCULATOR, `96`, "Enter to copy". `calc-copied.png` shows the toast "Copied to clipboard 96".
+  Calculator, `96`, "Enter to copy". `calc-copied.png` shows the toast "Copied to clipboard 96".
 
 ## Gotchas
 

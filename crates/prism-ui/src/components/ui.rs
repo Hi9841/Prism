@@ -181,10 +181,8 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(r(radius))
-                .bg(hsla(t.surface))
                 .size(r(size))
-                .child(img(image).size(r((size - 8.).max(16.))).object_fit(ObjectFit::Contain))
+                .child(img(image).size(r((size * 0.875).max(16.))).object_fit(ObjectFit::Contain))
                 .into_any_element(),
             None => monogram(name, size, radius, t, zoom),
         },
@@ -246,11 +244,11 @@ pub fn lucide_file(display_name: &str) -> String {
 
 pub fn section_label(label: &str, t: &Theme) -> gpui::Div {
     div()
-        .text_size(r(10.5))
+        .text_size(r(12.))
         .font_weight(weight(600.))
         .line_height(relative(1.45))
-        .text_color(hsla(t.fg_quiet))
-        .child(label.to_uppercase())
+        .text_color(hsla(t.fg_tertiary))
+        .child(label.to_owned())
 }
 
 /* ---------------- Toggle ---------------- */

@@ -39,6 +39,8 @@ pub fn surface(t: &Theme, zoom: f32) -> Div {
 pub struct MenuItemProps<'a> {
     pub glyph: &'a str,
     pub label: &'static str,
+    /// The key that does the same, at the right edge.
+    pub shortcut: Option<&'static str>,
     pub tone: Tone,
     pub highlighted: bool,
     pub disabled: bool,
@@ -54,7 +56,7 @@ pub fn item(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let MenuItemProps { glyph, label, tone, highlighted, disabled } = props;
+    let MenuItemProps { glyph, label, shortcut, tone, highlighted, disabled } = props;
     let (icon_color, text_color, fill) = match (tone, highlighted && !disabled) {
         (Tone::Danger, true) => (t.danger, t.danger, t.danger_soft),
         (Tone::Danger, false) => (t.danger, t.fg_secondary, Rgba { a: 0.0, ..t.danger_soft }),
@@ -82,7 +84,12 @@ pub fn item(
         .bg(hsla(fill))
         .opacity(opacity)
         .child(icon(glyph, 15., icon_color))
-        .child(label)
+        .child(div().flex_1().whitespace_nowrap().child(label))
+        .when_some(shortcut, |d, keys| {
+            d.child(
+                div().flex_none().text_size(r(11.)).font_weight(weight(400.)).text_color(hsla(t.fg_tertiary)).child(keys),
+            )
+        })
 }
 
 /// A thin line between item groups.

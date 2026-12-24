@@ -138,6 +138,13 @@ impl TextInput {
         self
     }
 
+    pub fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.into();
+            cx.notify();
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }

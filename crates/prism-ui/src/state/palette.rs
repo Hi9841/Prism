@@ -18,6 +18,7 @@ use crate::features::palette::sections::{
 use crate::lib::bridge::{self, BackendEvent, FileStamp, Thumbnail};
 use crate::lib::emoji::locale_compare;
 use crate::lib::launch_gate::LaunchGate;
+use crate::lib::row_detail::confirm_prompt;
 use crate::lib::search::dedupe_apps;
 use crate::lib::types::{
     AppEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, PaletteIcon, PaletteItem,
@@ -219,6 +220,8 @@ pub struct PaletteState {
     file_task: Option<Task<()>>,
     status_task: Option<Task<()>>,
     history_paths_task: Option<Task<()>>,
+    /// The restart or shut down row that waits for its second press.
+    armed: Option<String>,
     /// One launch at a time: repeat presses during a slow launch are ignored.
     launch_gate: LaunchGate,
     _subscriptions: Vec<gpui::Subscription>,
@@ -404,6 +407,7 @@ impl PaletteState {
             file_task: None,
             status_task: None,
             history_paths_task: None,
+            armed: None,
             launch_gate: LaunchGate::default(),
             _subscriptions: vec![app_sub, event_sub],
         };
@@ -853,6 +857,7 @@ impl PaletteState {
         self.selection_target = None;
         self.power_plans.clear();
         let changed = self.query != next;
+        self.armed = None;
         self.query = next.to_owned();
         if self.selected != 0 {
             self.selected = 0;
@@ -880,6 +885,11 @@ impl PaletteState {
         self.rebuild(cx);
     }
 
+    /// True while `id` waits for the press that confirms it.
+    pub fn is_armed(&self, id: &str) -> bool {
+        self.armed.as_deref() == Some(id)
+    }
+
     pub fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.selection_target = None;
         let next = if self.flat_items.is_empty() {
@@ -889,6 +899,7 @@ impl PaletteState {
         };
         if next != self.selected {
             self.selected = next;
+            self.armed = None;
             cx.emit(PaletteEvent::SelectionChanged);
             cx.notify();
         }
@@ -917,22 +928,34 @@ impl PaletteState {
         self.selection_target = None;
         if index != self.selected {
             self.selected = index;
+            self.armed = None;
             cx.emit(PaletteEvent::SelectionChanged);
             cx.notify();
         }
     }
 
-    pub fn run_selected(&mut self, cx: &mut Context<Self>) {
-        // Enter runs a result of the typed query, not of the list it replaces.
+    /// The selected result of the typed query, not of the list it replaces.
+    pub fn selected_item(&mut self, cx: &mut Context<Self>) -> Option<PaletteItem> {
         if self.list_wait.is_some() {
             self.show_query(cx);
         }
-        if let Some(item) = self.flat_items.get(self.selected).cloned() {
+        self.flat_items.get(self.selected).cloned()
+    }
+
+    pub fn run_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = self.selected_item(cx) {
             self.run_item(item, cx);
         }
     }
 
     pub fn run_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
+        // Restart and shut down close every app: one stray Enter must not do it.
+        if confirm_prompt(&item.id).is_some() && !self.is_armed(&item.id) {
+            self.armed = Some(item.id);
+            cx.notify();
+            return;
+        }
+        self.armed = None;
         let Some(ticket) = self.launch_gate.try_begin() else { return };
         let submitted_query = self.query.trim().to_owned();
         let query = self.query.clone();
@@ -1080,6 +1103,7 @@ impl PaletteState {
         let req = self.apps_request_id;
         self.apps_loaded = false;
         cx.notify();
+        let app = self.app.clone();
         cx.spawn(async move |this, cx| {
             let result = bridge::refresh_apps().await;
             let _ = this.update(cx, |this, cx| {
@@ -1092,8 +1116,15 @@ impl PaletteState {
                         this.apps_error = false;
                         this.apps_revision += 1;
                         this.query_phase1(cx);
+                        let detail = format!("{} found", this.visible_apps.len());
+                        app.update(cx, |app, cx| app.show_toast("Apps refreshed", Some(detail), ToastKind::Success, cx));
                     }
-                    Err(_) => this.apps_error = true,
+                    Err(error) => {
+                        this.apps_error = true;
+                        app.update(cx, |app, cx| {
+                            app.show_toast("Apps not refreshed", Some(error.to_string()), ToastKind::Error, cx)
+                        });
+                    }
                 }
                 this.apps_loaded = true;
                 this.rebuild(cx);

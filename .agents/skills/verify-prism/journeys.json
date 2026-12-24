@@ -715,6 +715,348 @@
           "capture": "typed-after-recovery"
         }
       ]
+    },
+    {
+      "name": "focus-after-row-click",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "12*8"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "click": [
+            200,
+            137
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "type": "+1"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-click"
+        }
+      ]
+    },
+    {
+      "name": "focus-after-header-click",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            320,
+            99
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-click"
+        }
+      ]
+    },
+    {
+      "name": "row-gap-click",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            200,
+            159
+          ]
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "restart-needs-two-presses",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "restart"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "armed"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "up"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "restart-confirmed",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "restart"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "file-row-drag",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "capture": "before-drag"
+        },
+        {
+          "down": [
+            200,
+            137
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "move": [
+            215,
+            160
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "move": [
+            240,
+            200
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "up": [
+            240,
+            200
+          ]
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "menu-shortcuts",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "ctrl-enter"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "alt-enter"
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "clear-button",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            555,
+            44
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-clear"
+        }
+      ]
+    },
+    {
+      "name": "page-keys",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "key": "pagedown"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "page-down"
+        },
+        {
+          "key": "pageup"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "page-up"
+        }
+      ]
+    },
+    {
+      "name": "update-check",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            489,
+            598
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "up-to-date"
+        }
+      ]
     }
   ]
 }

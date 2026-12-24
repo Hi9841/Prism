@@ -8,6 +8,9 @@ move the selection and Enter opens the selected row.
 
 - `home-populated`: all sections show with their headers; the list scrolls.
 - `home-select`: Down and Up move the highlight; Enter opens the row and hides the palette.
+- `home-focus`: a press on a row, a header, or empty space leaves the keyboard in the search field.
+- `home-page`: Page Up and Page Down move the selection by 8 rows.
+- `home-rows-meet`: a press between two row highlights runs one of the two rows.
 - `home-empty`: with no data, a "Start typing to search" placeholder shows, and the footer shows
   "indexing files" while the index is not ready.
 - States not reachable in parity: the loading state before apps arrive (the fixture answers at once).
@@ -28,6 +31,10 @@ Preconditions: `doctor: ready`.
   --expect 'save_state:state.history.0.id=app::c:\windows\system32\cmd.exe|'`. `home-third-row.png`
   shows Command Prompt highlighted (two Down presses from Notepad). The calls show `launch_app`,
   `hide_palette`, then `save_state` with Command Prompt first in history.
+- **Focus.** Run `run focus-after-row-click focus-after-header-click`. The first capture shows `12*8+1` and 97; the
+  second shows `note` in the field and Notepad.
+- **Rows meet.** Run `run row-gap-click --expect launch_app` (y 159 lies between the first two highlights).
+- **Page keys.** Run `run page-keys`.
 - **Empty.** Run `run home-empty`. `home-empty.png` shows "Start typing to search" and the footer
   "indexing files".
 

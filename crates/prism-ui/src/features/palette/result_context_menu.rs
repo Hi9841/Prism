@@ -15,7 +15,7 @@ use crate::lib::bridge;
 use crate::lib::types::PaletteItem;
 use crate::theme::motion::{self, POPOVER_EXIT_MS, POPOVER_MOTION_MS};
 
-const MENU_WIDTH: f32 = 196.0;
+const MENU_WIDTH: f32 = 256.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
 
 /// A menu position in CSS px (window coordinates divided by the zoom).
@@ -61,6 +61,57 @@ pub enum MenuChoice {
 }
 
 impl MenuChoice {
+    /// The item's shortcut in the search field. Explorer uses the same keys
+    /// for a path copy and for Properties, and Windows search for an
+    /// elevated start.
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Open => Some("Enter"),
+            Self::RunAsAdmin => Some("Ctrl+Shift+Enter"),
+            Self::OpenLocation => Some("Ctrl+Enter"),
+            Self::CopyAsPath => Some("Ctrl+Shift+C"),
+            Self::ShowProperties => Some("Alt+Enter"),
+            Self::ToggleTaskbarPin(_) => None,
+        }
+    }
+
+    pub fn for_keystroke(keystroke: &gpui::Keystroke) -> Option<Self> {
+        let m = keystroke.modifiers;
+        if m.platform || m.function {
+            return None;
+        }
+        match (keystroke.key.as_str(), m.control, m.shift, m.alt) {
+            ("enter", true, true, false) => Some(Self::RunAsAdmin),
+            ("enter", true, false, false) => Some(Self::OpenLocation),
+            ("enter", false, false, true) => Some(Self::ShowProperties),
+            ("c", true, true, false) => Some(Self::CopyAsPath),
+            _ => None,
+        }
+    }
+
+    pub fn is_available(self, item: &PaletteItem) -> bool {
+        match self {
+            Self::Open => true,
+            Self::RunAsAdmin => item.run_as_admin.is_some(),
+            Self::OpenLocation => item.open_location.is_some(),
+            Self::CopyAsPath => item.copy_path.is_some(),
+            Self::ToggleTaskbarPin(_) => item.toggle_taskbar_pin.is_some(),
+            Self::ShowProperties => item.show_properties.is_some(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::CopyAsPath => "Copy as path",
+            Self::OpenLocation => "Open location",
+            Self::RunAsAdmin => "Run as administrator",
+            Self::ToggleTaskbarPin(true) => "Unpin from taskbar",
+            Self::ToggleTaskbarPin(false) => "Pin to taskbar",
+            Self::ShowProperties => "Properties",
+        }
+    }
+
     /// Separators split the menu between groups (see `menu_height`).
     fn group(self) -> u8 {
         match self {
@@ -279,16 +330,17 @@ impl Render for ResultContextMenu {
                     .w(r(MENU_WIDTH))
                     .opacity(eased)
                     .children(choices.iter().enumerate().flat_map(|(index, &choice)| {
-                        let clipboard = is_clipboard_kind(&self.item.id);
-                        let (glyph, label) = match choice {
-                            MenuChoice::Open if clipboard => ("clipboard-copy", "Copy"),
-                            MenuChoice::Open => ("external-link", "Open"),
-                            MenuChoice::CopyAsPath => ("clipboard-copy", "Copy as path"),
-                            MenuChoice::OpenLocation => ("folder-open", "Open location"),
-                            MenuChoice::RunAsAdmin => ("shield-check", "Run as administrator"),
-                            MenuChoice::ToggleTaskbarPin(true) => ("pin-off", "Unpin from taskbar"),
-                            MenuChoice::ToggleTaskbarPin(false) => ("pin", "Pin to taskbar"),
-                            MenuChoice::ShowProperties => ("info", "Properties"),
+                        let copies = choice == MenuChoice::Open && is_clipboard_kind(&self.item.id);
+                        let label = if copies { "Copy" } else { choice.label() };
+                        let glyph = match choice {
+                            MenuChoice::Open if copies => "clipboard-copy",
+                            MenuChoice::Open => "external-link",
+                            MenuChoice::CopyAsPath => "clipboard-copy",
+                            MenuChoice::OpenLocation => "folder-open",
+                            MenuChoice::RunAsAdmin => "shield-check",
+                            MenuChoice::ToggleTaskbarPin(true) => "pin-off",
+                            MenuChoice::ToggleTaskbarPin(false) => "pin",
+                            MenuChoice::ShowProperties => "info",
                         };
                         let tone = if choice == MenuChoice::Open { Tone::Primary } else { Tone::Normal };
                         let highlighted = focus_visible && index == focused;
@@ -296,7 +348,7 @@ impl Render for ResultContextMenu {
                             .then(|| menu::separator(&t).into_any_element());
                         let row = menu::item(
                             ("result-menu-item", index),
-                            menu::MenuItemProps { glyph, label, tone, highlighted, disabled: false },
+                            menu::MenuItemProps { glyph, label, shortcut: choice.shortcut(), tone, highlighted, disabled: false },
                             &t,
                             window,
                             cx,
@@ -320,4 +372,22 @@ impl Render for ResultContextMenu {
 /// The menu position for a pointer at `point` (window px).
 pub fn menu_position_for(point: Point<Pixels>, item: &PaletteItem, zoom: f32, viewport: (f32, f32)) -> ContextMenuPosition {
     clamp_context_menu_position(f32::from(point.x) / zoom, f32::from(point.y) / zoom, menu_height(item), viewport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_shown_shortcut_is_the_key_that_runs_its_item() {
+        for choice in [MenuChoice::RunAsAdmin, MenuChoice::OpenLocation, MenuChoice::CopyAsPath, MenuChoice::ShowProperties] {
+            let shown = choice.shortcut().expect("a shortcut").to_lowercase().replace('+', "-");
+            let keystroke = gpui::Keystroke::parse(&shown).expect("a keystroke");
+            assert_eq!(MenuChoice::for_keystroke(&keystroke), Some(choice), "{shown}");
+        }
+        // The plain keys keep their own meaning.
+        for spec in ["enter", "shift-enter", "ctrl-c", "c"] {
+            assert_eq!(MenuChoice::for_keystroke(&gpui::Keystroke::parse(spec).expect("a keystroke")), None, "{spec}");
+        }
+    }
 }
