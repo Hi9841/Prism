@@ -9,6 +9,8 @@ fn main() {
 /// to the crate as `PRISM_SHELL_HOOK_DLL`.
 fn build_shell_hook() {
     println!("cargo:rerun-if-changed=shell-hook/src");
+    // Set for the DLL only: `protocol.rs` compiles into both.
+    println!("cargo:rustc-check-cfg=cfg(prism_shell_hook)");
 
     let target = std::env::var("TARGET").expect("Cargo did not provide TARGET");
     if !target.contains("windows") {
@@ -31,13 +33,19 @@ fn build_shell_hook() {
         .arg("-Ccodegen-units=1")
         .arg("-Cstrip=symbols")
         // Static C runtime: Explorer loads this DLL, and a PC without the VC++ Redistributable
-        // has no VCRUNTIME140.dll ("The specified module could not be found").
+        // has no VCRUNTIME140.dll ("The specified module could not be found"). With its own entry
+        // point the DLL takes only `memcpy` and the like from the C runtime, not its startup code.
         .arg("-Ctarget-feature=+crt-static")
+        .arg("-Clink-arg=/ENTRY:DllMain")
+        .arg("--cfg=prism_shell_hook")
         .arg("-o")
         .arg(&output)
         .arg(source)
         .status()
         .expect("failed to start rustc for the Prism shell hook");
-    assert!(status.success(), "failed to build the Prism shell hook");
+    assert!(
+        status.success(),
+        "failed to build the Prism shell hook (an unresolved prism_shell_hook_must_not_panic: some code there can panic)"
+    );
     println!("cargo:rustc-env=PRISM_SHELL_HOOK_DLL={}", output.display());
 }

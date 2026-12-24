@@ -9,13 +9,13 @@
 //! Rules kept from the old scanner:
 //! - junctions and symlinks are leaves (no descent);
 //! - cloud placeholder folders (OneDrive and so on) are descended;
-//! - the walk runs at below-normal priority with power throttling.
+//! - the walk runs in Windows background mode: other programs get the disk and
+//!   the CPU first.
 //!
-//! Nodes reach the sink in any order. A parent folder is always sent before
-//! its children are listed, but not always before they reach the sink when
-//! more than one thread runs.
+//! A folder is sent when it is listed, with its contents after it: only then is
+//! it known whether it is a tagged cache (`exclusions.rs`). When more than one
+//! thread runs, a folder can still reach the sink before its parent.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -35,156 +35,16 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+    THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    THREAD_POWER_THROTTLING_STATE,
 };
 
 use crate::win32::wide;
-use super::store::{split_frn, FsNode, RECORD_MASK};
+use super::exclusions::{is_cache_tag, is_neighbor, Folder, CACHE_TAG_FILE};
+use super::store::{split_frn, FsNode};
 
-// ---------------------------------------------------------------------------
-// Exclusions
-// ---------------------------------------------------------------------------
-
-/// The folders that the index keeps as one excluded entry and does not descend.
-///
-/// A list item with no `\` and no `:` is a folder name: it matches a folder of
-/// that name anywhere. Any other item is an absolute path: it matches exactly
-/// that folder. Compare is in lowercase. `<home>` in an item stands for
-/// `USERPROFILE`.
-#[derive(Clone, Debug, Default)]
-pub struct Exclusions {
-    names: HashSet<String>,
-    paths: HashSet<String>,
-}
-
-impl Exclusions {
-    /// Builds the matcher from a list. `<home>` comes from `USERPROFILE`.
-    pub fn new<S: AsRef<str>>(entries: &[S]) -> Self {
-        let home = std::env::var("USERPROFILE").ok();
-        Self::with_home(entries, home.as_deref())
-    }
-
-    /// Like `new`, with the home folder given. An item that uses `<home>` is
-    /// dropped when `home` is `None`.
-    pub fn with_home<S: AsRef<str>>(entries: &[S], home: Option<&str>) -> Self {
-        let home = home.map(normalize_item).filter(|home| !home.is_empty());
-        let mut result = Self::default();
-        for entry in entries {
-            let entry = entry.as_ref();
-            let lowered = entry.to_lowercase();
-            let item = if lowered.contains("<home>") {
-                let Some(home) = &home else { continue };
-                normalize_item(&lowered.replace("<home>", home))
-            } else {
-                normalize_item(&lowered)
-            };
-            if item.is_empty() {
-                continue;
-            }
-            if item.contains('\\') || item.contains(':') {
-                result.paths.insert(item);
-            } else {
-                result.names.insert(item);
-            }
-        }
-        result
-    }
-
-    /// Default exclusions: OS internals, VCS metadata, browser caches, and
-    /// package/build caches that bloat index size and churn without holding
-    /// user documents or installed apps.
-    pub fn default_entries(app_data_dir: &Path) -> Vec<String> {
-        let mut list: Vec<String> = [
-            "$recycle.bin",
-            "system volume information",
-            "node_modules",
-            ".git",
-            ".hg",
-            ".svn",
-            "__pycache__",
-            ".venv",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".gradle",
-            ".next",
-            ".nuxt",
-            ".turbo",
-            ".svelte-kit",
-            ".parcel-cache",
-            ".angular",
-            ".pnpm-store",
-            r"<home>\.cargo\registry",
-            r"<home>\.cargo\git",
-            r"<home>\.rustup\toolchains",
-            r"<home>\.nuget\packages",
-            r"<home>\.npm",
-            r"<home>\.bun\install\cache",
-            r"<home>\.cache",
-            r"<home>\.m2\repository",
-            r"<home>\go\pkg\mod",
-            r"<home>\appdata\local\temp",
-            r"<home>\appdata\local\packages",
-            r"<home>\appdata\local\npm-cache",
-            r"<home>\appdata\local\pip",
-            r"<home>\appdata\local\uv\cache",
-            r"<home>\appdata\local\pnpm\store",
-            r"<home>\appdata\local\yarn",
-            r"<home>\appdata\local\nuget",
-            r"<home>\appdata\local\google\chrome\user data",
-            r"<home>\appdata\local\microsoft\edge\user data",
-            r"<home>\appdata\local\bravesoftware\brave-browser\user data",
-            r"<home>\appdata\local\mozilla\firefox\profiles",
-            r"<home>\appdata\local\crashdumps",
-            r"<home>\appdata\local\d3dscache",
-            r"<home>\appdata\local\nvidia",
-            r"<home>\appdata\local\amd",
-            r"<home>\appdata\roaming\npm-cache",
-            r"<home>\appdata\roaming\code\cache",
-            r"<home>\appdata\roaming\code\cacheddata",
-            r"<home>\appdata\roaming\code\cachedextensionvsixs",
-            r"c:\windows\winsxs",
-            r"c:\windows\installer",
-            r"c:\windows\servicing",
-            r"c:\windows\softwaredistribution",
-            r"c:\windows\assembly",
-            r"c:\windows\system32\driverstore",
-            r"c:\windows\syswow64\driverstore",
-            r"c:\windows\system32\catroot2",
-            r"c:\windows\logs",
-            r"c:\windows\temp",
-            r"c:\windows\prefetch",
-            r"c:\programdata\package cache",
-            r"c:\programdata\microsoft\windows\containers",
-            r"c:\programdata\microsoft\windows defender",
-            r"c:\programdata\microsoft\search",
-        ]
-        .iter()
-        .map(|item| item.to_string())
-        .collect();
-        list.push(app_data_dir.to_string_lossy().into_owned());
-        list
-    }
-
-    /// The default list of the catalog v2 spec.
-    pub fn default_list(app_data_dir: &Path) -> Self {
-        Self::new(&Self::default_entries(app_data_dir))
-    }
-
-    /// True when the folder is on the list. `lower_path` is the full path of
-    /// the folder in lowercase, with no trailing separator.
-    pub fn is_excluded(&self, lower_path: &str, lower_name: &str) -> bool {
-        self.names.contains(lower_name) || self.paths.contains(lower_path)
-    }
-}
-
-/// Lowercase item: `/` becomes `\`, no `\\?\` prefix, no trailing separator.
-fn normalize_item(text: &str) -> String {
-    let text = text.trim().to_lowercase().replace('/', "\\");
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    text.trim_end_matches('\\').to_string()
-}
+pub use super::exclusions::Exclusions;
 
 // ---------------------------------------------------------------------------
 // Walk
@@ -206,21 +66,19 @@ pub struct WalkStats {
 /// Threads of a background walk (`walk_volume`).
 pub const WALK_THREADS: usize = 3;
 
-/// Thread count for a cold first-time index build (balanced for NVMe + NTFS
-/// metadata concurrency without starving interactive UI).
+/// Threads of the first build of an index. More of them only wait for each
+/// other in the file system: 12 threads take 1.7 times the CPU cycles of 6, for
+/// the same time (generated tree, 1,265 folders).
 pub fn first_build_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(4, 12)
+    std::thread::available_parallelism().map_or(4, |cores| cores.get() / 2).clamp(2, 6)
 }
 
 /// Configuration for a volume walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkOptions {
     pub threads: usize,
-    /// When `true`, workers run at below-normal priority with Windows EcoQoS.
-    /// Cold first-time builds disable throttling so the first index finishes fast.
+    /// When `true`, workers also run under Windows EcoQoS (at the speed that
+    /// saves power). The first build of an index does not: a person waits for it.
     pub background_throttle: bool,
     pub synthetic: bool,
 }
@@ -308,7 +166,7 @@ pub fn walk_volume_options(
     let (sender, receiver) = sync_channel::<Vec<FsNode>>(32);
     std::thread::scope(|scope| {
         let walker = scope.spawn(move || {
-            walk_volume_to_sender(root, exclusions, cancel, options, sender, None)
+            walk_volume_to_sender(root, exclusions, cancel, options, sender, None, &AtomicU64::new(0))
         });
         for batch in receiver {
             for node in batch {
@@ -321,6 +179,11 @@ pub fn walk_volume_options(
 
 /// The record number of a folder (for a volume root on NTFS: 5).
 pub fn root_record(root: &Path) -> Result<u64, String> {
+    folder_id(root).map(|id| split_frn(id).0)
+}
+
+/// The file id of a folder: its record number and its sequence number.
+pub(super) fn folder_id(root: &Path) -> Result<u64, String> {
     let wide = wide(&win32_long_path(&display_root(root)));
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     let handle = unsafe {
@@ -348,14 +211,37 @@ pub fn root_record(root: &Path) -> Result<u64, String> {
     // SAFETY: `handle` was opened above and is closed once.
     let _ = unsafe { CloseHandle(handle) };
     result.map_err(|error| format!("read the file id of {}: {error}", root.display()))?;
-    let id = u64::from_le_bytes(info.FileId.Identifier[..8].try_into().unwrap());
-    Ok(id & RECORD_MASK)
+    Ok(u64::from_le_bytes(info.FileId.Identifier[..8].try_into().unwrap()))
 }
 
-/// A folder to list: its display path (no trailing separator) and its record.
+/// A folder to list.
 struct WorkItem {
+    /// Its display path, with no separator at the end.
     path: String,
     record: u64,
+    /// What its own node needs. The root of a walk of a volume has no node.
+    own: Option<OwnNode>,
+}
+
+struct OwnNode {
+    seq: u16,
+    parent_record: u64,
+    /// Where the name starts in the path.
+    name_at: usize,
+}
+
+impl WorkItem {
+    fn node(&self, excluded: bool) -> Option<FsNode> {
+        self.own.as_ref().map(|own| FsNode {
+            record: self.record,
+            seq: own.seq,
+            parent_record: own.parent_record,
+            name: self.path[own.name_at..].to_string(),
+            is_dir: true,
+            excluded,
+            link: false,
+        })
+    }
 }
 
 struct Queue {
@@ -369,7 +255,6 @@ struct Queue {
 struct Ctx<'a> {
     exclusions: &'a Exclusions,
     cancel: &'a AtomicBool,
-    mode: IdMode,
     background_throttle: bool,
     progress: Option<&'a AtomicU64>,
     queue: Mutex<Queue>,
@@ -379,17 +264,48 @@ struct Ctx<'a> {
     /// Set on cancel, on a fatal error, or when the consumer is gone.
     stop: AtomicBool,
     fatal: Mutex<Option<String>>,
-    /// Next synthetic record number.
-    next_synthetic: AtomicU64,
+    /// For a volume that gives no file ids.
+    synthetic: Option<Synthetic<'a>>,
     entries: AtomicU64,
     folders: AtomicU64,
     denied: AtomicU64,
+}
+
+/// What a walk without file ids keeps instead.
+struct Synthetic<'a> {
+    /// The next record number.
+    next: AtomicU64,
+    digest: &'a AtomicU64,
+}
+
+impl Synthetic<'_> {
+    /// Adds the entries of a folder to the digest, and gives the first of their
+    /// record numbers. The sum does not depend on the order of the folders.
+    fn take(&self, folder: &str, entries: &[RawEntry]) -> u64 {
+        let hash = |start: u64, bytes: &[u8]| {
+            bytes.iter().fold(start, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+        };
+        let folder = hash(0xcbf2_9ce4_8422_2325, folder.as_bytes());
+        let sum = entries.iter().fold(0u64, |sum, entry| {
+            let kind = entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let entry = hash(hash(folder, entry.name.as_bytes()), &[0xff, u8::from(kind), u8::from(entry.excluded)]);
+            sum.wrapping_add(entry)
+        });
+        self.digest.fetch_add(sum, Ordering::Relaxed);
+        self.next.fetch_add(entries.len() as u64, Ordering::Relaxed)
+    }
 }
 
 impl Ctx<'_> {
     fn halt(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.wake.notify_all();
+    }
+
+    /// Ends the walk with this error, or with the one that came before it.
+    fn fail(&self, message: String) {
+        self.fatal.lock().unwrap().get_or_insert(message);
+        self.halt();
     }
 
     fn should_stop(&self) -> bool {
@@ -399,6 +315,8 @@ impl Ctx<'_> {
 
 /// Walks `root`, sending worker batches directly into `sender` (one channel,
 /// zero re-batching). Updates `progress` once per flushed batch when provided.
+/// A synthetic walk adds to `digest` a number that says which names it found
+/// where: two walks with the same digest found the same tree.
 pub fn walk_volume_to_sender(
     root: &Path,
     exclusions: &Exclusions,
@@ -406,6 +324,7 @@ pub fn walk_volume_to_sender(
     options: WalkOptions,
     sender: SyncSender<Vec<FsNode>>,
     progress: Option<&AtomicU64>,
+    digest: &AtomicU64,
 ) -> Result<WalkStats, String> {
     let started = Instant::now();
     let mode = if options.synthetic { IdMode::Synthetic } else { IdMode::Frn };
@@ -417,7 +336,6 @@ pub fn walk_volume_to_sender(
     let ctx = Ctx {
         exclusions,
         cancel,
-        mode,
         background_throttle: options.background_throttle,
         progress,
         queue: Mutex::new(Queue { items: Vec::new(), active: 0, waiters: 0 }),
@@ -425,13 +343,13 @@ pub fn walk_volume_to_sender(
         idle_workers: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         fatal: Mutex::new(None),
-        next_synthetic: AtomicU64::new(1),
+        synthetic: options.synthetic.then(|| Synthetic { next: AtomicU64::new(1), digest }),
         entries: AtomicU64::new(0),
         folders: AtomicU64::new(0),
         denied: AtomicU64::new(0),
     };
 
-    ctx.queue.lock().unwrap().items.push(WorkItem { path, record });
+    ctx.queue.lock().unwrap().items.push(WorkItem { path, record, own: None });
     std::thread::scope(|scope| {
         for _ in 0..options.threads.max(1) {
             let sender = sender.clone();
@@ -462,19 +380,20 @@ struct WorkerScratch {
     utf16_units: Vec<u16>,
     lower_path: String,
     lower_name: String,
-    lower_child: String,
+    /// The file id of the listed folder itself. 0 when the listing has none.
+    own_id: u64,
 }
 
 impl WorkerScratch {
-    fn new() -> Self {
+    fn new(buffer_bytes: usize) -> Self {
         Self {
-            buffer: vec![0u64; READ_BUFFER_BYTES / 8],
+            buffer: vec![0u64; buffer_bytes / 8],
             raw_entries: Vec::with_capacity(256),
             wide_path: Vec::with_capacity(260),
             utf16_units: Vec::with_capacity(260),
             lower_path: String::with_capacity(260),
             lower_name: String::with_capacity(128),
-            lower_child: String::with_capacity(260),
+            own_id: 0,
         }
     }
 }
@@ -483,8 +402,8 @@ impl WorkerScratch {
 /// contention and keeping parent/child nodes ordered in each batch), spilling
 /// shallowest folders to the shared queue whenever another worker is idle.
 fn worker(ctx: &Ctx<'_>, sender: SyncSender<Vec<FsNode>>) {
-    let _priority = ctx.background_throttle.then(BackgroundGuard::new);
-    let mut scratch = WorkerScratch::new();
+    let _priority = BackgroundGuard::new(ctx.background_throttle);
+    let mut scratch = WorkerScratch::new(READ_BUFFER_BYTES);
     let mut pending: Vec<FsNode> = Vec::with_capacity(SEND_BATCH);
     let mut local: Vec<WorkItem> = Vec::with_capacity(64);
     let mut busy = false;
@@ -603,7 +522,7 @@ fn write_lowercase(input: &str, out: &mut String) {
     }
 }
 
-/// Lists one folder. Pushes its nodes to `pending` and appends its subfolders to `children`.
+/// Lists one folder for a worker, and counts what happened.
 fn process_folder(
     ctx: &Ctx<'_>,
     item: &WorkItem,
@@ -611,79 +530,217 @@ fn process_folder(
     pending: &mut Vec<FsNode>,
     children: &mut Vec<WorkItem>,
 ) {
-    let complete = match list_folder(&item.path, ctx.mode, scratch) {
-        FolderRead::Listed { complete } => complete,
+    match visit(item, ctx.exclusions, ctx.synthetic.as_ref(), scratch, pending, children) {
+        FolderRead::Listed { complete } => {
+            ctx.folders.fetch_add(1, Ordering::Relaxed);
+            if !complete {
+                ctx.denied.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // The volume went away or is locked: an empty index would be wrong.
+        FolderRead::Gone | FolderRead::Denied if item.own.is_none() => {
+            ctx.fail(format!("{}: cannot read the folder", item.path));
+        }
         // Removed since its parent was listed.
-        FolderRead::Gone => return,
+        FolderRead::Gone => {}
         FolderRead::Denied => {
             ctx.denied.fetch_add(1, Ordering::Relaxed);
-            return;
         }
         FolderRead::Unsupported => {
-            let mut fatal = ctx.fatal.lock().unwrap();
-            if fatal.is_none() {
-                *fatal = Some(format!(
-                    "{}: the volume does not give file ids; use the synthetic walk",
-                    item.path
-                ));
-            }
-            drop(fatal);
-            ctx.halt();
-            return;
+            ctx.fail(format!("{}: the volume does not give file ids; use the synthetic walk", item.path));
         }
-    };
-    ctx.folders.fetch_add(1, Ordering::Relaxed);
-    if !complete {
-        ctx.denied.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Lists one folder. Its own node goes to `nodes`, then the entries that the
+/// walk does not enter. The folders to enter go to `children`: each sends its
+/// own node when its turn comes. `synthetic` gives the record numbers of a
+/// volume that has none.
+fn visit(
+    item: &WorkItem,
+    exclusions: &Exclusions,
+    synthetic: Option<&Synthetic<'_>>,
+    scratch: &mut WorkerScratch,
+    nodes: &mut Vec<FsNode>,
+    children: &mut Vec<WorkItem>,
+) -> FolderRead {
+    let mode = if synthetic.is_some() { IdMode::Synthetic } else { IdMode::Frn };
+    let read = list_folder(&item.path, mode, usize::MAX, scratch);
+    match read {
+        FolderRead::Gone | FolderRead::Unsupported => return read,
+        FolderRead::Denied => {
+            nodes.extend(item.node(false));
+            return read;
+        }
+        FolderRead::Listed { .. } => {}
+    }
+    scratch.lower_path.clear();
+    if item.own.is_some()
+        && scratch.raw_entries.iter().any(|entry| entry.name.eq_ignore_ascii_case(CACHE_TAG_FILE))
+    {
+        write_lowercase(&item.path, &mut scratch.lower_path);
+        let folder = Folder {
+            path: &scratch.lower_path,
+            name: scratch.lower_path.rsplit('\\').next().unwrap_or_default(),
+            has_neighbor: &|_| false,
+        };
+        if exclusions.takes_tagged(&folder) && is_cache_tag(&Path::new(&item.path).join(CACHE_TAG_FILE)) {
+            nodes.extend(item.node(true));
+            return read;
+        }
+    }
+    nodes.extend(item.node(false));
+
+    // First the rules, while every neighbor is still in the list.
+    for index in 0..scratch.raw_entries.len() {
+        if scratch.raw_entries[index].attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            continue;
+        }
+        write_lowercase(&scratch.raw_entries[index].name, &mut scratch.lower_name);
+        if !exclusions.has_rule_for(&scratch.lower_name) {
+            continue;
+        }
+        if scratch.lower_path.is_empty() {
+            write_lowercase(&item.path, &mut scratch.lower_path);
+        }
+        let parent_length = scratch.lower_path.len();
+        scratch.lower_path.push('\\');
+        scratch.lower_path.push_str(&scratch.lower_name);
+        let entries = &scratch.raw_entries;
+        let excluded = exclusions.is_excluded(&Folder {
+            path: &scratch.lower_path,
+            name: &scratch.lower_name,
+            has_neighbor: &|wanted| entries.iter().any(|entry| is_neighbor(wanted, &entry.name)),
+        });
+        scratch.lower_path.truncate(parent_length);
+        scratch.raw_entries[index].excluded = excluded;
     }
 
-    let synthetic_base = match ctx.mode {
-        IdMode::Synthetic => ctx
-            .next_synthetic
-            .fetch_add(scratch.raw_entries.len() as u64, Ordering::Relaxed),
-        IdMode::Frn => 0,
-    };
-    let mut lower_path_ready = false;
+    let first_number = synthetic.map(|synthetic| synthetic.take(&item.path, &scratch.raw_entries));
     for (index, entry) in scratch.raw_entries.drain(..).enumerate() {
-        let (record, seq) = match ctx.mode {
-            IdMode::Frn => split_frn(entry.id),
-            IdMode::Synthetic => (synthetic_base + index as u64, 0),
+        let (record, seq) = match first_number {
+            Some(first) => (first + index as u64, 0),
+            None => split_frn(entry.id),
         };
         let is_dir = entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-        let mut excluded = false;
-        let mut link = false;
-        if is_dir {
-            if !lower_path_ready {
-                write_lowercase(&item.path, &mut scratch.lower_path);
-                lower_path_ready = true;
-            }
-            write_lowercase(&entry.name, &mut scratch.lower_name);
-            scratch.lower_child.clear();
-            scratch.lower_child.reserve(scratch.lower_path.len() + 1 + scratch.lower_name.len());
-            scratch.lower_child.push_str(&scratch.lower_path);
-            scratch.lower_child.push('\\');
-            scratch.lower_child.push_str(&scratch.lower_name);
-            excluded = ctx
-                .exclusions
-                .is_excluded(&scratch.lower_child, &scratch.lower_name);
-            link = is_link_folder(entry.attributes, entry.reparse_tag);
-            if !excluded && !link {
-                let mut child_path = String::with_capacity(item.path.len() + 1 + entry.name.len());
-                child_path.push_str(&item.path);
-                child_path.push('\\');
-                child_path.push_str(&entry.name);
-                children.push(WorkItem { path: child_path, record });
-            }
+        let link = is_dir && is_link_folder(entry.attributes, entry.reparse_tag);
+        if is_dir && !link && !entry.excluded {
+            let name_at = item.path.len() + 1;
+            let mut path = String::with_capacity(name_at + entry.name.len());
+            path.push_str(&item.path);
+            path.push('\\');
+            path.push_str(&entry.name);
+            let own = Some(OwnNode { seq, parent_record: item.record, name_at });
+            children.push(WorkItem { path, record, own });
+            continue;
         }
-        pending.push(FsNode {
+        nodes.push(FsNode {
             record,
             seq,
             parent_record: item.record,
             name: entry.name,
             is_dir,
-            excluded,
+            excluded: entry.excluded,
             link,
         });
+    }
+    read
+}
+
+/// Bytes of the listing buffer that a `FolderReader` keeps.
+const READER_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Folders that a `FolderReader` lists before it goes to background mode: for
+/// a small walk the switch costs more than the walk.
+const FOREGROUND_FOLDERS: usize = 32;
+
+/// Reads folders on the calling thread. The journal reader keeps one: a build
+/// or a download makes thousands of new folders, and most hold a few entries.
+pub struct FolderReader {
+    scratch: WorkerScratch,
+    work: Vec<WorkItem>,
+}
+
+impl Default for FolderReader {
+    fn default() -> Self {
+        Self { scratch: WorkerScratch::new(READER_BUFFER_BYTES), work: Vec::new() }
+    }
+}
+
+impl FolderReader {
+    /// Appends the folder and everything below it to `nodes`, each folder before
+    /// its contents. `folder` is its node, `path` its place. When the folder
+    /// is a tagged cache, its node says so and nothing follows. When another
+    /// folder is at `path` now, or none, nothing is added. False when `cancel`
+    /// is set: `nodes` is then not complete.
+    pub fn walk(
+        &mut self,
+        path: &str,
+        folder: &FsNode,
+        exclusions: &Exclusions,
+        cancel: &AtomicBool,
+        nodes: &mut Vec<FsNode>,
+    ) -> bool {
+        self.work.clear();
+        self.work.push(WorkItem {
+            path: path.to_string(),
+            record: folder.record,
+            own: Some(OwnNode {
+                seq: folder.seq,
+                parent_record: folder.parent_record,
+                name_at: path.rfind('\\').map_or(0, |at| at + 1),
+            }),
+        });
+        let first = nodes.len();
+        let mut folders = 0;
+        let mut _background = None;
+        while let Some(item) = self.work.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            visit(&item, exclusions, None, &mut self.scratch, nodes, &mut self.work);
+            let own_id = self.scratch.own_id;
+            if folders == 0 && own_id != 0 && split_frn(own_id) != (folder.record, folder.seq) {
+                nodes.truncate(first);
+                return true;
+            }
+            folders += 1;
+            if folders == FOREGROUND_FOLDERS {
+                _background = Some(BackgroundGuard::new(true));
+            }
+        }
+        true
+    }
+
+    /// The entries of one folder as nodes, with no look at the exclusions. A
+    /// large folder is not read to the end: about `limit` entries are enough.
+    /// Nothing when the folder at `path` is not `folder_record`.
+    pub fn list(&mut self, path: &str, folder_record: u64, limit: usize) -> Vec<FsNode> {
+        if !matches!(list_folder(path, IdMode::Frn, limit, &mut self.scratch), FolderRead::Listed { .. }) {
+            return Vec::new();
+        }
+        // The listing of a volume root does not name the root itself.
+        let own = match self.scratch.own_id {
+            0 => root_record(Path::new(path)).unwrap_or_default(),
+            id => split_frn(id).0,
+        };
+        if own != folder_record {
+            return Vec::new();
+        }
+        let node = |entry: RawEntry| {
+            let (record, seq) = split_frn(entry.id);
+            let is_dir = entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            FsNode {
+                record,
+                seq,
+                parent_record: folder_record,
+                name: entry.name,
+                is_dir,
+                excluded: false,
+                link: is_dir && is_link_folder(entry.attributes, entry.reparse_tag),
+            }
+        };
+        self.scratch.raw_entries.drain(..).map(node).collect()
     }
 }
 
@@ -715,8 +772,11 @@ struct RawEntry {
     reparse_tag: u32,
     /// Low 64 bits of the file id. 0 when the listing has no ids.
     id: u64,
+    /// Set after the listing: a rule leaves this folder out.
+    excluded: bool,
 }
 
+#[derive(Clone, Copy)]
 enum FolderRead {
     Listed { complete: bool },
     /// The folder does not exist (any more).
@@ -781,8 +841,7 @@ fn parse_buffer(
     entries: &mut Vec<RawEntry>,
     repeats: &mut u32,
 ) -> ParseEnd {
-    let mut scratch = Vec::new();
-    parse_buffer_with_scratch(bytes, layout, entries, repeats, &mut scratch)
+    parse_buffer_with_scratch(bytes, layout, entries, repeats, &mut Vec::new(), &mut 0)
 }
 
 /// Reads the entries of one filled buffer. `repeats` counts the entries that
@@ -797,6 +856,7 @@ fn parse_buffer_with_scratch(
     entries: &mut Vec<RawEntry>,
     repeats: &mut u32,
     utf16_scratch: &mut Vec<u16>,
+    own_id: &mut u64,
 ) -> ParseEnd {
     let mut offset = 0usize;
     loop {
@@ -815,8 +875,12 @@ fn parse_buffer_with_scratch(
             return ParseEnd::Stopped;
         }
         let raw_name = &bytes[header_end..header_end + name_bytes];
-        let is_dot = raw_name == [b'.', 0] || raw_name == [b'.', 0, b'.', 0];
-        if !is_dot {
+        let is_self = raw_name == [b'.', 0];
+        let is_parent = raw_name == [b'.', 0, b'.', 0];
+        if is_self {
+            *own_id = layout.id.map_or(0, |at| read_u64(record, at));
+        }
+        if !is_self && !is_parent {
             let name = decode_utf16le_name(raw_name, utf16_scratch);
             if entries.last().is_some_and(|last| last.name == name) {
                 *repeats += 1;
@@ -830,6 +894,7 @@ fn parse_buffer_with_scratch(
                     attributes,
                     reparse_tag: read_u32(record, layout.tag),
                     id: layout.id.map_or(0, |at| read_u64(record, at)),
+                    excluded: false,
                 });
             }
         }
@@ -879,8 +944,9 @@ fn encode_win32_long_path(dir: &str, out: &mut Vec<u16>) {
     out.push(0);
 }
 
-/// Lists `path` into `scratch.raw_entries`, reusing worker buffers across folders.
-fn list_folder(path: &str, mode: IdMode, scratch: &mut WorkerScratch) -> FolderRead {
+/// Lists `path` into `scratch.raw_entries`, reusing worker buffers across
+/// folders. It stops after the read that brings `limit` entries.
+fn list_folder(path: &str, mode: IdMode, limit: usize, scratch: &mut WorkerScratch) -> FolderRead {
     encode_win32_long_path(path, &mut scratch.wide_path);
     // SAFETY: `scratch.wide_path` is NUL-terminated and outlives the call.
     let handle = unsafe {
@@ -912,6 +978,7 @@ fn list_folder(path: &str, mode: IdMode, scratch: &mut WorkerScratch) -> FolderR
         IdMode::Synthetic => (FileFullDirectoryInfo, &LAYOUT_FULL),
     };
     scratch.raw_entries.clear();
+    scratch.own_id = 0;
     let mut complete = true;
     let mut repeats = 0u32;
     let mut first_read = true;
@@ -950,7 +1017,9 @@ fn list_folder(path: &str, mode: IdMode, scratch: &mut WorkerScratch) -> FolderR
             &mut scratch.raw_entries,
             &mut repeats,
             &mut scratch.utf16_units,
+            &mut scratch.own_id,
         ) == ParseEnd::Stopped
+            || scratch.raw_entries.len() >= limit
         {
             complete = false;
             break;
@@ -996,19 +1065,26 @@ fn win32_long_path(dir: &str) -> String {
     }
 }
 
-/// File enumeration is background work. For its duration a thread runs at
-/// below-normal priority and under Windows power throttling (EcoQoS): the
-/// scheduler then runs the walk at efficiency speed. Priority alone only
-/// yields CPU time; it never lowers the power cost of the time it gets.
-struct BackgroundGuard;
+/// File enumeration is background work. For its duration a thread runs in
+/// Windows background mode: its disk reads wait for the reads of other programs,
+/// and it gets the CPU time that nothing else wants. On a quiet PC that costs no
+/// time. With `efficient` it also runs under power throttling (EcoQoS): the
+/// scheduler then uses the speed and the cores that save power.
+struct BackgroundGuard {
+    efficient: bool,
+}
 
 impl BackgroundGuard {
-    fn new() -> Self {
-        Self::apply(THREAD_PRIORITY_BELOW_NORMAL, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
-        Self
+    fn new(efficient: bool) -> Self {
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        if efficient {
+            Self::throttle(THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+        }
+        Self { efficient }
     }
 
-    fn apply(priority: windows::Win32::System::Threading::THREAD_PRIORITY, state_mask: u32) {
+    fn throttle(state_mask: u32) {
         let state = THREAD_POWER_THROTTLING_STATE {
             Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -1016,21 +1092,24 @@ impl BackgroundGuard {
         };
         // SAFETY: the pseudo handle of the current thread is always valid, and
         // `state` is a plain struct that outlives the call.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), priority);
-            let _ = SetThreadInformation(
+        let _ = unsafe {
+            SetThreadInformation(
                 GetCurrentThread(),
                 ThreadPowerThrottling,
                 (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
                 std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
+            )
+        };
     }
 }
 
 impl Drop for BackgroundGuard {
     fn drop(&mut self) {
-        Self::apply(THREAD_PRIORITY_NORMAL, 0);
+        if self.efficient {
+            Self::throttle(0);
+        }
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
     }
 }
 
@@ -1039,62 +1118,12 @@ mod tests {
     use super::super::store::make_frn;
     use super::*;
 
-    fn lowered(entries: &[&str], home: Option<&str>) -> Exclusions {
-        Exclusions::with_home(entries, home)
-    }
-
     #[test]
     fn frn_splits_into_record_and_sequence() {
         let frn = 0x0003_0000_0000_1234u64;
         assert_eq!(split_frn(frn), (0x1234, 3));
         assert_eq!(make_frn(0x1234, 3), frn);
-        assert_eq!(split_frn(make_frn(RECORD_MASK, u16::MAX)), (RECORD_MASK, u16::MAX));
-    }
-
-    #[test]
-    fn a_name_matches_anywhere_in_lowercase() {
-        let list = lowered(&["Node_Modules", ".GIT"], None);
-        assert!(list.is_excluded(r"c:\a\b\node_modules", "node_modules"));
-        assert!(list.is_excluded(r"d:\x\.git", ".git"));
-        assert!(!list.is_excluded(r"c:\a\node_modules2", "node_modules2"));
-    }
-
-    #[test]
-    fn a_path_matches_exactly_that_folder() {
-        let list = lowered(&[r"C:\Windows\WinSxS", "d:/data/cache/"], None);
-        assert!(list.is_excluded(r"c:\windows\winsxs", "winsxs"));
-        assert!(list.is_excluded(r"d:\data\cache", "cache"));
-        // A folder of the same name elsewhere, and a child of the folder, do not match.
-        assert!(!list.is_excluded(r"c:\other\winsxs", "winsxs"));
-        assert!(!list.is_excluded(r"c:\windows\winsxs\amd64", "amd64"));
-    }
-
-    #[test]
-    fn home_expands_and_is_dropped_without_a_home() {
-        let list = lowered(&[r"<home>\.Cargo\registry"], Some(r"C:\Users\Hi\"));
-        assert!(list.is_excluded(r"c:\users\hi\.cargo\registry", "registry"));
-        assert!(!list.is_excluded(r"c:\users\you\.cargo\registry", "registry"));
-        let none = lowered(&[r"<home>\.cargo\registry"], None);
-        assert!(!none.is_excluded(r"c:\users\hi\.cargo\registry", "registry"));
-    }
-
-    #[test]
-    fn an_extended_prefix_and_empty_items_are_ignored() {
-        let list = lowered(&[r"\\?\C:\Data\Skip", "  ", ""], None);
-        assert!(list.is_excluded(r"c:\data\skip", "skip"));
-        assert!(!list.is_excluded("", ""));
-    }
-
-    #[test]
-    fn the_default_list_has_the_spec_items() {
-        let list = Exclusions::default_list(Path::new(r"C:\Users\Hi\AppData\Roaming\app.prism.launcher"));
-        for name in ["$recycle.bin", "system volume information", "node_modules", ".git", "__pycache__", ".gradle"] {
-            assert!(list.is_excluded("x", name), "{name}");
-        }
-        assert!(list.is_excluded(r"c:\windows\winsxs", "winsxs"));
-        assert!(list.is_excluded(r"c:\windows\installer", "installer"));
-        assert!(list.is_excluded(r"c:\programdata\microsoft\windows\containers", "containers"));
-        assert!(list.is_excluded(r"c:\users\hi\appdata\roaming\app.prism.launcher", "app.prism.launcher"));
+        assert_eq!(split_frn(make_frn(super::super::store::RECORD_MASK, u16::MAX)), (super::super::store::RECORD_MASK, u16::MAX));
     }
 
     #[test]
@@ -1197,5 +1226,200 @@ mod tests {
         let mut entries = Vec::new();
         let mut repeats = 0;
         assert_eq!(parse_buffer(&buffer, &LAYOUT_EXTD, &mut entries, &mut repeats), ParseEnd::Stopped);
+    }
+
+    // --- real folders below target/tmp ---
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+    /// Makes files (a name that ends with `\` is a folder) in a fresh folder.
+    fn tree(label: &str, entries: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/prism-walk-test-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::path::PathBuf::from(display_root(&root.canonicalize().unwrap()));
+        for (name, text) in entries {
+            let path = root.join(name);
+            if name.ends_with('\\') {
+                std::fs::create_dir_all(path).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+        root
+    }
+
+    fn project() -> std::path::PathBuf {
+        tree(
+            "project",
+            &[
+                (r"app\Cargo.toml", ""),
+                (r"app\src\main.rs", ""),
+                (r"app\target\debug\app.exe", ""),
+                (r"notes\target\plan.txt", ""),
+                (r"tool\CACHEDIR.TAG", TAG),
+                (r"tool\blob\x.bin", ""),
+                (r"notes\CACHEDIR.TAG", "how these files work, in more than forty letters"),
+                (r"web\node_modules\pkg\index.js", ""),
+                (r"web\page.html", ""),
+                (r"empty\", ""),
+            ],
+        )
+    }
+
+    fn project_rules() -> Exclusions {
+        Exclusions::with_home(&["node_modules", "<cachedir.tag>", "target <beside> cargo.toml"], None)
+    }
+
+    /// The nodes as sorted paths below the root. `!` marks an excluded folder.
+    fn paths(root_record: u64, nodes: &[FsNode]) -> Vec<String> {
+        let by_record: std::collections::HashMap<u64, &FsNode> =
+            nodes.iter().map(|node| (node.record, node)).collect();
+        assert_eq!(by_record.len(), nodes.len(), "each entry is sent once");
+        let mut paths: Vec<String> = nodes
+            .iter()
+            .map(|node| {
+                let mut path = node.name.clone();
+                let mut above = node.parent_record;
+                while above != root_record {
+                    let parent = by_record[&above];
+                    assert!(!parent.excluded, "{path} is in an excluded folder");
+                    path = format!("{}\\{path}", parent.name);
+                    above = parent.parent_record;
+                }
+                if node.excluded { format!("{path}!") } else { path }
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    const PROJECT: [&str; 14] = [
+        "app",
+        r"app\Cargo.toml",
+        r"app\src",
+        r"app\src\main.rs",
+        r"app\target!",
+        "empty",
+        "notes",
+        r"notes\CACHEDIR.TAG",
+        r"notes\target",
+        r"notes\target\plan.txt",
+        "tool!",
+        "web",
+        r"web\node_modules!",
+        r"web\page.html",
+    ];
+
+    fn walk_all(root: &Path, synthetic: bool, threads: usize) -> (Vec<FsNode>, u64) {
+        let (digest, cancel) = (AtomicU64::new(0), AtomicBool::new(false));
+        let options = WalkOptions { threads, background_throttle: false, synthetic };
+        let (sender, receiver) = sync_channel(1024);
+        walk_volume_to_sender(root, &project_rules(), &cancel, options, sender, None, &digest).expect("walk");
+        (receiver.into_iter().flatten().collect(), digest.into_inner())
+    }
+
+    #[test]
+    fn a_walk_enters_no_excluded_folder_and_names_each_once() {
+        let root = project();
+        for threads in [1, 4] {
+            let (nodes, _) = walk_all(&root, false, threads);
+            assert_eq!(paths(root_record(&root).unwrap(), &nodes), PROJECT);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_walk_of_a_cargo_project_finds_the_program() {
+        let cargo_tag = format!("{TAG}# This file is a cache directory tag created by cargo.\n");
+        let root = tree(
+            "cargo",
+            &[
+                (r"app\Cargo.toml", ""),
+                (r"app\target\CACHEDIR.TAG", &cargo_tag),
+                (r"app\target\release\.cargo-lock", ""),
+                (r"app\target\release\deps\app-1a2b.o", ""),
+                (r"app\target\release\build\serde\5041\out\gen.rs", ""),
+                (r"app\target\release\app.exe", ""),
+                (r"home\registry\CACHEDIR.TAG", &cargo_tag),
+                (r"home\registry\src\serde\lib.rs", ""),
+            ],
+        );
+        let (rules, cancel, mut nodes) =
+            (Exclusions::default_list(Path::new(r"C:\data")), AtomicBool::new(false), Vec::new());
+        walk_volume_options(&root, &rules, &cancel, WalkOptions::default(), &mut |node| nodes.push(node)).unwrap();
+        assert_eq!(
+            paths(root_record(&root).unwrap(), &nodes),
+            [
+                "app",
+                r"app\Cargo.toml",
+                r"app\target",
+                r"app\target\CACHEDIR.TAG",
+                r"app\target\release",
+                r"app\target\release\.cargo-lock",
+                r"app\target\release\app.exe",
+                r"app\target\release\build!",
+                r"app\target\release\deps!",
+                "home",
+                r"home\registry!",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_digest_of_a_walk_without_ids_tells_a_changed_tree() {
+        let root = tree("digest", &[(r"a\x.txt", ""), (r"b\y.txt", ""), (r"b\c\z.txt", "")]);
+        let (nodes, first) = walk_all(&root, true, 1);
+        assert_eq!(paths(0, &nodes).len(), 6);
+        assert_eq!(walk_all(&root, true, 4).1, first, "the order of the threads does not count");
+        std::fs::write(root.join(r"a\x.txt"), "other bytes").unwrap();
+        assert_eq!(walk_all(&root, true, 1).1, first, "only names count");
+        std::fs::rename(root.join(r"a\x.txt"), root.join(r"b\x.txt")).unwrap();
+        assert_ne!(walk_all(&root, true, 1).1, first, "the same names in other folders");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_reader_walks_and_lists_the_folder_it_is_asked_for() {
+        let root = tree(
+            "reader",
+            &[(r"new\sub\deep.txt", ""), (r"new\top.txt", ""), (r"tagged\CACHEDIR.TAG", TAG), (r"tagged\x", "")],
+        );
+        let (rules, cancel) = (project_rules(), AtomicBool::new(false));
+        let folder = |name: &str| {
+            let (record, seq) = split_frn(folder_id(&root.join(name)).unwrap());
+            let parent_record = root_record(&root).unwrap();
+            FsNode { record, seq, parent_record, name: name.into(), is_dir: true, excluded: false, link: false }
+        };
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut reader = FolderReader::default();
+        let mut nodes = Vec::new();
+        let new = folder("new");
+        assert!(reader.walk(&path("new"), &new, &rules, &cancel, &mut nodes));
+        assert_eq!(nodes[0], new, "the folder comes first");
+        let expected = ["new", r"new\sub", r"new\sub\deep.txt", r"new\top.txt"];
+        assert_eq!(paths(new.parent_record, &nodes), expected);
+
+        nodes.clear();
+        assert!(reader.walk(&path("tagged"), &folder("tagged"), &rules, &cancel, &mut nodes));
+        assert_eq!(nodes, [FsNode { excluded: true, ..folder("tagged") }]);
+
+        // Another folder is at the path now, or none.
+        nodes.clear();
+        assert!(reader.walk(&path("tagged"), &new, &rules, &cancel, &mut nodes));
+        assert!(reader.walk(&path("gone"), &new, &rules, &cancel, &mut nodes));
+        assert!(nodes.is_empty());
+        assert!(reader.list(&path("new"), folder("tagged").record, 10).is_empty());
+        let mut names: Vec<_> =
+            reader.list(&path("new"), new.record, 10).into_iter().map(|node| (node.name, node.is_dir)).collect();
+        names.sort();
+        assert_eq!(names, [("sub".to_string(), true), ("top.txt".to_string(), false)]);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!reader.walk(&path("new"), &new, &rules, &cancel, &mut nodes));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

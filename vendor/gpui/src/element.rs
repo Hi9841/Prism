@@ -32,8 +32,8 @@
 //! your own custom layout algorithm or rendering a code editor.
 
 use crate::{
-    App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ELEMENT_ARENA, ElementId,
-    FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
+    App, Arena, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ELEMENT_ARENA,
+    ElementId, FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder,
 };
 use derive_more::{Deref, DerefMut};
@@ -41,7 +41,7 @@ pub(crate) use smallvec::SmallVec;
 use std::{
     any::{Any, type_name},
     fmt::{self, Debug, Display},
-    mem, panic,
+    panic,
 };
 
 /// Implemented by types that participate in laying out and painting the contents of a window.
@@ -157,12 +157,17 @@ pub trait ParentElement {
     /// Extend this element's children with the given child elements.
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>);
 
+    /// Extend this element's children with one child element.
+    fn add_child(&mut self, child: AnyElement) {
+        self.extend(std::iter::once(child));
+    }
+
     /// Add a single child element to this element.
     fn child(mut self, child: impl IntoElement) -> Self
     where
         Self: Sized,
     {
-        self.extend(std::iter::once(child.into_element().into_any()));
+        self.add_child(child.into_element().into_any());
         self
     }
 
@@ -171,7 +176,9 @@ pub trait ParentElement {
     where
         Self: Sized,
     {
-        self.extend(children.into_iter().map(|child| child.into_any_element()));
+        for child in children {
+            self.add_child(child.into_any_element());
+        }
         self
     }
 }
@@ -308,35 +315,132 @@ trait ElementObject {
 pub struct Drawable<E: Element> {
     /// The drawn element.
     pub element: E,
-    phase: ElementDrawPhase<E::RequestLayoutState, E::PrepaintState>,
+    draw: DrawState,
+    request_layout: Option<E::RequestLayoutState>,
+    prepaint: Option<E::PrepaintState>,
 }
 
-#[derive(Default)]
-enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
-    #[default]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementPhase {
     Start,
-    RequestLayout {
-        layout_id: LayoutId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
-        request_layout: RequestLayoutState,
-    },
-    LayoutComputed {
-        layout_id: LayoutId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
-        available_space: Size<AvailableSpace>,
-        request_layout: RequestLayoutState,
-    },
-    Prepaint {
-        node_id: DispatchNodeId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: RequestLayoutState,
-        prepaint: PrepaintState,
-    },
+    RequestLayout,
+    /// The layout is computed, for this space.
+    LayoutComputed(Size<AvailableSpace>),
+    Prepaint,
     Painted,
+    /// The element runs one of its phases.
+    Busy,
+}
+
+/// The part of a drawn element that does not depend on its type. Its functions do what all elements need before and
+/// after their own phases, so the app has that code once and not for each type of element.
+struct DrawState {
+    phase: ElementPhase,
+    layout_id: Option<LayoutId>,
+    node_id: Option<DispatchNodeId>,
+    /// Boxed: an id has room for 32 parts (about 1 KB), and most elements have none.
+    global_id: Option<Box<GlobalElementId>>,
+    inspector_id: Option<InspectorElementId>,
+    bounds: Bounds<Pixels>,
+}
+
+impl DrawState {
+    fn start_request_layout(
+        &mut self,
+        element_id: Option<ElementId>,
+        _source: Option<&'static panic::Location<'static>>,
+        window: &mut Window,
+    ) {
+        if self.phase != ElementPhase::Start {
+            panic!("must call request_layout only once");
+        }
+        self.phase = ElementPhase::Busy;
+        self.global_id = element_id.map(|element_id| {
+            window.element_id_stack.push(element_id);
+            Box::new(GlobalElementId(window.element_id_stack.clone()))
+        });
+
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        {
+            self.inspector_id = _source.map(|source| {
+                let path = crate::InspectorElementPath {
+                    global_id: GlobalElementId(window.element_id_stack.clone()),
+                    source_location: source,
+                };
+                window.build_inspector_element_id(path)
+            });
+        }
+    }
+
+    fn finish_request_layout(&mut self, layout_id: LayoutId, window: &mut Window) {
+        self.pop_id(window);
+        self.layout_id = Some(layout_id);
+        self.phase = ElementPhase::RequestLayout;
+    }
+
+    fn start_prepaint(&mut self, element_id: Option<ElementId>, window: &mut Window) {
+        let (ElementPhase::RequestLayout | ElementPhase::LayoutComputed(_), Some(layout_id)) =
+            (self.phase, self.layout_id)
+        else {
+            panic!("must call request_layout before prepaint");
+        };
+        self.phase = ElementPhase::Busy;
+        self.push_id(element_id, window);
+        self.bounds = window.layout_bounds(layout_id);
+        self.node_id = Some(window.next_frame.dispatch_tree.push_node());
+    }
+
+    fn finish_prepaint(&mut self, window: &mut Window) {
+        window.next_frame.dispatch_tree.pop_node();
+        self.pop_id(window);
+        self.phase = ElementPhase::Prepaint;
+    }
+
+    fn start_paint(&mut self, element_id: Option<ElementId>, window: &mut Window) {
+        let (ElementPhase::Prepaint, Some(node_id)) = (self.phase, self.node_id) else {
+            panic!("must call prepaint before paint");
+        };
+        self.phase = ElementPhase::Busy;
+        self.push_id(element_id, window);
+        window.next_frame.dispatch_tree.set_active_node(node_id);
+    }
+
+    fn finish_paint(&mut self, window: &mut Window) {
+        self.pop_id(window);
+        self.phase = ElementPhase::Painted;
+    }
+
+    fn compute_layout(
+        &mut self,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        let (ElementPhase::RequestLayout | ElementPhase::LayoutComputed(_), Some(layout_id)) =
+            (self.phase, self.layout_id)
+        else {
+            panic!("cannot measure after painting");
+        };
+        if self.phase != ElementPhase::LayoutComputed(available_space) {
+            self.phase = ElementPhase::Busy;
+            window.compute_layout(layout_id, available_space, cx);
+            self.phase = ElementPhase::LayoutComputed(available_space);
+        }
+        window.layout_bounds(layout_id).size
+    }
+
+    fn push_id(&self, element_id: Option<ElementId>, window: &mut Window) {
+        if let Some(element_id) = element_id {
+            window.element_id_stack.push(element_id);
+            debug_assert_eq!(self.global_id.as_ref().unwrap().0, window.element_id_stack);
+        }
+    }
+
+    fn pop_id(&self, window: &mut Window) {
+        if self.global_id.is_some() {
+            window.element_id_stack.pop();
+        }
+    }
 }
 
 /// A wrapper around an implementer of [`Element`] that allows it to be drawn in a window.
@@ -344,146 +448,68 @@ impl<E: Element> Drawable<E> {
     pub(crate) fn new(element: E) -> Self {
         Drawable {
             element,
-            phase: ElementDrawPhase::Start,
+            draw: DrawState {
+                phase: ElementPhase::Start,
+                layout_id: None,
+                node_id: None,
+                global_id: None,
+                inspector_id: None,
+                bounds: Bounds::default(),
+            },
+            request_layout: None,
+            prepaint: None,
         }
     }
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::Start => {
-                let global_id = self.element.id().map(|element_id| {
-                    window.element_id_stack.push(element_id);
-                    GlobalElementId(window.element_id_stack.clone())
-                });
-
-                let inspector_id;
-                #[cfg(any(feature = "inspector", debug_assertions))]
-                {
-                    inspector_id = self.element.source_location().map(|source| {
-                        let path = crate::InspectorElementPath {
-                            global_id: GlobalElementId(window.element_id_stack.clone()),
-                            source_location: source,
-                        };
-                        window.build_inspector_element_id(path)
-                    });
-                }
-                #[cfg(not(any(feature = "inspector", debug_assertions)))]
-                {
-                    inspector_id = None;
-                }
-
-                let (layout_id, request_layout) = self.element.request_layout(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    window,
-                    cx,
-                );
-
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-
-                self.phase = ElementDrawPhase::RequestLayout {
-                    layout_id,
-                    global_id,
-                    inspector_id,
-                    request_layout,
-                };
-                layout_id
-            }
-            _ => panic!("must call request_layout only once"),
-        }
+        self.draw
+            .start_request_layout(self.element.id(), self.element.source_location(), window);
+        let (layout_id, request_layout) = self.element.request_layout(
+            self.draw.global_id.as_deref(),
+            self.draw.inspector_id.as_ref(),
+            window,
+            cx,
+        );
+        self.request_layout = Some(request_layout);
+        self.draw.finish_request_layout(layout_id, window);
+        layout_id
     }
 
     pub(crate) fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                inspector_id,
-                mut request_layout,
-            }
-            | ElementDrawPhase::LayoutComputed {
-                layout_id,
-                global_id,
-                inspector_id,
-                mut request_layout,
-                ..
-            } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(global_id.as_ref().unwrap().0, window.element_id_stack);
-                }
-
-                let bounds = window.layout_bounds(layout_id);
-                let node_id = window.next_frame.dispatch_tree.push_node();
-                let prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
-                window.next_frame.dispatch_tree.pop_node();
-
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-
-                self.phase = ElementDrawPhase::Prepaint {
-                    node_id,
-                    global_id,
-                    inspector_id,
-                    bounds,
-                    request_layout,
-                    prepaint,
-                };
-            }
-            _ => panic!("must call request_layout before prepaint"),
+        self.draw.start_prepaint(self.element.id(), window);
+        if let Some(request_layout) = &mut self.request_layout {
+            self.prepaint = Some(self.element.prepaint(
+                self.draw.global_id.as_deref(),
+                self.draw.inspector_id.as_ref(),
+                self.draw.bounds,
+                request_layout,
+                window,
+                cx,
+            ));
         }
+        self.draw.finish_prepaint(window);
     }
 
     pub(crate) fn paint(
         &mut self,
         window: &mut Window,
         cx: &mut App,
-    ) -> (E::RequestLayoutState, E::PrepaintState) {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::Prepaint {
-                node_id,
-                global_id,
-                inspector_id,
-                bounds,
-                mut request_layout,
-                mut prepaint,
-                ..
-            } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(global_id.as_ref().unwrap().0, window.element_id_stack);
-                }
-
-                window.next_frame.dispatch_tree.set_active_node(node_id);
-                self.element.paint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
-
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-
-                self.phase = ElementDrawPhase::Painted;
-                (request_layout, prepaint)
-            }
-            _ => panic!("must call prepaint before paint"),
+    ) -> Option<(E::RequestLayoutState, E::PrepaintState)> {
+        self.draw.start_paint(self.element.id(), window);
+        let mut states = self.request_layout.take().zip(self.prepaint.take());
+        if let Some((request_layout, prepaint)) = &mut states {
+            self.element.paint(
+                self.draw.global_id.as_deref(),
+                self.draw.inspector_id.as_ref(),
+                self.draw.bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
         }
+        self.draw.finish_paint(window);
+        states
     }
 
     pub(crate) fn layout_as_root(
@@ -492,50 +518,10 @@ impl<E: Element> Drawable<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
-        if matches!(&self.phase, ElementDrawPhase::Start) {
+        if self.draw.phase == ElementPhase::Start {
             self.request_layout(window, cx);
         }
-
-        let layout_id = match mem::take(&mut self.phase) {
-            ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                inspector_id,
-                request_layout,
-            } => {
-                window.compute_layout(layout_id, available_space, cx);
-                self.phase = ElementDrawPhase::LayoutComputed {
-                    layout_id,
-                    global_id,
-                    inspector_id,
-                    available_space,
-                    request_layout,
-                };
-                layout_id
-            }
-            ElementDrawPhase::LayoutComputed {
-                layout_id,
-                global_id,
-                inspector_id,
-                available_space: prev_available_space,
-                request_layout,
-            } => {
-                if available_space != prev_available_space {
-                    window.compute_layout(layout_id, available_space, cx);
-                }
-                self.phase = ElementDrawPhase::LayoutComputed {
-                    layout_id,
-                    global_id,
-                    inspector_id,
-                    available_space,
-                    request_layout,
-                };
-                layout_id
-            }
-            _ => panic!("cannot measure after painting"),
-        };
-
-        window.layout_bounds(layout_id).size
+        self.draw.compute_layout(available_space, window, cx)
     }
 }
 
@@ -579,8 +565,7 @@ impl AnyElement {
         E: 'static + Element,
         E::RequestLayoutState: Any,
     {
-        let element = ELEMENT_ARENA
-            .with_borrow_mut(|arena| arena.alloc(|| Drawable::new(element)))
+        let element = Arena::store(&ELEMENT_ARENA, Drawable::new(element))
             .map(|element| element as &mut dyn ElementObject);
         AnyElement(element)
     }

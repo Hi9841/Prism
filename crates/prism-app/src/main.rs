@@ -206,3 +206,41 @@ fn main() {
         prism_core::perf::finish(startup_timer, "startup_setup", String::new);
     });
 }
+
+/// The heap of the process. An allocation that fails ends the process here, as it does in the standard library, so
+/// the compiler knows that no allocation returns null.
+struct Heap;
+
+#[cold]
+fn out_of_memory() -> ! {
+    std::process::abort()
+}
+
+// Out of line: the app has thousands of places that allocate, and a call is next to nothing beside `HeapAlloc`.
+unsafe impl std::alloc::GlobalAlloc for Heap {
+    #[inline(never)]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.alloc(layout) };
+        if memory.is_null() { out_of_memory() } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if memory.is_null() { out_of_memory() } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn realloc(&self, memory: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.realloc(memory, layout, new_size) };
+        if memory.is_null() { out_of_memory() } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc(&self, memory: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(memory, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Heap = Heap;

@@ -18,13 +18,14 @@
 //! - A folder rename or move changes one entry; its children keep their parent
 //!   index. Their places (depth and path length) come from the parent chain
 //!   on demand, and compaction recomputes their penalties.
-//! - An excluded folder is stored (the journal reader needs to find it) but
-//!   never shown and never gets children.
+//! - An excluded folder is stored and a search finds it by name (with the
+//!   penalty of noise), but it never gets children.
 
 mod buf;
 mod builder;
 pub mod persist;
 mod search;
+mod upkeep;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ use self::builder::SegmentBuilder;
 pub use self::persist::{active_snapshot_path, has_snapshot_in, SNAPSHOT_CURRENT_FILE, SNAPSHOT_FILE};
 pub use self::search::{IndexCandidates, NameQuery};
 use self::search::{char_mask, Closeness, Hit};
+pub use self::upkeep::{FolderAt, ListChange, RecordState};
 #[cfg(test)]
 use super::search::name_score;
 use super::search::{file_name_penalty, path_depth, path_penalty};

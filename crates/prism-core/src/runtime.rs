@@ -112,28 +112,53 @@ impl std::fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
-/// The result of a task. The task runs to its end also when nobody waits.
-pub struct JoinHandle<T>(Arc<Mutex<Outcome<T>>>);
+/// How a task ended, and who waits for it. It does not know the type of the result, so the app has this code once and
+/// not for each of its tasks.
+#[derive(Default)]
+struct TaskEnd {
+    state: Mutex<TaskEndState>,
+}
 
-struct Outcome<T> {
-    result: Option<Result<T, JoinError>>,
+#[derive(Default)]
+struct TaskEndState {
+    end: Option<Result<(), JoinError>>,
     waiter: Option<Waker>,
 }
 
-impl<T> JoinHandle<T> {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(Outcome { result: None, waiter: None })))
-    }
-
-    fn finish(outcome: &Mutex<Outcome<T>>, result: Result<T, JoinError>) {
+impl TaskEnd {
+    fn finish(&self, end: Result<(), JoinError>) {
         let waiter = {
-            let mut outcome = lock(outcome);
-            outcome.result = Some(result);
-            outcome.waiter.take()
+            let mut state = lock(&self.state);
+            state.end = Some(end);
+            state.waiter.take()
         };
         if let Some(waiter) = waiter {
             waiter.wake();
         }
+    }
+
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<(), JoinError>> {
+        let mut state = lock(&self.state);
+        match state.end.take() {
+            Some(end) => Poll::Ready(end),
+            None => {
+                state.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// The result of a task. The task runs to its end also when nobody waits.
+pub struct JoinHandle<T> {
+    end: Arc<TaskEnd>,
+    /// Set before `end`, unless the task panicked.
+    result: Arc<Mutex<Option<T>>>,
+}
+
+impl<T> JoinHandle<T> {
+    fn new() -> Self {
+        Self { end: Arc::default(), result: Arc::new(Mutex::new(None)) }
     }
 }
 
@@ -141,14 +166,7 @@ impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut outcome = lock(&self.0);
-        match outcome.result.take() {
-            Some(result) => Poll::Ready(result),
-            None => {
-                outcome.waiter = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
+        self.end.poll(cx).map_ok(|()| lock(&self.result).take().expect("a task ends with a result or a panic"))
     }
 }
 
@@ -217,18 +235,28 @@ impl Wake for Task {
     }
 }
 
-/// Catches a panic of the future it polls.
-struct CatchPanic<F>(Pin<Box<F>>);
+/// Runs a future, and tells its end to `end`: also a panic.
+struct Supervised {
+    future: Option<BoxedTask>,
+    end: Arc<TaskEnd>,
+}
 
-impl<F: Future> Future for CatchPanic<F> {
-    type Output = Result<F::Output, JoinError>;
+impl Future for Supervised {
+    type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
-            Err(panic) => Poll::Ready(Err(JoinError::new(panic))),
-        }
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(());
+        };
+        let end = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(())) => Ok(()),
+            Err(panic) => Err(JoinError::new(panic)),
+        };
+        // What the future holds goes before the waiter runs.
+        self.future = None;
+        self.end.finish(end);
+        Poll::Ready(())
     }
 }
 
@@ -238,11 +266,20 @@ where
     F::Output: Send + 'static,
 {
     let handle = JoinHandle::new();
-    let outcome = Arc::clone(&handle.0);
-    let future = CatchPanic(Box::pin(future));
-    let future: BoxedTask = Box::pin(async move { JoinHandle::finish(&outcome, future.await) });
-    Arc::new(Task { state: Mutex::new(TaskState::Waiting(future)) }).schedule();
+    let result = Arc::clone(&handle.result);
+    spawn_boxed(
+        Box::pin(async move {
+            let value = future.await;
+            *lock(&result) = Some(value);
+        }),
+        Arc::clone(&handle.end),
+    );
     handle
+}
+
+fn spawn_boxed(future: BoxedTask, end: Arc<TaskEnd>) {
+    let future = Box::pin(Supervised { future: Some(future), end });
+    Arc::new(Task { state: Mutex::new(TaskState::Waiting(future)) }).schedule();
 }
 
 pub fn spawn_blocking<F, R>(work: F) -> JoinHandle<R>
@@ -251,11 +288,19 @@ where
     R: Send + 'static,
 {
     let handle = JoinHandle::new();
-    let outcome = Arc::clone(&handle.0);
-    POOL.run(Box::new(move || {
-        JoinHandle::finish(&outcome, catch_unwind(AssertUnwindSafe(work)).map_err(JoinError::new));
-    }));
+    let result = Arc::clone(&handle.result);
+    run_job(
+        Box::new(move || {
+            let value = work();
+            *lock(&result) = Some(value);
+        }),
+        Arc::clone(&handle.end),
+    );
     handle
+}
+
+fn run_job(job: Job, end: Arc<TaskEnd>) {
+    POOL.run(Box::new(move || end.finish(catch_unwind(AssertUnwindSafe(job)).map_err(JoinError::new))));
 }
 
 struct Unpark(Thread);

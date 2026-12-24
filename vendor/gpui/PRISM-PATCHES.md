@@ -299,3 +299,30 @@
     `ZED_MEASUREMENTS=1` also prints `input to frame`: from an input to the end of the first frame after it.
     Parity mode, 143 Hz, 4 processors, medians: input to finished frame 5.5 -> 1.1 ms (typing), 8.2 -> 2.0 ms (wheel),
     6.8 -> 4.1 ms (menu); idle and visible 299 -> 10 context switches a second; idle and hidden 1 -> 0.
+60. (47 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
+    icons draw with a rasterizer of 100 lines, not with `resvg`, `usvg` and `tiny-skia`. All icons of Prism are strokes
+    with round caps and joins. The build script of prism-ui reads the SVG files with `usvg` and writes the geometry in a
+    compact format (`SvgRenderer` describes it); the app has no SVG parser. The mask is the area coverage of each line,
+    where `tiny-skia` takes 4 x 4 samples a pixel: the mean error against 16 x 16 samples is 0.24 levels of 255 (it was
+    0.95). As shown, 96% of the pixels of all icons at 11 sizes differ by at most 10 levels.
+61. `src/elements/img.rs`, `src/elements/image_cache.rs`, `src/assets.rs` `RenderImage`, `src/asset_cache.rs`,
+    `src/platform.rs` `Image`, `src/platform/windows/clipboard.rs`: GPUI has no image codecs. `img()` takes a
+    `RenderImage`, which the app makes from pixels (`prism_core::pixels`, the Windows Imaging Component). Image files by
+    path or URL, animated images, image caches, and the copy of a clipboard image as PNG are gone. `AnyImageCache` is an
+    empty type, because `window.rs` still has a stack of them.
+62. `src/elements/div.rs`: `Div` is one pointer to its parts, and `Interactivity` has its base style inline (one
+    allocation, as before). The builder API moves the element at each call, and `Div` had 600 bytes. The style closures
+    (`hover`, `focus`, ...) get a boxed `StyleRefinement` for the same reason.
+63. `src/arena.rs` `Arena::store`, `src/app/entity_map.rs` (`retain_entity`, `release_entity`, `try_retain_entity`),
+    `src/app.rs` (`start_entity_update`, `start_weak_entity_update`), `src/elements/div.rs` (`add_child`,
+    `add_listener`): these functions are `extern "C"`, so a panic in them ends the process and does not unwind to the
+    caller. On Windows each call that can unwind while the caller holds a value costs about 100 bytes of cleanup code
+    and tables, and a view makes hundreds of these calls. They panic only for a bug in GPUI (an entity in two updates,
+    a reference count below 0) or when a list does not fit into memory. All other code unwinds as before.
+64. `src/app.rs` `update_entity`, `update_weak_entity` (new in `AppContext`), `update_window_id`: the work before and
+    after the caller's closure is in functions without type parameters. It was in the app once for each of 130 callers.
+65. `src/element.rs` `Drawable`: the state of a drawn element that does not depend on its type is `DrawState`, with one
+    copy of its code for all types. It stays in place: before, each phase moved it (about 1 KB) out and in again.
+66. `Cargo.toml` `taffy`, `src/style.rs`, `src/styled.rs`, `src/geometry.rs`, `src/taffy.rs`: no CSS grid. Prism had four
+    grids of equal columns; `gfx::columns` in prism-ui makes them from flex rows, with the same pixels.
+67. `Cargo.toml` `log`: `release_max_level_off`. Prism installs no logger, so nothing ever printed these messages.

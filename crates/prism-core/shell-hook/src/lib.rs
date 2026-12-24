@@ -1,11 +1,41 @@
-#![allow(non_snake_case)]
+//! The bridge DLL that Prism loads into Explorer.
+//!
+//! It has no standard library: a few KB in place of 220 KB, and nothing that runs at load or per thread. A panic
+//! cannot end Explorer, because no panic path is left: `panic` calls a function that does not exist, so the
+//! link of this DLL fails when the compiler keeps one. Use `get`, iterators and `Option` in place of indexing.
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+#![no_std]
+#![allow(non_snake_case)]
+// LNK4216: the entry point is also an export. Harmless.
+#![allow(linker_messages)]
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 mod protocol;
 use protocol::*;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    extern "C" {
+        /// Not defined: "unresolved external symbol" here means that some code in this DLL can panic.
+        fn prism_shell_hook_must_not_panic() -> !;
+    }
+    unsafe { prism_shell_hook_must_not_panic() }
+}
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+
+/// The entry point (`/ENTRY` in build.rs). Nothing to set up; Windows need not call it for each thread.
+#[no_mangle]
+unsafe extern "system" fn DllMain(module: *mut c_void, reason: u32, _: *mut c_void) -> i32 {
+    if reason == DLL_PROCESS_ATTACH {
+        let _ = DisableThreadLibraryCalls(module);
+    }
+    1
+}
 
 type Hhook = *mut c_void;
 type Hwnd = *mut c_void;
@@ -119,7 +149,7 @@ const BI_RGB: u32 = 0;
 const SRCCOPY: u32 = 0x00cc_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
 const ICON_TARGET_EDGE: i32 = 24;
-static BRIDGE_MESSAGE_ID: OnceLock<u32> = OnceLock::new();
+static BRIDGE_MESSAGE_ID: AtomicU32 = AtomicU32::new(0);
 static START_RECT_LEFT: AtomicI32 = AtomicI32::new(0);
 static START_RECT_TOP: AtomicI32 = AtomicI32::new(0);
 static START_RECT_RIGHT: AtomicI32 = AtomicI32::new(0);
@@ -136,9 +166,9 @@ static LAST_TASKBAR_POINTER_MS: AtomicU32 = AtomicU32::new(0);
 /// registers them again, their first WM_HOTKEY goes to Prism and they are
 /// released again on the thread that owns them.
 static START_HOTKEYS_RELEASED: AtomicBool = AtomicBool::new(false);
-static ICON_WINDOW: Mutex<usize> = Mutex::new(0);
-static ICON_BITMAP: Mutex<usize> = Mutex::new(0);
-static ICON_BACKGROUND: Mutex<Option<(i32, i32, Vec<u8>)>> = Mutex::new(None);
+static ICON_WINDOW: Lock<usize> = Lock::new(0);
+static ICON_BITMAP: Lock<usize> = Lock::new(0);
+static ICON_BACKGROUND: Lock<Option<(i32, i32, Bytes)>> = Lock::new(None);
 static ICON_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
 const BRIDGE_MESSAGE: &[u16] = &ascii_wide::<{ BRIDGE_MESSAGE_NAME.len() + 1 }>(BRIDGE_MESSAGE_NAME);
@@ -156,6 +186,8 @@ const fn ascii_wide<const N: usize>(name: &str) -> [u16; N] {
     wide
 }
 
+const PIN_VERB: &[u16] = &ascii_wide::<11>("taskbarpin");
+const UNPIN_VERB: &[u16] = &ascii_wide::<13>("taskbarunpin");
 const STATIC_CLASS: &[u16] = &[83, 116, 97, 116, 105, 99, 0];
 const ICON_WINDOW_TITLE: &[u16] = &[
     80, 114, 105, 115, 109, 46, 83, 116, 97, 114, 116, 73, 99, 111, 110, 83, 104, 101, 108, 108,
@@ -238,10 +270,50 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn AcquireSRWLockExclusive(lock: *mut *mut c_void);
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        creation: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn DeleteFileW(name: *const u16) -> i32;
+    fn DisableThreadLibraryCalls(module: *mut c_void) -> i32;
+    fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+    fn GetFileSizeEx(file: *mut c_void, size: *mut i64) -> i32;
     fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    fn GetProcessHeap() -> *mut c_void;
     fn GetTickCount() -> u32;
+    fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: *mut c_void, flags: u32, memory: *mut c_void) -> i32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        source: *const u8,
+        source_bytes: i32,
+        wide: *mut u16,
+        wide_units: i32,
+    ) -> i32;
+    fn ReadFile(
+        file: *mut c_void,
+        buffer: *mut u8,
+        bytes: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn ReleaseSRWLockExclusive(lock: *mut *mut c_void);
     fn Sleep(milliseconds: u32);
 }
+
+// `memcpy`, `memset`, `__chkstk` and `_fltused`, which the compiler asks for: the static C runtime has them. Its
+// startup code stays out, because the entry point is `DllMain`.
+#[link(name = "libcmt")]
+#[link(name = "libvcruntime")]
+extern "C" {}
 
 #[repr(C)]
 struct ShellExecuteInfoW {
@@ -331,31 +403,229 @@ extern "system" {
     fn CoUninitialize();
 }
 
-fn to_wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+/// A value that one thread at a time changes. Not reentrant, as `std::sync::Mutex`.
+struct Lock<T> {
+    raw: UnsafeCell<*mut c_void>,
+    value: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for Lock<T> {}
+
+impl<T> Lock<T> {
+    const fn new(value: T) -> Self {
+        // A null pointer is `SRWLOCK_INIT`.
+        Self { raw: UnsafeCell::new(core::ptr::null_mut()), value: UnsafeCell::new(value) }
+    }
+
+    /// Runs `change` with the lock held. `change` cannot unwind (no panics here), so the release always runs.
+    fn with<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        unsafe {
+            AcquireSRWLockExclusive(self.raw.get());
+            let result = change(&mut *self.value.get());
+            ReleaseSRWLockExclusive(self.raw.get());
+            result
+        }
+    }
+
+    fn set(&self, value: T) {
+        // The old value drops after the release.
+        let _old = self.with(|current| core::mem::replace(current, value));
+    }
+}
+
+/// A block of the process heap.
+struct Bytes {
+    start: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for Bytes {}
+
+impl Bytes {
+    /// `len` zero bytes; `None` when there is no memory.
+    fn zeroed(len: usize) -> Option<Self> {
+        const HEAP_ZERO_MEMORY: u32 = 8;
+        let start = unsafe { HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len) }.cast::<u8>();
+        (!start.is_null()).then_some(Self { start, len })
+    }
+
+    fn copy_of(source: &[u8]) -> Option<Self> {
+        let copy = Self::zeroed(source.len())?;
+        unsafe { core::ptr::copy_nonoverlapping(source.as_ptr(), copy.start, source.len()) };
+        Some(copy)
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        unsafe { HeapFree(GetProcessHeap(), 0, self.start.cast()) };
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.start, self.len) }
+    }
+}
+
+impl DerefMut for Bytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.start, self.len) }
+    }
+}
+
+const MAX_PATH_UNITS: usize = 512;
+
+/// A NUL-terminated UTF-16 path.
+struct WidePath {
+    units: [u16; MAX_PATH_UNITS],
+    len: usize,
+}
+
+impl WidePath {
+    const EMPTY: Self = Self { units: [0; MAX_PATH_UNITS], len: 0 };
+
+    /// The value of an environment variable; `None` when it is not set or does not fit.
+    fn from_env(name: &str) -> Option<Self> {
+        let mut wide_name = Self::EMPTY;
+        wide_name.push(name)?;
+        let mut path = Self::EMPTY;
+        let len = unsafe {
+            GetEnvironmentVariableW(wide_name.as_ptr(), path.units.as_mut_ptr(), MAX_PATH_UNITS as u32)
+        } as usize;
+        if len == 0 || len >= MAX_PATH_UNITS {
+            return None;
+        }
+        path.len = len;
+        Some(path)
+    }
+
+    fn push(&mut self, text: &str) -> Option<()> {
+        for unit in text.encode_utf16() {
+            // The last unit stays 0.
+            if self.len >= MAX_PATH_UNITS - 1 {
+                return None;
+            }
+            *self.units.get_mut(self.len)? = unit;
+            self.len += 1;
+        }
+        Some(())
+    }
+
+    /// `self` with `\part` added.
+    fn join(mut self, part: &str) -> Option<Self> {
+        let last = self.len.checked_sub(1).and_then(|last| self.units.get(last)).copied();
+        if last != Some(u16::from(b'\\')) && last != Some(u16::from(b'/')) {
+            self.push("\\")?;
+        }
+        self.push(part)?;
+        Some(self)
+    }
+
+    fn as_ptr(&self) -> *const u16 {
+        self.units.as_ptr()
+    }
+
+    /// The whole file, or `None` when it cannot be read or is larger than `limit`.
+    fn read(&self, limit: usize) -> Option<Bytes> {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_ALL: u32 = 7;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+        unsafe {
+            let file = CreateFileW(
+                self.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            );
+            if file == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let bytes = read_open_file(file, limit);
+            let _ = CloseHandle(file);
+            bytes
+        }
+    }
+}
+
+unsafe fn read_open_file(file: *mut c_void, limit: usize) -> Option<Bytes> {
+    const CHUNK: usize = 1 << 20;
+    let mut size = 0i64;
+    if GetFileSizeEx(file, &mut size) == 0 {
+        return None;
+    }
+    let size = usize::try_from(size).ok().filter(|size| *size <= limit)?;
+    let mut bytes = Bytes::zeroed(size)?;
+    let mut filled = 0;
+    while let Some(rest) = bytes.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+        let mut read = 0u32;
+        let want = rest.len().min(CHUNK) as u32;
+        if ReadFile(file, rest.as_mut_ptr(), want, &mut read, core::ptr::null_mut()) == 0 || read == 0 {
+            // An error, or the file got shorter after its size was read.
+            return None;
+        }
+        filled += read as usize;
+    }
+    Some(bytes)
+}
+
+/// The custom Start icon file (`icon_file_path` in prism-core).
+fn icon_file() -> Option<WidePath> {
+    WidePath::from_env("APPDATA")?.join(DATA_DIR_NAME)?.join(START_ICON_FILE)
+}
+
+/// The pin request file (`pin_target_path` in prism-core).
+fn pin_target_file() -> Option<WidePath> {
+    match WidePath::from_env("LOCALAPPDATA").or_else(|| WidePath::from_env("APPDATA")) {
+        Some(base) => base.join(DATA_DIR_NAME)?.join(PIN_TARGET_FILE),
+        None => WidePath::from_env("TEMP")?.join(PIN_TEMP_DIR_NAME)?.join(PIN_TARGET_FILE),
+    }
+}
+
+/// The path in the pin request file as NUL-terminated UTF-16 units (in a byte block).
+fn read_pin_target(file: &WidePath) -> Option<Bytes> {
+    const CP_UTF8: u32 = 65001;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    // The longest path that Windows knows, in UTF-8.
+    const LIMIT: usize = 32_768 * 3;
+    let text = file.read(LIMIT)?;
+    let path = text.trim_ascii();
+    if path.is_empty() {
+        return None;
+    }
+    // UTF-16 never has more units than UTF-8 has bytes. The last unit stays 0.
+    let wide = Bytes::zeroed((path.len() + 1) * 2)?;
+    let len = path.len() as i32;
+    let units =
+        unsafe { MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.as_ptr(), len, wide.start.cast(), len) };
+    (units > 0).then_some(wide)
 }
 
 fn handle_taskbar_pin(pinned: bool) -> isize {
-    let Some(target_file) = pin_target_path() else {
+    let Some(target_file) = pin_target_file() else {
         return 0;
     };
-    let target = match std::fs::read_to_string(&target_file) {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
-        _ => return 0,
+    let Some(target) = read_pin_target(&target_file) else {
+        return 0;
     };
-    let _ = std::fs::remove_file(&target_file);
-
-    let target_wide = to_wide(&target);
+    let target_wide = target.start.cast::<u16>().cast_const();
     unsafe {
-        let co_hr = CoInitialize(std::ptr::null_mut());
+        let _ = DeleteFileW(target_file.as_ptr());
+        let co_hr = CoInitialize(core::ptr::null_mut());
         let co_initialized = co_hr >= 0;
         let mut modified = false;
-        let pidl = ILCreateFromPathW(target_wide.as_ptr());
+        let pidl = ILCreateFromPathW(target_wide);
         if !pidl.is_null() {
-            let mut pinned_list_raw: *mut c_void = std::ptr::null_mut();
+            let mut pinned_list_raw: *mut c_void = core::ptr::null_mut();
             let hr = CoCreateInstance(
                 &CLSID_TASKBAND_PIN,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 1, // CLSCTX_INPROC_SERVER
                 &IID_IPINNED_LIST3,
                 &mut pinned_list_raw,
@@ -364,9 +634,9 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
             if hr >= 0 && !pinned_list_raw.is_null() {
                 let pinned_list = pinned_list_raw as *mut IPinnedList3;
                 let (unpin, pin) = if pinned {
-                    (std::ptr::null(), pidl as *const c_void)
+                    (core::ptr::null(), pidl as *const c_void)
                 } else {
-                    (pidl as *const c_void, std::ptr::null())
+                    (pidl as *const c_void, core::ptr::null())
                 };
 
                 let mut modify_hr = ((*(*pinned_list).vtbl).Modify)(
@@ -404,37 +674,33 @@ fn handle_taskbar_pin(pinned: bool) -> isize {
         }
 
         // Fallback to ShellExecute verb
-        let verb = to_wide(if pinned {
-            "taskbarpin"
-        } else {
-            "taskbarunpin"
-        });
+        let verb = if pinned { PIN_VERB } else { UNPIN_VERB };
         let mut info = ShellExecuteInfoW {
-            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            cb_size: core::mem::size_of::<ShellExecuteInfoW>() as u32,
             f_mask: 0x0000_0400 | 0x0000_0040 | 0x0000_000C, // SEE_MASK_INVOKEIDLIST
-            hwnd: std::ptr::null_mut(),
+            hwnd: core::ptr::null_mut(),
             verb: verb.as_ptr(),
-            file: target_wide.as_ptr(),
-            parameters: std::ptr::null(),
-            directory: std::ptr::null(),
+            file: target_wide,
+            parameters: core::ptr::null(),
+            directory: core::ptr::null(),
             show: SW_HIDE,
-            inst_app: std::ptr::null_mut(),
-            id_list: std::ptr::null_mut(),
-            class: std::ptr::null(),
-            key_class: std::ptr::null_mut(),
+            inst_app: core::ptr::null_mut(),
+            id_list: core::ptr::null_mut(),
+            class: core::ptr::null(),
+            key_class: core::ptr::null_mut(),
             hot_key: 0,
-            icon_or_monitor: std::ptr::null_mut(),
-            process: std::ptr::null_mut(),
+            icon_or_monitor: core::ptr::null_mut(),
+            process: core::ptr::null_mut(),
         };
         if ShellExecuteExW(&mut info) != 0 {
             return 1;
         }
         let result = ShellExecuteW(
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             verb.as_ptr(),
-            target_wide.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            target_wide,
+            core::ptr::null(),
+            core::ptr::null(),
             SW_HIDE,
         );
         isize::from(result > 32)
@@ -446,15 +712,15 @@ unsafe fn observer_window() -> Hwnd {
     // keyboard INPUTSINK reports while an elevated app has focus. Fall back to
     // the legacy message-only child so an older Prism build sharing this bridge
     // still resolves its observer.
-    let top_level = FindWindowW(OBSERVER_CLASS.as_ptr(), std::ptr::null());
+    let top_level = FindWindowW(OBSERVER_CLASS.as_ptr(), core::ptr::null());
     if !top_level.is_null() {
         return top_level;
     }
     FindWindowExW(
         HWND_MESSAGE,
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         OBSERVER_CLASS.as_ptr(),
-        std::ptr::null(),
+        core::ptr::null(),
     )
 }
 
@@ -525,59 +791,60 @@ fn intercept_search_hotkey(message: &mut Msg, notified: bool) -> bool {
 }
 
 fn bridge_message_id() -> u32 {
-    *BRIDGE_MESSAGE_ID.get_or_init(|| unsafe { RegisterWindowMessageW(BRIDGE_MESSAGE.as_ptr()) })
+    let known = BRIDGE_MESSAGE_ID.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    // Two threads can both ask: Windows gives them the same id.
+    let id = unsafe { RegisterWindowMessageW(BRIDGE_MESSAGE.as_ptr()) };
+    BRIDGE_MESSAGE_ID.store(id, Ordering::Relaxed);
+    id
 }
 
-fn load_icon_pixels() -> Result<(u32, u32, Vec<u8>), isize> {
-    let path = icon_file_path().ok_or(-10isize)?;
-    let bytes = std::fs::read(path).map_err(|_| -11isize)?;
-    let header = ICON_MAGIC.len() + 8;
-    if bytes.len() < header || &bytes[..ICON_MAGIC.len()] != ICON_MAGIC {
-        return Err(-12);
-    }
-    let width = u32::from_le_bytes(
-        bytes[ICON_MAGIC.len()..ICON_MAGIC.len() + 4]
-            .try_into()
-            .map_err(|_| -12isize)?,
-    );
-    let height = u32::from_le_bytes(
-        bytes[ICON_MAGIC.len() + 4..ICON_MAGIC.len() + 8]
-            .try_into()
-            .map_err(|_| -12isize)?,
-    );
-    let pixel_bytes =
-        usize::try_from(u64::from(width) * u64::from(height) * 4).map_err(|_| -13isize)?;
+const MAX_ICON_EDGE: u32 = 4_096;
+
+/// The custom Start icon: width, height, and RGBA pixels. The error is the result of `refresh_icon_window`.
+fn load_icon_pixels() -> Result<(u32, u32, Bytes), isize> {
+    let limit = ICON_MAGIC.len() + 8 + (MAX_ICON_EDGE * MAX_ICON_EDGE * 4) as usize;
+    let file = icon_file().ok_or(-10isize)?.read(limit).ok_or(-11isize)?;
+    let rest = file.strip_prefix(ICON_MAGIC).ok_or(-12isize)?;
+    let (width, rest) = rest.split_first_chunk::<4>().ok_or(-12isize)?;
+    let (height, pixels) = rest.split_first_chunk::<4>().ok_or(-12isize)?;
+    let (width, height) = (u32::from_le_bytes(*width), u32::from_le_bytes(*height));
     if width == 0
         || height == 0
-        || width > 4_096
-        || height > 4_096
-        || bytes.len() != header + pixel_bytes
+        || width > MAX_ICON_EDGE
+        || height > MAX_ICON_EDGE
+        || pixels.len() != (width * height * 4) as usize
     {
         return Err(-13);
     }
-    Ok((width, height, bytes[header..].to_vec()))
+    Ok((width, height, Bytes::copy_of(pixels).ok_or(-14isize)?))
 }
 
 unsafe fn ensure_icon_window() -> Hwnd {
-    let Ok(mut slot) = ICON_WINDOW.lock() else {
-        return std::ptr::null_mut();
-    };
-    if *slot != 0 {
-        return *slot as Hwnd;
-    }
-    let owner = FindWindowW(TASKBAR_CLASS.as_ptr(), std::ptr::null());
+    ICON_WINDOW.with(|slot| {
+        if *slot == 0 {
+            *slot = create_icon_window() as usize;
+        }
+        *slot as Hwnd
+    })
+}
+
+unsafe fn create_icon_window() -> Hwnd {
+    let owner = FindWindowW(TASKBAR_CLASS.as_ptr(), core::ptr::null());
     if owner.is_null() {
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     }
     // The overlay is created as an owned popup (WS_POPUP with a parent), so
     // it is a TOP-LEVEL window, not a taskbar child. Every bridge install
     // loads a fresh DLL copy, and each one owns its own overlay; destroy any
     // stale overlay windows left behind by earlier or crashed instances so
     // they can never stack on top of the new glyph.
-    let mut after: Hwnd = std::ptr::null_mut();
+    let mut after: Hwnd = core::ptr::null_mut();
     for _ in 0..64 {
         let stale = FindWindowExW(
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             after,
             STATIC_CLASS.as_ptr(),
             ICON_WINDOW_TITLE.as_ptr(),
@@ -594,7 +861,7 @@ unsafe fn ensure_icon_window() -> Hwnd {
             after = stale;
         }
     }
-    let window = CreateWindowExW(
+    CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         STATIC_CLASS.as_ptr(),
         ICON_WINDOW_TITLE.as_ptr(),
@@ -604,31 +871,28 @@ unsafe fn ensure_icon_window() -> Hwnd {
         1,
         1,
         owner,
-        std::ptr::null_mut(),
-        GetModuleHandleW(std::ptr::null()),
-        std::ptr::null_mut(),
-    );
-    if !window.is_null() {
-        *slot = window as usize;
-    }
-    window
+        core::ptr::null_mut(),
+        GetModuleHandleW(core::ptr::null()),
+        core::ptr::null_mut(),
+    )
 }
 
-unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
+unsafe fn capture_background(rect: Rect) -> Option<Bytes> {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
-    let screen = GetDC(std::ptr::null_mut());
+    let mut frame = Bytes::zeroed(frame_bytes(width, height)?)?;
+    let screen = GetDC(core::ptr::null_mut());
     if screen.is_null() {
         return None;
     }
     let memory = CreateCompatibleDC(screen);
     if memory.is_null() {
-        let _ = ReleaseDC(std::ptr::null_mut(), screen);
+        let _ = ReleaseDC(core::ptr::null_mut(), screen);
         return None;
     }
     let info = BitmapInfo {
         header: BitmapInfoHeader {
-            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            size: core::mem::size_of::<BitmapInfoHeader>() as u32,
             width,
             height: -height,
             planes: 1,
@@ -639,13 +903,13 @@ unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
         },
         ..Default::default()
     };
-    let mut bits = std::ptr::null_mut();
+    let mut bits = core::ptr::null_mut();
     let bitmap = CreateDIBSection(
         screen,
         &info,
         DIB_RGB_COLORS,
         &mut bits,
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         0,
     );
     if bitmap.is_null() || bits.is_null() {
@@ -653,7 +917,7 @@ unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
             let _ = DeleteObject(bitmap);
         }
         let _ = DeleteDC(memory);
-        let _ = ReleaseDC(std::ptr::null_mut(), screen);
+        let _ = ReleaseDC(core::ptr::null_mut(), screen);
         return None;
     }
     let previous = SelectObject(memory, bitmap);
@@ -668,10 +932,9 @@ unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
         rect.top,
         SRCCOPY | CAPTUREBLT,
     ) != 0;
-    let mut frame = vec![0u8; (width * height * 4) as usize];
     if copied {
-        std::ptr::copy_nonoverlapping(bits.cast::<u8>(), frame.as_mut_ptr(), frame.len());
-        for pixel in frame.chunks_exact_mut(4) {
+        core::ptr::copy_nonoverlapping(bits.cast::<u8>(), frame.start, frame.len);
+        for pixel in frame.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         erase_native_glyph(&mut frame, width, height);
@@ -679,47 +942,66 @@ unsafe fn capture_background(rect: Rect) -> Option<Vec<u8>> {
     let _ = SelectObject(memory, previous);
     let _ = DeleteObject(bitmap);
     let _ = DeleteDC(memory);
-    let _ = ReleaseDC(std::ptr::null_mut(), screen);
+    let _ = ReleaseDC(core::ptr::null_mut(), screen);
     copied.then_some(frame)
 }
 
+/// The bytes of a 32 bit frame; `None` for a size that no Start button has.
+fn frame_bytes(width: i32, height: i32) -> Option<usize> {
+    let edge = |value: i32| usize::try_from(value).ok().filter(|value| (1..=16_384).contains(value));
+    Some(edge(width)? * edge(height)? * 4)
+}
+
+/// The index of a pixel in a frame `width` pixels wide.
+fn at(width: i32, x: i32, y: i32) -> usize {
+    (y * width + x) as usize
+}
+
 fn erase_native_glyph(frame: &mut [u8], width: i32, height: i32) {
+    let pixels = frame.as_chunks_mut::<4>().0;
     let edge = (ICON_TARGET_EDGE + 8).min(width).min(height);
     let left = (width - edge) / 2;
     let top = (height - edge) / 2;
     let right = left + edge;
     let bottom = top + edge;
     for y in top..bottom {
-        // `i32::saturating_sub` stops at i32::MIN, not 0: an edge-wide glyph (button of 33 px
-        // or less) gave column -1 and a panic, and `panic=abort` ends Explorer.
-        let left_source = ((y * width + (left - 1).max(0)) * 4) as usize;
-        let right_source = ((y * width + right.min(width - 1)) * 4) as usize;
-        let left_pixel = frame[left_source..left_source + 4].to_vec();
-        let right_pixel = frame[right_source..right_source + 4].to_vec();
+        // Clamped to the row: an edge-wide glyph (button of 33 px or less) has no column -1.
+        let left_pixel = pixels.get(at(width, (left - 1).max(0), y)).copied();
+        let right_pixel = pixels.get(at(width, right.min(width - 1), y)).copied();
+        let (Some(left_pixel), Some(right_pixel)) = (left_pixel, right_pixel) else {
+            return;
+        };
         for x in left..right {
-            let destination = ((y * width + x) * 4) as usize;
+            let Some(pixel) = pixels.get_mut(at(width, x, y)) else {
+                return;
+            };
             let offset = (x - left) as u32;
             let span = edge.max(1) as u32;
-            for channel in 0..3 {
-                frame[destination + channel] = ((u32::from(left_pixel[channel]) * (span - offset)
-                    + u32::from(right_pixel[channel]) * offset)
-                    / span) as u8;
+            for ((channel, from), to) in pixel.iter_mut().zip(left_pixel).zip(right_pixel).take(3) {
+                *channel = ((u32::from(from) * (span - offset) + u32::from(to) * offset) / span) as u8;
             }
-            frame[destination + 3] = 255;
+            pixel[3] = 255;
         }
     }
 }
 
+/// `value` rounded half up, as `f32::round` (which is not in `core`) rounds a positive number.
+fn round(value: f32) -> u32 {
+    let floor = value as u32;
+    floor + u32::from(value - floor as f32 >= 0.5)
+}
+
+/// Draws the RGBA icon over the center of the BGRA frame.
 fn compose_frame(
     frame_width: i32,
     frame_height: i32,
-    mut frame: Vec<u8>,
+    frame: &mut [u8],
     icon_width: u32,
     icon_height: u32,
     icon: &[u8],
-) -> Vec<u8> {
+) {
     if icon_width == 0 || icon_height == 0 {
-        return frame;
+        return;
     }
     // The glyph region is centered and capped, but the source icon may not
     // be square (custom PNGs are pre-pillarboxed, but older or migrated
@@ -731,32 +1013,33 @@ fn compose_frame(
         .min(frame_height.saturating_sub(8))
         .max(1) as u32;
     let scale = (max_edge as f32 / icon_width.max(icon_height) as f32).min(1.0);
-    let draw_width = ((icon_width as f32 * scale).round() as u32).max(1);
-    let draw_height = ((icon_height as f32 * scale).round() as u32).max(1);
-    let left = (frame_width as u32 - draw_width) / 2;
-    let top = (frame_height as u32 - draw_height) / 2;
+    let draw_width = round(icon_width as f32 * scale).max(1);
+    let draw_height = round(icon_height as f32 * scale).max(1);
+    let left = (frame_width as u32).saturating_sub(draw_width) / 2;
+    let top = (frame_height as u32).saturating_sub(draw_height) / 2;
+    let pixels = frame.as_chunks_mut::<4>().0;
+    let icon = icon.as_chunks::<4>().0;
     for y in 0..draw_height {
         for x in 0..draw_width {
             let source_x = (x * icon_width / draw_width).min(icon_width - 1);
             let source_y = (y * icon_height / draw_height).min(icon_height - 1);
-            let source = ((source_y * icon_width + source_x) * 4) as usize;
-            let destination = (((top + y) * frame_width as u32 + left + x) * 4) as usize;
-            let alpha = u32::from(icon[source + 3]);
-            for channel in 0..3 {
-                let source_value = u32::from(icon[source + (2 - channel)]);
-                let destination_value = u32::from(frame[destination + channel]);
-                frame[destination + channel] =
-                    ((source_value * alpha + destination_value * (255 - alpha)) / 255) as u8;
+            let source = icon.get((source_y * icon_width + source_x) as usize);
+            let target = pixels.get_mut(((top + y) * frame_width as u32 + left + x) as usize);
+            let (Some(&[red, green, blue, alpha]), Some(target)) = (source, target) else {
+                return;
+            };
+            let alpha = u32::from(alpha);
+            for (channel, value) in target.iter_mut().zip([blue, green, red]) {
+                *channel = ((u32::from(value) * alpha + u32::from(*channel) * (255 - alpha)) / 255) as u8;
             }
         }
     }
-    frame
 }
 
 unsafe fn create_bitmap(width: i32, height: i32, pixels: &[u8]) -> Hbitmap {
     let info = BitmapInfo {
         header: BitmapInfoHeader {
-            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            size: core::mem::size_of::<BitmapInfoHeader>() as u32,
             width,
             height: -height,
             planes: 1,
@@ -767,17 +1050,17 @@ unsafe fn create_bitmap(width: i32, height: i32, pixels: &[u8]) -> Hbitmap {
         },
         ..Default::default()
     };
-    let mut bits = std::ptr::null_mut();
+    let mut bits = core::ptr::null_mut();
     let bitmap = CreateDIBSection(
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         &info,
         DIB_RGB_COLORS,
         &mut bits,
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         0,
     );
     if !bitmap.is_null() && !bits.is_null() {
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+        core::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
     }
     bitmap
 }
@@ -787,9 +1070,7 @@ unsafe fn clear_icon_bitmap(window: Hwnd) {
     if !previous.is_null() {
         let _ = DeleteObject(previous);
     }
-    if let Ok(mut bitmap) = ICON_BITMAP.lock() {
-        *bitmap = 0;
-    }
+    ICON_BITMAP.set(0);
 }
 
 unsafe fn refresh_icon_window() -> isize {
@@ -802,9 +1083,7 @@ unsafe fn refresh_icon_window() -> isize {
         Err(-11) => {
             clear_icon_bitmap(window);
             let _ = ShowWindow(window, SW_HIDE);
-            if let Ok(mut background) = ICON_BACKGROUND.lock() {
-                *background = None;
-            }
+            ICON_BACKGROUND.set(None);
             return 0;
         }
         Err(error) => return error,
@@ -832,29 +1111,24 @@ unsafe fn refresh_icon_window() -> isize {
         return -8;
     }
     let _ = ShowWindow(window, SW_HIDE);
-    let cached = ICON_BACKGROUND.lock().ok().and_then(|background| {
+    let cached = ICON_BACKGROUND.with(|background| {
         background
             .as_ref()
-            .and_then(|(cached_width, cached_height, pixels)| {
-                (*cached_width == width && *cached_height == height).then(|| pixels.clone())
-            })
+            .filter(|(cached_width, cached_height, _)| *cached_width == width && *cached_height == height)
+            .and_then(|(_, _, pixels)| Bytes::copy_of(pixels))
     });
-    let background = match cached {
-        Some(background) => Some(background),
-        None => {
-            // Wait one vsync frame after hiding so DWM drops the previous glyph before capture.
-            unsafe { Sleep(16) };
-            capture_background(rect)
-        }
-    };
-    let Some(background) = background else {
+    let frame = cached.or_else(|| {
+        // Wait one vsync frame after hiding so DWM drops the previous glyph before capture.
+        Sleep(16);
+        let background = capture_background(rect)?;
+        ICON_BACKGROUND.set(Bytes::copy_of(&background).map(|copy| (width, height, copy)));
+        Some(background)
+    });
+    let Some(mut frame) = frame else {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         return -5;
     };
-    if let Ok(mut cached) = ICON_BACKGROUND.lock() {
-        *cached = Some((width, height, background.clone()));
-    }
-    let frame = compose_frame(width, height, background, icon_width, icon_height, &icon);
+    compose_frame(width, height, &mut frame, icon_width, icon_height, &icon);
     let bitmap = create_bitmap(width, height, &frame);
     if bitmap.is_null() {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
@@ -862,9 +1136,12 @@ unsafe fn refresh_icon_window() -> isize {
     }
     clear_icon_bitmap(window);
     let _ = SendMessageW(window, STM_SETIMAGE, IMAGE_BITMAP, bitmap as isize);
-    if let Ok(mut current) = ICON_BITMAP.lock() {
-        *current = bitmap as usize;
+    // The control shows its own copy of a bitmap with alpha, and `clear_icon_bitmap` frees only what the control
+    // has. Without this, each refresh leaked one bitmap into Explorer.
+    if SendMessageW(window, STM_GETIMAGE, IMAGE_BITMAP, 0) as Hbitmap != bitmap {
+        let _ = DeleteObject(bitmap);
     }
+    ICON_BITMAP.set(bitmap as usize);
     let _ = SetWindowPos(
         window,
         HWND_TOPMOST,
@@ -875,29 +1152,21 @@ unsafe fn refresh_icon_window() -> isize {
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-    let _ = InvalidateRect(window, std::ptr::null(), 0);
+    let _ = InvalidateRect(window, core::ptr::null(), 0);
     1
 }
 
 unsafe fn shutdown_icon_window() {
     ICON_REFRESH_PENDING.store(false, Ordering::Release);
-    let window = ICON_WINDOW
-        .lock()
-        .ok()
-        .map(|slot| *slot as Hwnd)
-        .unwrap_or(std::ptr::null_mut());
+    let window = ICON_WINDOW.with(|slot| *slot as Hwnd);
     if !window.is_null() {
         clear_icon_bitmap(window);
         let _ = ShowWindow(window, SW_HIDE);
         let _ = SendMessageW(window, WM_CLOSE, 0, 0);
         let _ = DestroyWindow(window);
     }
-    if let Ok(mut slot) = ICON_WINDOW.lock() {
-        *slot = 0;
-    }
-    if let Ok(mut background) = ICON_BACKGROUND.lock() {
-        *background = None;
-    }
+    ICON_WINDOW.set(0);
+    ICON_BACKGROUND.set(None);
 }
 
 fn point_is_in_start_button(point: &Point) -> bool {
@@ -917,10 +1186,7 @@ fn point_is_in_search_button(point: &Point) -> bool {
 }
 
 fn has_active_icon() -> bool {
-    ICON_BITMAP
-        .lock()
-        .map(|bitmap| *bitmap != 0)
-        .unwrap_or(false)
+    ICON_BITMAP.with(|bitmap| *bitmap != 0)
 }
 
 unsafe fn notify_start_click(message: u32, point: &Point) -> bool {
@@ -978,7 +1244,7 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                 CONTROL_DISABLE_WIN_HOTKEY => {
                     let mut disabled = false;
                     for id in 0..=16 {
-                        if UnregisterHotKey(std::ptr::null_mut(), id) != 0 {
+                        if UnregisterHotKey(core::ptr::null_mut(), id) != 0 {
                             disabled = true;
                         }
                     }
@@ -988,9 +1254,7 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
                 }
                 CONTROL_START_RECT_LEFT => {
                     START_RECT_READY.store(false, Ordering::Release);
-                    if let Ok(mut background) = ICON_BACKGROUND.lock() {
-                        *background = None;
-                    }
+                    ICON_BACKGROUND.set(None);
                     START_RECT_LEFT.store(message.lparam as i32, Ordering::Relaxed);
                     message.message = WM_NULL;
                 }
@@ -1129,16 +1393,14 @@ pub unsafe extern "system" fn PrismShellGetMessageHook(
             // Wallpaper, theme, or layout changes behind the Start button
             // invalidate the cached capture. Coalesce into a posted refresh so
             // Explorer's WM_SETTINGCHANGE processing never blocks on a capture.
-            if let Ok(mut cached) = ICON_BACKGROUND.lock() {
-                *cached = None;
-            }
+            ICON_BACKGROUND.set(None);
             if !ICON_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
                 let _ = PostMessageW(message.hwnd, message_id, CONTROL_START_ICON_REFRESH, 0);
             }
         }
     }
 
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    CallNextHookEx(core::ptr::null_mut(), code, wparam, lparam)
 }
 
 /// Explorer invokes this callback before taskbar mouse messages reach the
@@ -1171,5 +1433,5 @@ pub unsafe extern "system" fn PrismShellMouseHook(
         report_taskbar_pointer(bridge_message_id());
     }
 
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    CallNextHookEx(core::ptr::null_mut(), code, wparam, lparam)
 }
