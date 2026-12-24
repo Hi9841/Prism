@@ -245,3 +245,8 @@
     `DwmFlush` and `RedrawWindow` on each vertical blank. Patch 33 came out in 1.0.24 to find a palette
     freeze. The freeze came back on 1.0.24 without it, and its cause was a full reload of the old file
     index, so the patch was not at fault.
+42. `src/platform/windows/directx_renderer.rs` (`PathIntermediate`) and
+    `src/platform/windows/directx_devices.rs` (`get_adapter_and_device`): the two window-sized textures
+    for path drawing (one with 4x MSAA: 20 bytes a pixel together) are made by the first path that a
+    window draws, not with the window. Prism draws no paths. And the device that proves that an adapter
+    supports Direct3D 11 is the one that GPUI uses; before, it was dropped and made again.
