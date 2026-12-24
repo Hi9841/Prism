@@ -11,10 +11,11 @@ use std::time::Instant;
 use neo_frizbee::{Config, Matcher, Pattern, PatternConfig, SortStrategy, SIMD_CHUNK_BYTES};
 use rayon::prelude::*;
 
+use super::segment::PathReader;
 use super::{
     Inner, Segment, VolumeSlot, CANCEL_CHECK_INTERVAL, CLOSE_EDIT_STEP, CLOSE_TYPO_SCORE,
     FLAG_DEAD, FLAG_DIRECTORY, FLAG_EXCLUDED, FLAG_PENALTY_MASK, MAX_SCAN_THREADS,
-    MIN_ROWS_PER_THREAD, MIN_TYPO_QUERY_CHARS, NONE, NO_PLACES, PENALTY_STEP, PROBE_TOKENS,
+    MIN_ROWS_PER_THREAD, MIN_TYPO_QUERY_CHARS, NO_PLACES, PENALTY_STEP, PROBE_TOKENS,
     TYPO_FAR, TYPO_MAX_CHUNKS,
 };
 use crate::catalog::search::{is_strong_match, name_score, DIRECTORY_BONUS};
@@ -150,13 +151,14 @@ fn starts_with_subsequence(name: &str, token: &str) -> bool {
 }
 
 impl Segment {
-    pub(super) fn candidate(&self, hit: &Hit) -> CandidateEntry {
+    /// `paths` is of this segment.
+    pub(super) fn candidate(&self, hit: &Hit, paths: &mut PathReader<'_>) -> CandidateEntry {
         let entry = hit.index as usize;
         let is_directory = self.flags_of(entry) & FLAG_DIRECTORY != 0;
         CandidateEntry {
             id: i64::from(self.slot) << 32 | i64::from(hit.index),
-            display_path: self.path_of(hit.index),
-            lower_name: self.name_str(hit.name as usize).to_string(),
+            display_path: paths.path(hit.index),
+            lower_name: self.names().text(hit.name as usize).to_string(),
             is_directory,
         }
     }
@@ -175,22 +177,17 @@ impl Inner {
                 if left.name == right.name {
                     return Ordering::Equal;
                 }
-                let seg = self.seg(left.seg);
-                let base_n = seg.base.names_ends.len() as u32;
-                if left.name < base_n && right.name < base_n {
+                let base_names = self.seg(left.seg).base_names() as u32;
+                if left.name < base_names && right.name < base_names {
                     // `Base` names are sorted strictly ascending by `(byte_len, lex)`.
                     return left.name.cmp(&right.name);
                 }
-                let left_name = seg.name_str(left.name as usize);
-                let right_name = seg.name_str(right.name as usize);
-                return left_name
-                    .len()
-                    .cmp(&right_name.len())
-                    .then_with(|| left_name.cmp(right_name));
             }
-            let left_name = self.seg(left.seg).name_str(left.name as usize);
-            let right_name = self.seg(right.seg).name_str(right.name as usize);
-            left_name.len().cmp(&right_name.len()).then_with(|| left_name.cmp(right_name))
+            let (left_seg, right_seg) = (self.seg(left.seg), self.seg(right.seg));
+            let (left_name, right_name) = (left.name as usize, right.name as usize);
+            left_seg.name_len(left_name).cmp(&right_seg.name_len(right_name)).then_with(|| {
+                left_seg.names().text(left_name).cmp(right_seg.names().text(right_name))
+            })
         })
     }
 
@@ -247,8 +244,7 @@ impl Inner {
     ) -> Vec<Hit> {
         let mut hits = Vec::new();
         for segment in self.segments() {
-            let base_total = segment.base.names_ends.len();
-            let start = (segment.base.len_offsets[query.min_name_bytes.min(256)] as usize).min(base_total);
+            let std::ops::Range { start, end: base_total } = segment.base_names_from_len(query.min_name_bytes);
             let span = base_total.saturating_sub(start);
             let shared_floor = AtomicU64::new(pack_floor(i32::MIN, u32::MAX));
             let threads = scan_threads()
@@ -273,7 +269,7 @@ impl Inner {
                     })
                     .collect()
             };
-            if !segment.delta.names_ends.is_empty() && !is_cancelled() {
+            if segment.name_count() > base_total && !is_cancelled() {
                 found.extend(self.scan_delta(segment, query, wanted, is_cancelled));
             }
             self.keep_best(&mut found, wanted);
@@ -294,9 +290,8 @@ impl Inner {
         shared_floor: &AtomicU64,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Hit> {
-        let masks = segment.base.names_masks.as_slice();
-        let ends = segment.base.names_ends.as_slice();
-        let names_text = &segment.base.names_text;
+        let masks = segment.base.masks.as_slice();
+        let mut names = segment.names();
         let query_mask = query.mask;
 
         let mut hits = Vec::new();
@@ -332,12 +327,10 @@ impl Inner {
                     }
                 }
                 for name in i..chunk_end {
-                    if masks[name] & query_mask != query_mask {
+                    if segment.name_mask(name) & query_mask != query_mask {
                         continue;
                     }
-                    let start = if name == 0 { 0 } else { ends[name - 1] as usize };
-                    let text = names_text.slice(start, ends[name] as usize);
-                    let Some(base_score) = query.base_score(text) else {
+                    let Some(base_score) = query.base_score(names.text(name)) else {
                         continue;
                     };
                     let name_u32 = name as u32;
@@ -381,16 +374,8 @@ impl Inner {
         hidden: &mut usize,
     ) {
         let name_u32 = name as u32;
-        let total_entries = segment.entries();
-        let mut entry = segment.name_head(name);
-        let mut steps = 0usize;
-        while entry != NONE && steps < total_entries {
-            steps += 1;
+        for entry in segment.entries_of(name) {
             let current = entry as usize;
-            if current >= total_entries {
-                break;
-            }
-            entry = segment.next_of(current);
             let flags = segment.flags_of(current);
             if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
                 continue;
@@ -453,24 +438,23 @@ impl Inner {
         wanted: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Hit> {
-        let base_names = segment.base.names_ends.len();
+        let mut names = segment.names();
         let mut hits = Vec::new();
         let mut floor = i32::MIN;
         let mut hidden = 0usize;
-        for local in 0..segment.delta.names_ends.len() {
+        for (local, name) in (segment.base_names()..segment.name_count()).enumerate() {
             if local % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
                 return Vec::new();
             }
-            if segment.delta.names_masks[local] & query.mask != query.mask {
+            if segment.name_mask(name) & query.mask != query.mask {
                 continue;
             }
-            let text = segment.delta.name_str(local);
-            let Some(base_score) = query.base_score(text) else {
+            let Some(base_score) = query.base_score(names.text(name)) else {
                 continue;
             };
             self.expand_delta_name(
                 segment,
-                base_names + local,
+                name,
                 base_score,
                 wanted,
                 &mut hits,
@@ -495,16 +479,8 @@ impl Inner {
         floor: &mut i32,
         hidden: &mut usize,
     ) {
-        let total_entries = segment.entries();
-        let mut entry = segment.name_head(name);
-        let mut steps = 0usize;
-        while entry != NONE && steps < total_entries {
-            steps += 1;
+        for entry in segment.entries_of(name) {
             let current = entry as usize;
-            if current >= total_entries {
-                break;
-            }
-            entry = segment.next_of(current);
             let flags = segment.flags_of(current);
             if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
                 continue;
@@ -538,7 +514,7 @@ impl Inner {
             let segment = self.seg(hit.seg);
             let directory = segment.flags_of(hit.index as usize) & FLAG_DIRECTORY != 0;
             is_strong_match(
-                segment.name_str(hit.name as usize),
+                segment.names().text(hit.name as usize),
                 directory,
                 query.tokens,
                 query.full,
@@ -552,7 +528,8 @@ impl Inner {
         name: usize,
         closeness: &mut Closeness,
     ) -> Option<i32> {
-        let text = segment.name_str(name);
+        let mut names = segment.names();
+        let text = names.text(name);
         let distance = closeness.distance(text)?;
         Some(closeness.base + (TYPO_FAR - distance) as i32 * CLOSE_EDIT_STEP - text.len().min(80) as i32)
     }
@@ -598,49 +575,21 @@ impl Inner {
         admitted_ids.sort_unstable();
         let mut hits = Vec::new();
         let min_typo_bytes = query.full_chars.saturating_sub(1);
-        let base_total = segment.base.names_ends.len();
-        let base_start = (segment.base.len_offsets[min_typo_bytes.min(256)] as usize).min(base_total);
-        self.typo_hits_in_pool(
-            segment,
-            segment.base.names_text.as_bytes(),
-            segment.base.names_ends.as_slice(),
-            segment.base.names_masks.as_slice(),
-            base_start..base_total,
-            0,
-            query,
-            wanted,
-            &admitted_ids,
-            is_cancelled,
-            &mut hits,
-        );
-        if !segment.delta.names_ends.is_empty() && !is_cancelled() {
-            self.typo_hits_in_pool(
-                segment,
-                segment.delta.names_text.as_bytes(),
-                &segment.delta.names_ends,
-                &segment.delta.names_masks,
-                0..segment.delta.names_ends.len(),
-                base_total,
-                query,
-                wanted,
-                &admitted_ids,
-                is_cancelled,
-                &mut hits,
-            );
+        let base = segment.base_names_from_len(min_typo_bytes);
+        let added = segment.base_names()..segment.name_count();
+        self.typo_hits_among(segment, base, query, wanted, &admitted_ids, is_cancelled, &mut hits);
+        if !added.is_empty() && !is_cancelled() {
+            self.typo_hits_among(segment, added, query, wanted, &admitted_ids, is_cancelled, &mut hits);
         }
         self.rank(&mut hits, wanted);
         hits
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn typo_hits_in_pool(
+    fn typo_hits_among(
         &self,
         segment: &Segment,
-        text: &[u8],
-        ends: &[u32],
-        masks: &[u32],
         range: std::ops::Range<usize>,
-        name_offset: usize,
         query: &NameQuery<'_>,
         wanted: usize,
         admitted: &[u32],
@@ -670,25 +619,20 @@ impl Inner {
                 return Vec::new();
             }
             let mut closeness = Closeness::new(query);
+            let mut names = segment.names();
             let mut found = Vec::new();
             for idx in lo..hi {
                 if (idx - lo).is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled() {
                     return Vec::new();
                 }
-                if (query.mask & !masks[idx]).count_ones() > budget {
+                if (query.mask & !segment.name_mask(idx)).count_ones() > budget {
                     continue;
                 }
-                let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
-                let end = ends[idx] as usize;
-                let length = end.saturating_sub(start);
-                if length < min_typo_bytes || length > MAX_TYPO_BYTES {
+                let name = names.text(idx);
+                if name.len() < min_typo_bytes || name.len() > MAX_TYPO_BYTES {
                     continue;
                 }
-                let Some(name_str) = text.get(start..end).and_then(|s| std::str::from_utf8(s).ok())
-                else {
-                    continue;
-                };
-                if let Some(dist) = closeness.distance(name_str) {
+                if let Some(dist) = closeness.distance(name) {
                     found.push((idx as u32, dist));
                 }
             }
@@ -706,17 +650,11 @@ impl Inner {
 
         let mut packed_text = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(surviving.len());
-        for &(local, _) in &surviving {
-            let idx = local as usize;
-            let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
-            let end = ends[idx] as usize;
-            let off = packed_text.len();
-            if let Some(slice) = text.get(start..end) {
-                packed_text.extend_from_slice(slice);
-                spans.push((off, slice.len()));
-            } else {
-                spans.push((off, 0));
-            }
+        let mut names = segment.names();
+        for &(name, _) in &surviving {
+            let text = names.text(name as usize).as_bytes();
+            spans.push((packed_text.len(), text.len()));
+            packed_text.extend_from_slice(text);
         }
         packed_text.resize(packed_text.len() + SIMD_CHUNK_BYTES, 0);
 
@@ -744,38 +682,29 @@ impl Inner {
         });
 
         let close_base = CLOSE_TYPO_SCORE * query.tokens.len() as i32;
-        let total_entries = segment.entries();
-        let is_base_pool = name_offset == 0;
+        let is_base_pool = range.start < segment.base_names();
         let mut floor_score = i32::MIN;
         let mut floor_name = u32::MAX;
 
         for found in matches {
-            let (local, distance) = surviving[found.index as usize];
-            let name = name_offset + local as usize;
+            let (name, distance) = surviving[found.index as usize];
             let text_len = spans[found.index as usize].1;
             let name_rank =
                 close_base + (TYPO_FAR - distance) as i32 * CLOSE_EDIT_STEP - text_len.min(80) as i32;
             let max_score = name_rank + DIRECTORY_BONUS;
-            if (is_base_pool && pruned_by_floor(max_score, local, floor_score, floor_name))
+            if (is_base_pool && pruned_by_floor(max_score, name, floor_score, floor_name))
                 || (!is_base_pool && max_score < floor_score)
             {
                 continue;
             }
-            let mut entry = segment.name_head(name);
-            let mut steps = 0usize;
-            while entry != NONE && steps < total_entries {
-                steps += 1;
+            for entry in segment.entries_of(name as usize) {
                 let current = entry as usize;
-                if current >= total_entries {
-                    break;
-                }
-                entry = segment.next_of(current);
                 let flags = segment.flags_of(current);
                 if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 {
                     continue;
                 }
                 let score = self.close_entry_rank(name_rank, segment, current);
-                if (is_base_pool && pruned_by_floor(score, local, floor_score, floor_name))
+                if (is_base_pool && pruned_by_floor(score, name, floor_score, floor_name))
                     || (!is_base_pool && score < floor_score)
                 {
                     continue;
@@ -787,8 +716,8 @@ impl Inner {
                 }
                 hits.push(Hit {
                     score,
-                    index: current as u32,
-                    name: name as u32,
+                    index: entry,
+                    name,
                     seg: segment.slot,
                     typo: true,
                     places: NO_PLACES,
