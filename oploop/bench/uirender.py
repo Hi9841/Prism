@@ -58,10 +58,10 @@ def refresh_ms() -> float:
     return timing.period * 1000 / frequency.value
 
 
-def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
-    """Name, number of inputs, and steps of each phase."""
+def phases(scale: float, words: str = "") -> list[tuple[str, int, list[dict]]]:
+    """Name, number of inputs, and steps of each phase whose name has one of the words. `open` is always the first."""
     x, y = 320 * scale, 400 * scale
-    return [
+    every = [
         ("open", 1, [{"open": True}, {"wait": 900}]),
         ("arrow key", KEYS, [s for i in range(KEYS) for s in ({"key": "down" if i < 9 else "up"}, {"wait": 40})]),
         ("scroll", SCROLLS, [s for i in range(SCROLLS) for s in (
@@ -73,12 +73,13 @@ def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
         ("settings", 1, [{"click": [593 * scale, 44 * scale]}, {"wait": 700}, {"key": "escape"}, {"wait": 300}]),
         ("close, open", 1, [{"key": "escape"}, {"key": "escape"}, {"wait": 300}, {"open": True}, {"wait": 500}]),
     ]
+    return [phase for phase in every if phase[0] == "open" or any(word in phase[0] for word in words.split(","))]
 
 
-def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], list[float], float, list[float]]]:
+def run_once(spec: str, dpi: int, cores: int, fixture: Path, words: str) -> dict[str, tuple[list[float], list[float], float, list[float]]]:
     exe, *settings = spec.split("@")
     WORK.mkdir(parents=True, exist_ok=True)
-    plan = phases(dpi / 96)
+    plan = phases(dpi / 96, words)
     steps: list[dict] = [{"info": True}]
     for _, _, part in plan:
         steps += [*part, {"info": True}]
@@ -119,9 +120,9 @@ def main() -> None:
         runs: dict[str, list] = {exe: [] for exe in args.exes}
         for number in range(args.rounds):
             for exe in args.exes[:: 1 if number % 2 == 0 else -1]:
-                runs[exe].append(run_once(exe, dpi, args.cores, args.fixture))
+                runs[exe].append(run_once(exe, dpi, args.cores, args.fixture, args.phases))
         print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} cores, {args.rounds} rounds, a refresh takes {period:.2f} ms")
-        for name in [name for name, _, _ in phases(1) if any(word in name for word in args.phases.split(","))]:
+        for name, _, _ in phases(1, args.phases):
             for exe, results in runs.items():
                 frames = sorted(t for result in results for t in result[name][0]) or [0.0]
                 waits = sorted(t for result in results for t in result[name][1]) or [0.0]

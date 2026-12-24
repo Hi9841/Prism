@@ -63,8 +63,8 @@ const PW_RENDERFULLCONTENT: u32 = 2;
 struct ParityShell {
     hwnd: Cell<isize>,
     width: Cell<i32>,
-    /// The display scale to simulate (96 = 100%), from the scenario's `dpi`.
-    dpi: u32,
+    /// The display scale to simulate (96 = 100%), from the scenario's `dpi` or a `dpi` step.
+    dpi: Cell<u32>,
 }
 
 impl ParityShell {
@@ -111,7 +111,7 @@ impl bridge::Shell for ParityShell {
     fn present_palette(&self, cx: &mut App) -> BridgeResult<bool> {
         // Native moves run outside GPUI updates (see shell::GpuiShell::present).
         let hwnd = self.hwnd.get();
-        let (width, dpi) = (self.width.get(), self.dpi);
+        let (width, dpi) = (self.width.get(), self.dpi.get());
         cx.spawn(async move |_: &mut AsyncApp| {
             place(HWND(hwnd as *mut _), width, dpi);
             unsafe {
@@ -142,7 +142,7 @@ impl bridge::Shell for ParityShell {
     fn set_window_width(&self, width: u32, cx: &mut App) -> BridgeResult<()> {
         fixture::record("set_window_width", serde_json::json!({ "width": width }));
         self.width.set(width as i32);
-        let (hwnd, dpi) = (self.hwnd.get(), self.dpi);
+        let (hwnd, dpi) = (self.hwnd.get(), self.dpi.get());
         cx.spawn(async move |_: &mut AsyncApp| place(HWND(hwnd as *mut _), width as i32, dpi)).detach();
         Ok(())
     }
@@ -250,7 +250,10 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             Timer::after(Duration::from_millis(ms)).await;
             continue;
         }
-        if step.get("open").is_some() {
+        if let Some(dpi) = step.get("dpi").and_then(Value::as_u64) {
+            shell.dpi.set(dpi as u32);
+            simulate_display_scale(shell.hwnd(), shell.width.get(), dpi as u32);
+        } else if step.get("open").is_some() {
             cx.update(|cx| bridge::emit_event(BackendEvent::Toggle { open: true }, cx)).map_err(|e| e.to_string())?;
         } else if let Some(text) = step.get("type").and_then(Value::as_str) {
             let text = text.to_owned();
@@ -358,7 +361,7 @@ pub fn run(args: &[String]) {
     Application::new().with_assets(prism_ui::gfx::Assets).run(move |cx: &mut App| {
         prism_ui::components::text_input::bind_keys(cx);
         bridge::install_event_hub(cx);
-        let shell = Rc::new(ParityShell { hwnd: Cell::new(0), width: Cell::new(640), dpi });
+        let shell = Rc::new(ParityShell { hwnd: Cell::new(0), width: Cell::new(640), dpi: Cell::new(dpi) });
         cx.set_global(ShellHandle(shell.clone()));
         prism_ui::state::app::install(cx);
         prism_ui::state::palette::install(cx);
@@ -390,8 +393,8 @@ pub fn run(args: &[String]) {
         let any_window: AnyWindowHandle = window.into();
         let steps = scenario.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
         cx.spawn(async move |cx| {
-            if shell.dpi != 96 {
-                simulate_display_scale(shell.hwnd(), shell.width.get(), shell.dpi);
+            if dpi != 96 {
+                simulate_display_scale(shell.hwnd(), shell.width.get(), dpi);
             }
             crate::settings_loaded(cx).await;
             let calls_path = out.join(format!("{scenario_label}.calls.json"));

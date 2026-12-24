@@ -95,6 +95,7 @@ Steps (all from `parity.rs`):
 | `{"move": [x, y]}`, `{"down": [x, y]}`, `{"up": [x, y]}` | Hover and drags. |
 | `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. |
 | `{"wait": ms}` | Lets timers and animations finish. |
+| `{"dpi": 144}` | The display gets another scale while the window is open (96 = 100%). |
 | `{"capture": "name"}` | Waits 120 ms, writes `name.png`. |
 | `{"info": true}` | Prints window, client and GPUI bounds to `output.log` (use it when clicks miss). |
 
