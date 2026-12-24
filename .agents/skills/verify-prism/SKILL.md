@@ -102,8 +102,8 @@ Steps (all from `parity.rs`):
 
 Prefer keys over clicks: keys do not depend on layout. Clicks are client pixels of the 640 x 620
 window that the `base` fixture sets (`width: 640`, `viewZoom: 100`). Known click points: settings
-gear `[593, 44]`; in the settings sheet: theme Light `[481, 168]`, System `[355, 168]`, third
-accent (mint) `[397, 266]`, close X `[604, 34]`; footer power button `[604, 598]`.
+gear `[593, 44]`; in the settings sheet: theme Light `[568, 171]`, System `[372, 171]`, third
+accent (mint) `[397, 269]`, close X `[612, 34]`; footer power button `[604, 598]`.
 A click point that misses changes nothing, and the run still passes: always check the capture or
 `--expect` the call.
 
