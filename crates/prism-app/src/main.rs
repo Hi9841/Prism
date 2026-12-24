@@ -212,8 +212,13 @@ fn main() {
 /// the compiler knows that no allocation returns null.
 struct Heap;
 
+/// Says why, as the standard library does: an abort without a word looks like a corrupted stack (0xC0000409).
 #[cold]
-fn out_of_memory() -> ! {
+#[inline(never)]
+fn out_of_memory(size: usize) -> ! {
+    use std::io::Write;
+    // Neither the format nor the standard error stream allocates.
+    let _ = writeln!(std::io::stderr(), "memory allocation of {size} bytes failed");
     std::process::abort()
 }
 
@@ -222,19 +227,19 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline(never)]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let memory = unsafe { std::alloc::System.alloc(layout) };
-        if memory.is_null() { out_of_memory() } else { memory }
+        if memory.is_null() { out_of_memory(layout.size()) } else { memory }
     }
 
     #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let memory = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if memory.is_null() { out_of_memory() } else { memory }
+        if memory.is_null() { out_of_memory(layout.size()) } else { memory }
     }
 
     #[inline(never)]
     unsafe fn realloc(&self, memory: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         let memory = unsafe { std::alloc::System.realloc(memory, layout, new_size) };
-        if memory.is_null() { out_of_memory() } else { memory }
+        if memory.is_null() { out_of_memory(new_size) } else { memory }
     }
 
     #[inline(never)]
