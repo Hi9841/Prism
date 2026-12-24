@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
+use super::score::{MatchClass, Query, WORD_MATCH};
+
 const SKIP_CLASSES: &[&str] = &[
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
@@ -41,33 +43,30 @@ pub fn list() -> Vec<OpenWindow> {
     windows
 }
 
-pub fn search(
-    query: &super::score::Query,
-    windows: &[OpenWindow],
+pub fn search<'a>(
+    query: &Query,
+    windows: &'a [OpenWindow],
     limit: usize,
-) -> Vec<(OpenWindow, i32)> {
-    let mut ranked: Vec<(OpenWindow, i32)> = windows
-        .iter()
-        .filter_map(|window| {
-            let title_score = query.score(&window.title);
-            let process_score = query
-                .score(&window.process_name)
-                .map(|score| (score - 40).max(0));
-            match (title_score, process_score) {
-                (Some(title), Some(process)) => Some(title.max(process)),
-                (Some(title), None) => Some(title),
-                (None, Some(process)) if process > 0 => Some(process),
-                _ => None,
-            }
-            .map(|score| (window.clone(), score))
-        })
-        .collect();
+) -> Vec<(&'a OpenWindow, i32)> {
+    let mut ranked: Vec<(&OpenWindow, i32)> =
+        windows.iter().filter_map(|window| Some((window, window_score(query, window)?))).collect();
     ranked.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| a.0.title.to_lowercase().cmp(&b.0.title.to_lowercase()))
     });
     ranked.truncate(limit);
     ranked
+}
+
+/// A window is the whole answer when the query names its app: the program, or
+/// the last part of the title ("mod.rs - prism - Visual Studio Code"). The rest
+/// of a title is free text, so only literal word starts count there, as in a
+/// keyword.
+fn window_score(query: &Query, window: &OpenWindow) -> Option<i32> {
+    let program = window.process_name.rsplit_once('.').map_or(window.process_name.as_str(), |(stem, _)| stem);
+    let app = window.title.rsplit(" - ").next().unwrap_or_default();
+    let named = |text: &str| query.score(text).filter(|score| MatchClass::of(*score) >= MatchClass::Start);
+    named(program).max(named(app)).max(query.keyword_score(&window.title).map(|score| score.max(WORD_MATCH)))
 }
 
 pub fn focus(hwnd_value: i64) -> Result<(), String> {

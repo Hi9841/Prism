@@ -804,7 +804,10 @@ fn add_system_tool(
     if !path.is_file() {
         return;
     }
-    add_shell_tool_with_keywords(tools, id, title, subtitle, &path, None, icon_key, keywords);
+    // "devmgmt", "diskmgmt": the names people type in the Run box.
+    let command = file.split('.').next().unwrap_or(file);
+    let keywords: Vec<&str> = keywords.iter().copied().chain([command]).collect();
+    add_shell_tool_with_keywords(tools, id, title, subtitle, &path, None, icon_key, &keywords);
 }
 
 #[allow(clippy::too_many_arguments)]
