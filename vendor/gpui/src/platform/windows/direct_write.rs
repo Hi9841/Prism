@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 
 use crate::util::ResultExt;
 use anyhow::Result;
@@ -548,11 +548,14 @@ impl DirectWriteState {
             }
 
             let mut runs = Vec::new();
+            let mut clusters = Vec::new();
             let renderer_context = RendererContext {
                 text_system: self,
                 index_converter: StringIndexConverter::new(text),
                 runs: &mut runs,
                 width: 0.0,
+                clusters: &mut clusters,
+                right_to_left: false,
             };
             text_layout.Draw(
                 Some(&renderer_context as *const _ as _),
@@ -561,6 +564,13 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            if renderer_context.right_to_left {
+                clusters.sort_by(|a, b| {
+                    (a.left, a.right).partial_cmp(&(b.left, b.right)).unwrap_or(Ordering::Equal)
+                });
+            } else {
+                clusters = Vec::new();
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -569,6 +579,7 @@ impl DirectWriteState {
                 descent,
                 runs,
                 len: text.len(),
+                bidi_clusters: clusters,
             })
         }
     }
@@ -1086,6 +1097,10 @@ struct RendererContext<'t, 'a, 'b> {
     index_converter: StringIndexConverter<'a>,
     runs: &'b mut Vec<ShapedRun>,
     width: f32,
+    /// Of every run, because a right-to-left run can follow.
+    clusters: &'b mut Vec<BidiCluster>,
+    /// A right-to-left run came.
+    right_to_left: bool,
 }
 
 #[derive(Debug)]
@@ -1184,7 +1199,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1228,6 +1243,30 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         let cluster_map =
             unsafe { std::slice::from_raw_parts(desc.clusterMap, desc.stringLength as usize) };
 
+        // PRISM PATCH 48: the runs come in the order of the text. The origin of a
+        // right-to-left run is its right end: each glyph goes to the left of the one
+        // before, and its offset points to the left too. DirectWrite places it by the
+        // width that the font gives it, which kerning does not change. After such a run,
+        // the origin of any run is not the end of the run before.
+        let right_to_left = glyphrun.bidiLevel % 2 == 1;
+        context.right_to_left |= right_to_left;
+        let mut pen = if context.right_to_left { baselineoriginx } else { context.width };
+        let mut font_metrics = DWRITE_FONT_METRICS1::default();
+        let mut glyph_metrics = Vec::new();
+        if right_to_left {
+            glyph_metrics.resize(glyph_count, DWRITE_GLYPH_METRICS::default());
+            unsafe {
+                font_face.GetMetrics(&mut font_metrics);
+                font_face.GetDesignGlyphMetrics(
+                    glyph_ids.as_ptr(),
+                    glyph_count as u32,
+                    glyph_metrics.as_mut_ptr(),
+                    false,
+                )?;
+            }
+        }
+        let units_per_em = font_metrics.Base.designUnitsPerEm as f32;
+
         let mut cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
         let mut utf16_idx = desc.textPosition as usize;
         let mut glyph_idx = 0;
@@ -1235,6 +1274,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
             context.index_converter.advance_to_utf16_ix(utf16_idx);
             utf16_idx += cluster_utf16_len;
+            let cluster_index = context.index_converter.utf8_ix;
+            let cluster_pen = pen;
             for (cluster_glyph_idx, glyph_id) in glyph_ids
                 [glyph_idx..(glyph_idx + cluster_glyph_count)]
                 .iter()
@@ -1244,18 +1285,32 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let is_emoji = color_font
                     && is_color_glyph(font_face, id, &context.text_system.components.factory);
                 let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                let advance = glyph_advances[this_glyph_idx];
+                let offset = glyph_offsets[this_glyph_idx];
+                let position = if right_to_left {
+                    let font_advance = glyph_metrics[this_glyph_idx].advanceWidth as f32;
+                    let width = font_advance * glyphrun.fontEmSize / units_per_em;
+                    point(px(pen - width - offset.advanceOffset), px(-offset.ascenderOffset))
+                } else {
+                    point(px(pen + offset.advanceOffset), px(0.0))
+                };
                 glyphs.push(ShapedGlyph {
                     id,
-                    position: point(
-                        px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                        px(0.0),
-                    ),
-                    index: context.index_converter.utf8_ix,
+                    position,
+                    index: cluster_index,
                     is_emoji,
                 });
-                context.width += glyph_advances[this_glyph_idx];
+                pen += if right_to_left { -advance } else { advance };
+                context.width += advance;
             }
             glyph_idx += cluster_glyph_count;
+            context.index_converter.advance_to_utf16_ix(utf16_idx);
+            context.clusters.push(BidiCluster {
+                range: cluster_index..context.index_converter.utf8_ix,
+                left: px(cluster_pen.min(pen)),
+                right: px(cluster_pen.max(pen)),
+                right_to_left,
+            });
         }
         context.runs.push(ShapedRun { font_id, glyphs });
         Ok(())

@@ -319,7 +319,24 @@
     loop forever; now 11 to 46 ms. The journey `key-during-slow-frames` keeps it that way.
     The refresh interval is read when it is needed (1 us), not once at the start: a dock or a power-saving panel
     changes it.
-60. (48 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
+48. Hebrew and Arabic text. `src/platform/windows/direct_write.rs` (`DrawGlyphRun`) ignored the direction of a glyph
+    run, so every such name was drawn mirrored. The origin of a right-to-left run is its right end. Each glyph goes to
+    the left of the one before, by the width in the font (not the kerned one, which only moves the next glyph), and its
+    offsets point left and up. Upstream drops the vertical offset of every script; here right-to-left text uses it
+    (`src/text_system/line.rs`), the rest keeps its pixels. Thai tone marks above a vowel stay too low for that reason.
+    A line with such a run has a table of its character clusters from left to right (`LineLayout::bidi_clusters`);
+    for every other line it is empty, and all functions work as before. With the table:
+    - `x_for_index`, `index_for_x` and `closest_index_for_x` give the places of the caret and of a click;
+      `spans_for_range` gives the parts of a selection, `index_beside` the next place of the caret on the screen.
+    - `truncate_bidi_line` measures the line. `LineWrapper` adds up the widths of single characters, but Arabic
+      letters change their width when they join.
+    - `break_bidi_lines` splits a long text before it is shaped, because each line has an order of its own.
+    An index has one place, as `IDWriteTextLayout::HitTestTextPosition` gives it for the character that follows. Where
+    the direction changes, the caret passes over the other place. The underline of an IME composition can have a wrong
+    length in a line that also has right-to-left text.
+    `crates/prism-ui/tests/bidi_text.rs` compares the pixels, the caret, clicks and selections with DirectWrite for 15
+    names. `WindowTextSystem::new` is public for it.
+60. (49 to 59 are free.) `src/svg_renderer.rs`, `src/elements/svg.rs`:
     icons draw with a rasterizer of 100 lines, not with `resvg`, `usvg` and `tiny-skia`. All icons of Prism are strokes
     with round caps and joins. The build script of prism-ui reads the SVG files with `usvg` and writes the geometry in a
     compact format (`SvgRenderer` describes it); the app has no SVG parser. The mask is the area coverage of each line,

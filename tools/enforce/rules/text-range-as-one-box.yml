@@ -1,0 +1,17 @@
+language: rust
+files: ["crates/prism-*/src/**"]
+message: >-
+  Draw a range of text with `line.spans_for_range(range)`, or order the two positions with `min` and `max`. In Hebrew and
+  Arabic text the start of a range is to the right of its end, and a mixed name has a range in two parts: a selection
+  drawn from the x of its start to the x of its end was a box of negative width or covered the wrong letters.
+rule:
+  any:
+    - pattern: Bounds::from_corners($$$CORNERS)
+    - kind: range_expression
+  regex: "(?s)x_for_index.*x_for_index"
+bad:
+  - "fn f() { fill(Bounds::from_corners(point(x + line.x_for_index(range.start), top), point(x + line.x_for_index(range.end), bottom)), color); }"
+  - "fn f() { let span = line.x_for_index(range.start)..line.x_for_index(range.end); }"
+good:
+  - "fn f() { for span in line.spans_for_range(range) { fill(Bounds::from_corners(point(x + span.start, top), point(x + span.end, bottom)), color); } }"
+  - "fn f() { let (a, b) = (line.x_for_index(range.start), line.x_for_index(range.end)); Bounds::from_corners(point(a.min(b), top), point(a.max(b), bottom)) }"

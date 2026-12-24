@@ -16,6 +16,7 @@ the selected file or folder and adds it to Recent. Before the first index finish
   below every row that starts a word with the query, so late file results do not move a real match.
 - `file-gone`: the rows show at once, and a row whose file is gone leaves the list when its check says so.
 - `file-old-reply`: the reply for an older text never shows.
+- `file-right-to-left`: Hebrew and Arabic names read from the right, also in the search field and in messages.
 - `file-indexing`: with the index not ready, the search shows the indexing placeholder.
 - States not reached: a search error, thumbnails (the fixture has none), many pages of results.
 
@@ -41,6 +42,13 @@ Preconditions: `doctor: ready`.
   capture shows the other two rows, and Enter opens the first of them.
 - **Old reply.** Run `run file-old-reply`. The rows for `ho` come while `hosts` is typed. Neither
   capture shows `only-for-ho.txt`; `after-the-new-reply.png` shows the file `hosts`.
+- **Hebrew and Arabic.** Run `run rtl-names rtl-names-150 rtl-field rtl-toast` (fixture `rtl`, which answers `דוח` and
+  `تقرير`). In `hebrew.png` the row `דוח 2026 final.pdf` shows, from the left: 2026, the Hebrew word, final.pdf.
+  `(דוח) [סופי]` has each bracket around its word. The long name ends in "..." at the right end, as Windows draws it.
+  In `arabic.png` the letters join and the marks sit on their letters. `rtl-field`: `word-selected` and
+  `selected-in-hebrew` show the last word and its last two letters, at the left end of the Hebrew text;
+  `selected-both-ways` has two parts with one free letter between them; the `ב` is one letter in from the left, the
+  `1` where the click was. The positions are proven against DirectWrite in `crates/prism-ui/tests/bidi_text.rs`.
 - **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows
   Folder Contents (Desktop, Documents, `notes.txt`) and no Quick Access rows.
 - **Indexing.** Run `run file-search-indexing` (fixture `empty`). `indexing.png` shows "Searching
