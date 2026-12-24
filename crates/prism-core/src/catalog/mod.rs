@@ -1257,7 +1257,7 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
                 let save_index = index.clone();
                 let _ = crate::runtime::spawn_blocking(move || save_index.save_snapshot("timer", false)).await;
             }
-            tokio::time::sleep(VOLUME_DISCOVERY_INTERVAL).await;
+            crate::runtime::sleep(VOLUME_DISCOVERY_INTERVAL).await;
         }
     });
 }

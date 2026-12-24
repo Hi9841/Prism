@@ -1,6 +1,6 @@
 //! Direct backend surface into `prism-core`.
 //!
-//! Blocking work runs on `prism-core`'s Tokio runtime so it never blocks the
+//! Blocking work runs on `prism-core`'s runtime so it never blocks the
 //! UI thread. Window operations go to the [`Shell`] that `prism-app` installs
 //! as a GPUI global.
 
