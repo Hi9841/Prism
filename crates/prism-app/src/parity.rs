@@ -405,7 +405,11 @@ pub fn run(args: &[String]) {
     });
 }
 
+/// A color as `#rrggbb`, or `transparent`: then only what Prism itself draws is in the window.
 fn parse_hex(hex: &str) -> gpui::Rgba {
+    if hex == "transparent" {
+        return gpui::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    }
     let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x1c1d22);
     gpui::Rgba {
         r: ((value >> 16) & 0xff) as f32 / 255.0,

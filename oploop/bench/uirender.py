@@ -17,11 +17,15 @@ layout, drawing, and everything that the input starts. `--dpi` simulates the dis
 200%, a window of 1280 physical pixels), and `--cores` limits the process to that many processor cores.
 `exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
 exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds.
+
+The phase `steady scroll` turns the wheel again before the last turn's motion ends, so each refresh of the display
+needs a new frame. `missed` counts the refreshes between the first and the last frame that got none.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes as C
 import json
 import os
 import re
@@ -36,9 +40,22 @@ FIXTURE = REPO / ".agents/skills/verify-prism/fixtures/base.json"
 WORK = REPO / "target/tmp/bench/uirender"
 FRAME = re.compile(r"frame duration: ([0-9.]+)(ns|µs|ms|s)")
 INPUT = re.compile(r"input to frame: ([0-9.]+)(ns|µs|ms|s)")
+SHOWN = re.compile(r"frame shown at: ([0-9.]+)(ns|µs|ms|s)")
 CYCLES = re.compile(r"parity-info cycles=(\d+)")
 UNIT_MS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
-KEYS, SCROLLS = 16, 5
+KEYS, SCROLLS, STEADY = 16, 5, 24
+
+
+def refresh_ms() -> float:
+    """The refresh period of the display, from the desktop compositor."""
+    class Timing(C.Structure):
+        _pack_ = 1
+        _fields_ = [("size", C.c_uint32), ("rate", C.c_uint32 * 2), ("period", C.c_uint64), ("rest", C.c_uint8 * 300)]
+    timing, frequency = Timing(), C.c_uint64()
+    timing.size = 0x128
+    C.WinDLL("dwmapi").DwmGetCompositionTimingInfo(None, C.byref(timing))
+    C.WinDLL("kernel32").QueryPerformanceFrequency(C.byref(frequency))
+    return timing.period * 1000 / frequency.value
 
 
 def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
@@ -49,6 +66,8 @@ def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
         ("arrow key", KEYS, [s for i in range(KEYS) for s in ({"key": "down" if i < 9 else "up"}, {"wait": 40})]),
         ("scroll", SCROLLS, [s for i in range(SCROLLS) for s in (
             {"wheel": [x, y, 300 if i % 2 == 0 else -300]}, {"wait": 220})]),
+        ("steady scroll", STEADY, [s for i in range(STEADY) for s in (
+            {"wheel": [x, y, 200 if i // 6 % 2 == 0 else -200]}, {"wait": 1})] + [{"wait": 300}]),
         ("typing", 6, [s for c in "report" for s in ({"type": c}, {"wait": 160})] + [{"wait": 100}]),
         ("menu", 1, [{"key": "shift-f10"}, {"wait": 400}, {"key": "escape"}, {"wait": 300}]),
         ("settings", 1, [{"click": [593 * scale, 44 * scale]}, {"wait": 700}, {"key": "escape"}, {"wait": 300}]),
@@ -56,7 +75,7 @@ def phases(scale: float) -> list[tuple[str, int, list[dict]]]:
     ]
 
 
-def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], list[float], float]]:
+def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[list[float], list[float], float, list[float]]]:
     exe, *settings = spec.split("@")
     WORK.mkdir(parents=True, exist_ok=True)
     plan = phases(dpi / 96)
@@ -81,7 +100,8 @@ def run_once(spec: str, dpi: int, cores: int, fixture: Path) -> dict[str, tuple[
     result = {}
     for index, (name, inputs, _) in enumerate(plan):
         frames, waits = ([float(t) * UNIT_MS[u] for t, u in kind.findall(parts[index + 1])] for kind in (FRAME, INPUT))
-        result[name] = (frames, waits, (marks[index + 1] - marks[index]) / inputs / 1e6)
+        shown = [float(t) * UNIT_MS[u] for t, u in SHOWN.findall(parts[index + 1])]
+        result[name] = (frames, waits, (marks[index + 1] - marks[index]) / inputs / 1e6, shown)
     return result
 
 
@@ -94,21 +114,25 @@ def main() -> None:
     parser.add_argument("--phases", default="", help="only the phases that contain one of these words, comma separated")
     parser.add_argument("--fixture", type=Path, default=FIXTURE)
     args = parser.parse_args()
+    period = refresh_ms()
     for dpi in map(int, args.dpi.split(",")):
         runs: dict[str, list] = {exe: [] for exe in args.exes}
         for number in range(args.rounds):
             for exe in args.exes[:: 1 if number % 2 == 0 else -1]:
                 runs[exe].append(run_once(exe, dpi, args.cores, args.fixture))
-        print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} cores, {args.rounds} rounds")
+        print(f"scale {dpi * 100 // 96}%, {args.cores or 'all'} cores, {args.rounds} rounds, a refresh takes {period:.2f} ms")
         for name in [name for name, _, _ in phases(1) if any(word in name for word in args.phases.split(","))]:
             for exe, results in runs.items():
                 frames = sorted(t for result in results for t in result[name][0]) or [0.0]
                 waits = sorted(t for result in results for t in result[name][1]) or [0.0]
                 cycles = [result[name][2] for result in results]
+                gaps = [(b - a) / period for result in results for a, b in zip(result[name][3], result[name][3][1:])]
+                missed, needed = sum(max(0, round(gap) - 1) for gap in gaps), sum(gaps)
+                steady = f"  missed {missed} of {needed:.0f} refreshes;" if name == "steady scroll" and needed else ""
                 label = Path(exe.split("@")[0]).stem + "".join("@" + s for s in exe.split("@")[1:])
-                print(f"  {name:12} {label:34} {len(frames) / args.rounds:5.0f} frames, median {statistics.median(frames):6.2f}"
+                print(f"  {name:13} {label:34} {len(frames) / args.rounds:5.0f} frames, median {statistics.median(frames):6.2f}"
                       f"  p95 {frames[int(len(frames) * 0.95)]:6.2f}  max {frames[-1]:6.2f} ms;"
-                      f"  input to frame {statistics.median(waits):5.1f} (max {waits[-1]:5.1f}) ms;"
+                      f"{steady}  input to frame {statistics.median(waits):5.1f} (max {waits[-1]:5.1f}) ms;"
                       f"  {statistics.median(cycles):7.1f} ({min(cycles):.1f}-{max(cycles):.1f}) Mcycles an input")
 
 

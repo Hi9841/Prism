@@ -110,6 +110,9 @@ pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// The zero of the times that a bench compares between lines.
+pub static MEASURING_SINCE: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
 /// Prints the time since `start` when `ZED_MEASUREMENTS` is set.
 pub fn measured(label: &str, start: std::time::Instant) {
     static ENABLED: std::sync::LazyLock<bool> =

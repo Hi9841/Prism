@@ -1093,6 +1093,7 @@ impl Window {
                             })
                             .log_err();
                     });
+                    crate::util::measured("frame shown at", *crate::util::MEASURING_SINCE);
                     // The first frame after an input shows what it changed.
                     let input = last_input_timestamp.get();
                     if input != measured_input {
