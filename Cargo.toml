@@ -24,7 +24,19 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.prism-app]
+opt-level = "z"
+
 [profile.release.package.prism-core]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.crc32fast]
 opt-level = 3
 
 [profile.release.package.neo_frizbee]
