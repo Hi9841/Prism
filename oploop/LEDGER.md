@@ -2027,3 +2027,70 @@ type, sometimes not within 500 ms (2 of 48 cycles on the base).
 Only the real app can prove: J-001 and J-002 on the live index (expected: about 220 MiB private all the time, no
 319 MiB state, far fewer than 100 MB writes per 10 minutes on a quiet PC), 28 fewer threads (24 rayon, 4 tokio),
 and the show path of the real shell with J-004.
+
+## Session 2026-12-24 (K): a tenth of the memory, a new file search, a smaller index
+
+Owner: "100 times faster ... 100 times lighter, less resources, faster search, smaller indexes". 100 times is not
+possible everywhere; it was the direction. Base: `03fe92ad` (session J and the UI pass, on 1.1.0). Branch `ui-polish`.
+Six agents on their own branches (A to F), an independent review of the storage layer, and a review of every branch
+before its merge. The owner's rule for this session: off-screen `--parity` runs only. The real app did not run.
+
+### All steps together (parity mode, interleaved, `score.py` and `uiidle.py`)
+
+| Metric | 1.1.0 | 03fe92ad | Now (`f97e255e`) | n a side |
+|---|---|---|---|---|
+| prism.exe | 12,277,760 bytes | 11,665,408 | 6,947,328 | exact |
+| Private memory, hidden | 78.8 MiB | 71.0 | 7.5 | 3 |
+| Working set, hidden | 63.3 MiB | 62.4 | 24.5 | 3 |
+| Threads, hidden | 115 | 114 | 13 | 3 |
+| GPU memory | 19.4 MiB | 19.4 | 0 | 3 |
+| CPU, open and idle | 17.4 ms/s (13.9-20.6) | - | 0.41 (0.40-0.42) | 4 |
+| CPU, hidden | 4.56 ms/s (4.39-4.90) | - | 0.00 | 4 |
+| Context switches, hidden | 250 /s | - | 0 | 4 |
+| Frame, typed key | - | 1.46 ms | 0.92 | 3 |
+| Search cases, right row first (of 238) | 176 | 233 | 233 | exact |
+
+The start times are not comparable: the parity runner waited a fixed 400 ms before the first open, and waits for the
+settings now. With that wait taken off, agent D measured 214 -> 87 ms (n=8, median). Parity mode has no index, no
+hooks and no Explorer bridge: the real app takes more memory than this.
+
+### Kept
+
+| Step | Branch | Before | After |
+|---|---|---|---|
+| K-A index format v7: packed arrays, one compressed name table, an append-only change log | `opt-a` | 41 bytes an entry; 102 MB written at each save | 14.9 bytes an entry; about 600 bytes for a small save |
+| K-B file search: one thread, a letter and triple filter stored in the index, no `neo_frizbee`, no wait between keys | `opt-b` | typed key 1,615 us, 12.8 Mcycles (865,299 entries) | 112 us, 0.47 Mcycles |
+| K-C generated folders are not indexed (built programs still are); journal reads on a change notification | `opt-c` | 2,471,961 entries | 899,219 |
+| K-D the window is drawn on the CPU (patches 44 to 47), a frame only when something changed | `opt-d` | private 70 MiB, 113 threads, 299 switches/s while open | 7.5 MiB, 13 threads, 10 switches/s |
+| K-E exe size: no `image`, no `usvg` at run time, a `no_std` Explorer hook, size options | `opt-e` | 11,665,408 bytes | 8,131,072 bytes |
+| K-F Phase 1 keys, shared rows, saved tool and settings lists read in a child process, gated mouse hook | `opt-f` | Phase 1 key 224 us; 6 timers and hooks while hidden | 28 us; the update check |
+
+Proof of equal results: 6,000 generated file queries and 5,000 typing errors against the old engine (the only
+difference is the new tie rule: a program before its build by-products), 47,193 Phase 1 queries byte-identical,
+171 captures within 4 of 255 levels of Direct3D, and the same backend calls in all 41 journeys.
+
+### Found by the reviews, and fixed
+
+- A full save lost the contents of a folder that came back while the save ran (new in K-A). The random test skipped
+  the case on purpose; it covers it now, and the old condition fails it within 62 steps.
+- A failed save wrote the whole index again every 15 s. A damaged volume with no journal was never repaired.
+- `GetMessageW` returns posted messages before input: with frames as posted messages, an animation of slow frames kept
+  keys waiting for up to 3 s, and the app could not quit (patch 47).
+- `ArcCow` derived `PartialEq` and `Hash`, so a constant and an equal text made at run time were different
+  `SharedString`s (patch 68; rule `derived-identity`).
+- The Explorer hook leaked one bitmap at each refresh of the Start icon (rule `static-image-copy`).
+
+### Rejected
+
+- WARP in place of the graphics driver: `Present` returns before its workers finish. With them counted, a frame takes
+  14 to 16 ms.
+- Search results kept between keys, letter-pair blocks, a larger filter: no gain, too weak, a tenth for 1.6 MB.
+- `panic = "abort"`: about 2.3 MB less, but a panic of a background task would close Prism.
+- `opt-level = 3` for GPUI: a tenth faster for 560 KB.
+
+### Only the real app can prove
+
+Memory after an hour with the live index. The first start on the owner's index (v6 to v7, new exclusions). The Win key,
+Start clicks and Start icon with the new hook. The mouse hook that comes and goes at the taskbar. The reader process
+under an antivirus. How the layered window looks on a desktop (no DWM shadow), a remote session, a real lock, a
+monitor unplugged. Typing with an IME during slow frames. A clean Windows 10 start (static C runtime).
