@@ -113,6 +113,11 @@ arrays are in `store/base.rs`.
 - A save writes a new snapshot when more than 65,536 entries changed, the log has more than 8 MB, searches meet
   many entries below dead folders, or the volumes or the exclusion list changed. It merges from copies, with no
   lock, and the live store then maps the new file.
+- While a save or a merge builds a new base, the live store keeps every change, also those with no effect: an
+  entry that is hidden there is not in the new base. Until the new file is published, the old one and its log
+  go on, so a save that fails loses nothing. Each save that fails doubles the pause, up to an hour.
+- The checksums of a mapped base are checked before it is merged or copied. A wrong one starts a rebuild: the new
+  file must not hide the damage.
 - A file of format v6 (Prism 1.1.0) is converted. A bad checksum, a bad table or any other version: build again.
 
 ### Exclusions (owner approved 2026-11-16; rules and migration 2026-12-24)

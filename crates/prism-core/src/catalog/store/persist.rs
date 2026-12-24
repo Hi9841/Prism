@@ -17,6 +17,9 @@
 //! - after that: the new snapshot. Its log does not exist yet, and the log of
 //!   the old one is ignored, by its name and by the id in its header.
 //!
+//! A save that fails changes nothing: the old snapshot and its log go on, and
+//! the changes stay in the list for the next save (`Pending`).
+//!
 //! The journal gives the changes after the loaded cursor again.
 
 use std::path::{Path, PathBuf};
