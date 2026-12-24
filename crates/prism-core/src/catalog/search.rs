@@ -88,7 +88,8 @@ pub fn search_with_generation(
         );
     }
 
-    let query_lower = query_trimmed.to_lowercase();
+    // No file name has a "*": "*.png" asks for ".png", "report*.pdf" for both.
+    let query_lower = query_trimmed.replace('*', " ").trim().to_lowercase();
     let tokens: Vec<&str> = query_lower.split_whitespace().collect();
     let cancelled = || is_cancelled(search_generation, generation);
 
@@ -323,10 +324,23 @@ pub fn name_score(
     let mut total = directory_bonus;
 
     for token in tokens {
-        total += target_score(token, lower_name)?;
+        total += match target_score(token, lower_name)? {
+            score if tokens.len() > 1 => score.max(extension_score(token, lower_name)),
+            score => score,
+        };
     }
 
     Some(total - lower_name.len().min(80) as i32)
+}
+
+/// Above the start of a name (4,000), below a whole name (5,000).
+const EXTENSION_WORD_SCORE: i32 = 4_500;
+
+/// "report pdf": a word that is the extension counts more than one that starts
+/// the name, so "annual-report.pdf" ranks above the folder "report-to-pdf".
+fn extension_score(token: &str, lower_name: &str) -> i32 {
+    let is_extension = lower_name.strip_suffix(token).is_some_and(|stem| stem.ends_with('.'));
+    if is_extension { EXTENSION_WORD_SCORE } else { 0 }
 }
 
 /// The `name_score` tier of a name that is the query with one more character.
@@ -801,6 +815,16 @@ mod tests {
         // appeared across two different code points.
         assert_eq!(target_score("é", "à©"), None);
         assert!(target_score("ün", "üxnx.txt").is_some());
+    }
+
+    #[test]
+    fn an_extension_in_the_query_ranks_files_of_that_type_first() {
+        let score = |name: &str| name_score(name, false, &["report", "pdf"], "report pdf").unwrap();
+        assert!(score("report-2026.pdf") > score("report-to-pdf") + DIRECTORY_BONUS);
+        assert!(score("annual-report.pdf") > score("pdf-report-template.docx"));
+        // One word stays as it was: "pdf" is a name, not a type.
+        let one = |name: &str| name_score(name, false, &["pdf"], "pdf").unwrap();
+        assert!(one("pdf-tools") > one("report.pdf"));
     }
 
     #[test]
