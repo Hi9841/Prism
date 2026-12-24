@@ -4,6 +4,7 @@
 //! other types read their numbers straight from its bytes, so a mapped index
 //! needs no private memory:
 //! - `Packed`: numbers of a fixed bit width.
+//! - `Small`: numbers that are nearly all small.
 //! - `RankBits`: a bit set that counts the set bits before a position.
 //! - `RecordMap`: MFT record number -> entry.
 //!
