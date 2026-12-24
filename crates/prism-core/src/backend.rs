@@ -123,7 +123,8 @@ impl Backend {
         }
         schedule_startup_taskbar_alignment();
         crate::runtime::spawn_blocking(taskbar_customization::init);
-        audio_hook::init();
+        let scroll_volume = persisted.and_then(|state| state.pointer("/settings/taskbarScrollVolume")?.as_bool());
+        audio_hook::init(scroll_volume.unwrap_or(true));
         theme::watch();
         // Install the persisted shortcut first: Prism must own the Win key as
         // soon as it runs, and nothing below is needed for it. A fresh,
