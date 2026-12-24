@@ -280,6 +280,10 @@
     `prism-app`), and DWM draws no shadow around it.
     A display change repaints every tile (`handle_display_change_msg`). It no longer shows a hidden window when the
     window's monitor goes away.
+    Checked in parity mode: the rounded corners over a bright pattern that DWM blends under the window (at most 2 levels
+    from the Direct3D build); emoji, color fonts, CJK, Arabic, Hebrew, Devanagari and Thai at 100, 150 and 200%
+    (at most 3 levels); a second, inactive desktop, which is the state behind a lock or UAC screen (same frames and
+    pixels, no busy wait); display changes and scale changes on an open window. Not checked: a remote session.
     Limits: x86-64 only (SSE2), no paths (`Window::paint_path`; Prism draws none), `gpu_specs` is `None`.
     Why not WARP, the software renderer of Windows: with its worker threads counted, a frame takes 14-16 ms and
     each second refresh is lost at 143 Hz (`oploop/bench/uirender.py`).
