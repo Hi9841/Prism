@@ -6,11 +6,13 @@
 
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use gpui::{App, Global};
 use prism_core::backend::backend;
+use prism_core::query::AppList;
 pub use prism_core::catalog::{FileStamp, Thumbnail};
 pub use prism_core::taskbar_customization::{CustomStartIcon, TaskbarSettings};
 use serde::de::DeserializeOwned;
@@ -150,18 +152,19 @@ pub fn execute_row_action(action: RowAction) -> BridgeResult<()> {
     prism_core::runtime::block_on(async move {
         match action {
             RowAction::None => Ok(()),
-            RowAction::LaunchApp { id } => core.launch_app(id).await,
-            RowAction::LaunchAppAsAdmin { id } => core.launch_app_as_admin(id).await,
-            RowAction::OpenPath { path } => core.open_path(path).await,
-            RowAction::OpenPathLocation { path } => core.open_path_location(path).await,
-            RowAction::RunPathAsAdmin { path } => core.run_path_as_admin(path).await,
-            RowAction::ShowPathProperties { path } => core.show_path_properties(path).await,
+            RowAction::LaunchApp { id } => core.launch_app(id.into()).await,
+            RowAction::LaunchAppAsAdmin { id } => core.launch_app_as_admin(id.into()).await,
+            RowAction::OpenPath { path } => core.open_path(path.into()).await,
+            RowAction::OpenPathLocation { path } => core.open_path_location(path.into()).await,
+            RowAction::RunPathAsAdmin { path } => core.run_path_as_admin(path.into()).await,
+            RowAction::ShowPathProperties { path } => core.show_path_properties(path.into()).await,
             RowAction::TogglePin { path } => {
+                let path = String::from(path);
                 let pinned = core.is_pinned_to_taskbar(path.clone()).await;
                 core.set_taskbar_pinned(path, !pinned).await
             }
-            RowAction::ExecuteAction { id } => core.execute_action(id).await,
-            RowAction::SetPowerPlan { guid } => core.set_power_plan(guid).await,
+            RowAction::ExecuteAction { id } => core.execute_action(id.into()).await,
+            RowAction::SetPowerPlan { guid } => core.set_power_plan(guid.into()).await,
             RowAction::FocusWindow { hwnd } => core.focus_window(hwnd),
             RowAction::Clipboard(_) => Err("the clipboard is written on the UI thread".into()),
         }
@@ -200,7 +203,7 @@ fn execute_fixture_row_action(action: RowAction, fixture: &'static fixture::Fixt
         }
         RowAction::TogglePin { path } => {
             fixture::record("is_pinned_to_taskbar", json!({ "path": path }));
-            let pinned = fixture.pinned_to_taskbar.contains(&path);
+            let pinned = fixture.pinned_to_taskbar.iter().any(|pinned| path == *pinned);
             fixture::record("set_taskbar_pinned", json!({ "path": path, "pinned": !pinned }));
         }
         RowAction::ExecuteAction { id } => {
@@ -248,16 +251,21 @@ fn command(cmd: &str, args: Value, live: impl Future<Output = BridgeResult<()>> 
     answer(|_| Ok(()), live)
 }
 
-/// The app list with its icons. Icons are `Arc<str>` so rebuilds share them.
-pub fn get_apps() -> Reply<Vec<AppEntry>> {
-    answer(|f| from_fixture(Value::Array(f.apps.clone())), async { backend().get_apps().await })
+/// The app list with its icons: the backend's own, not a copy.
+pub fn get_apps() -> Reply<Arc<AppList>> {
+    answer(fixture_apps, async { backend().get_apps().await })
 }
 
-pub fn refresh_apps() -> Reply<Vec<AppEntry>> {
+fn fixture_apps(fixture: &fixture::Fixture) -> BridgeResult<Arc<AppList>> {
+    let apps: Vec<AppEntry> = from_fixture(Value::Array(fixture.apps.clone()))?;
+    Ok(Arc::new(AppList::new(apps)))
+}
+
+pub fn refresh_apps() -> Reply<Arc<AppList>> {
     answer(
         |f| {
             fixture::record("refresh_apps", json!({}));
-            from_fixture(Value::Array(f.apps.clone()))
+            fixture_apps(f)
         },
         async { backend().refresh_apps().await },
     )

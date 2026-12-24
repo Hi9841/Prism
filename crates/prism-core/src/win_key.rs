@@ -693,17 +693,16 @@ unsafe fn run_pump(ready: HookReady) {
                 }
             }
         }
-        bridge.refresh_start_rect();
-        // The pump has no timer work faster than the Start-rect refresh
-        // interval; input already wakes the loop through the message queue.
-        // A long timeout removes a permanent 1 Hz wakeup from the hot path.
+        // The pump has no timer work faster than the Start-rect refresh; input
+        // already wakes the loop through the message queue.
+        let next_refresh = bridge.refresh_start_rect();
         let wait = pending_win_toggle_wait()
             .into_iter()
             .chain(shell_start_fallback_wait())
             .chain(reinstall_at.map(|at| at.saturating_duration_since(Instant::now())))
             .min()
-            .unwrap_or(shell_bridge::START_RECT_REFRESH_INTERVAL)
-            .min(shell_bridge::START_RECT_REFRESH_INTERVAL);
+            .unwrap_or(next_refresh)
+            .min(next_refresh);
         let timer_armed = precise_timer.filter(|_| wait < Duration::from_secs(1)).is_some_and(|timer| {
             // A negative due time is relative, in 100 ns units.
             let due = -((wait.as_nanos() / 100).max(1) as i64);
@@ -1131,6 +1130,8 @@ unsafe extern "system" fn raw_input_window_proc(
     if message != 0 && message == taskbar_created_message() {
         crate::logs::debug_trace("taskbar-created");
         TASKBAR_RESTARTED.store(true, Ordering::Release);
+        crate::audio_hook::pointer_reports_ended();
+        crate::taskbar_alignment::taskbar_created();
         return LRESULT(0);
     }
     if message == WM_WTSSESSION_CHANGE {
@@ -1146,7 +1147,10 @@ unsafe extern "system" fn raw_input_window_proc(
         match shell_bridge::handle_event(wparam.0, lparam.0) {
             BridgeEvent::StartCommand => note_shell_start_command(),
             BridgeEvent::SearchCommand => note_shell_search_command(),
-            BridgeEvent::TaskbarPointer => shell_bridge::request_start_rect_refresh(),
+            BridgeEvent::TaskbarPointer => {
+                shell_bridge::request_start_rect_refresh();
+                crate::audio_hook::pointer_over_taskbar();
+            }
             BridgeEvent::StartClick(click)
                 if ACTIVE.load(Ordering::Acquire)
                     && OBSERVER_ACTIVE.load(Ordering::Acquire)

@@ -22,7 +22,6 @@ use crate::components::ui::{
 use crate::state::app::theme;
 use crate::gfx::{Tween, columns, icon, icon_stroke, r, reduced_motion, zoomed};
 use crate::lib::bridge;
-use crate::lib::emoji::locale_compare;
 use crate::lib::types::{
     APP_GROUP_APP_LIMIT, APP_GROUP_LIMIT, AppEntry, AppGroup, PaletteIcon, QUICK_ACCESS_LIMIT, Settings,
     VIEW_ZOOM_LEVELS, step_view_zoom,
@@ -520,9 +519,7 @@ impl SettingsSheet {
     }
 
     fn available_apps(&self, cx: &App) -> Vec<AppEntry> {
-        let mut apps = self.palette.read(cx).visible_apps().to_vec();
-        apps.sort_by(|a, b| locale_compare(&a.name, &b.name));
-        apps
+        self.palette.read(cx).apps().iter().cloned().collect()
     }
 
     fn filtered_apps(&self, cx: &App) -> Vec<AppEntry> {
@@ -1197,7 +1194,7 @@ impl SettingsSheet {
     }
 
     fn app_groups_picker(&mut self, settings: &Settings, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let apps = self.palette.read(cx).visible_apps().to_vec();
+        let apps = self.available_apps(cx);
         let apps_loaded = self.palette.read(cx).apps_loaded;
         let new_name_focused = self.new_name.read(cx).focus_handle(cx).is_focused(window);
         self.new_name.update(cx, |input, _| input.style = field_style(t));
@@ -1544,7 +1541,7 @@ impl SettingsSheet {
                     let selected = assigned_ids.contains(&entry.app_id);
                     let disabled = !selected && full;
                     let (gid, app_id) = (gid.clone(), entry.app_id.clone());
-                    let icon_value = PaletteIcon::App { name: entry.name.clone(), icon: entry.icon.clone() };
+                    let icon_value = PaletteIcon::App { name: entry.name.clone().into(), icon: entry.icon.clone() };
                     // `transition-colors duration-100`.
                     let key = gpui::ElementId::Name(format!("picker-app-{}", entry.app_id).into());
                     let paint = if selected {

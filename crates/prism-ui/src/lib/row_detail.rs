@@ -32,7 +32,7 @@ pub fn is_path(text: &str) -> bool {
 /// What a row says beside its title. The section header names the kind of the
 /// rows, so a detail that only repeats it is left out.
 pub fn row_detail(item: &PaletteItem) -> Option<&str> {
-    let subtitle = item.subtitle.as_deref()?;
+    let subtitle: &str = item.subtitle.as_ref()?;
     let detail = if item.id.starts_with("window::") {
         subtitle.strip_prefix("Open window").map_or(subtitle, |rest| rest.trim_start_matches(" \u{00B7} "))
     } else if item.id.starts_with("power-plan::") {
@@ -75,8 +75,8 @@ mod tests {
 
     fn item(id: &str, subtitle: Option<&str>, run: RowAction) -> PaletteItem {
         let icon = PaletteIcon::Tile { icon: LucideIcon("File"), tint: "slate" };
-        let mut item = PaletteItem::new(id.into(), "Title".into(), icon, "Title".into(), run);
-        item.subtitle = subtitle.map(str::to_owned);
+        let mut item = PaletteItem::new(id.to_owned(), "Title", icon, run);
+        item.subtitle = subtitle.map(|text| text.to_owned().into());
         item
     }
 

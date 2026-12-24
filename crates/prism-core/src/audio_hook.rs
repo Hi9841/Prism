@@ -4,15 +4,22 @@
 //! Windows taskbar (Shell_TrayWnd or Shell_SecondaryTrayWnd), adjusts the volume
 //! of the hovered application (or master volume), shows the OSD HUD, and consumes
 //! the wheel message so the taskbar does not scroll horizontally or trigger workspace switching.
+//!
+//! Windows calls a low-level hook for every movement of the mouse, wherever the
+//! pointer is, and waits for it: 13 ms of CPU for each second of movement. The
+//! Explorer bridge reports the pointer over the taskbar, so once a report came
+//! (the bridge works on this PC) the hook is there only while the pointer is.
+//! Without reports (another shortcut than Win, a restarted Explorer) it stays.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, HHOOK, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_APP, WM_MOUSEWHEEL,
+    WH_MOUSE_LL, WM_APP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -21,6 +28,18 @@ static HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
 static AUDIO_ENABLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static AUDIO_REQUESTS: OnceLock<SyncSender<AudioRequest>> = OnceLock::new();
 
+/// The bridge reports the pointer over the taskbar.
+static REPORTS: AtomicBool = AtomicBool::new(false);
+/// When the pointer was last over a taskbar, and when that was last looked at
+/// (`GetTickCount`).
+static LAST_OVER: AtomicU32 = AtomicU32::new(0);
+static LAST_LOOK: AtomicU32 = AtomicU32::new(0);
+
+/// The hook stays this long after the pointer left the taskbar. Explorer
+/// reports at most every 200 ms, so a pointer that comes back later than this
+/// is reported at once.
+const LINGER_MS: u32 = 1_000;
+const LOOK_INTERVAL_MS: u32 = 100;
 const AUDIO_QUEUE_CAPACITY: usize = 64;
 const MAX_COALESCED_REQUESTS: usize = 16;
 
@@ -39,11 +58,9 @@ struct ResolvedRequest {
     target: crate::audio::TaskbarTarget,
 }
 
-pub fn init() {
-    AUDIO_REQUESTS.get_or_init(start_audio_worker);
-    if HOOK_ENABLED.load(Ordering::SeqCst) {
-        start_hook_thread();
-    }
+/// Starts the hook, when the user wants it.
+pub fn init(enabled: bool) {
+    set_enabled(enabled);
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -51,9 +68,59 @@ pub fn set_enabled(enabled: bool) {
         AUDIO_ENABLE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     if enabled {
-        AUDIO_REQUESTS.get_or_init(start_audio_worker);
         start_hook_thread();
     } else {
+        stop_hook_thread();
+    }
+}
+
+/// The bridge saw the pointer over the taskbar: a turn of the wheel can follow.
+pub(crate) fn pointer_over_taskbar() {
+    REPORTS.store(true, Ordering::SeqCst);
+    LAST_OVER.store(unsafe { GetTickCount() }, Ordering::SeqCst);
+    if HOOK_ENABLED.load(Ordering::SeqCst) {
+        start_hook_thread();
+    }
+}
+
+pub(crate) fn has_pointer_reports() -> bool {
+    REPORTS.load(Ordering::SeqCst)
+}
+
+/// The bridge is gone, or Explorer started again without it: the hook must
+/// watch for the taskbar itself, until a report comes.
+pub(crate) fn pointer_reports_ended() {
+    REPORTS.store(false, Ordering::SeqCst);
+    if HOOK_ENABLED.load(Ordering::SeqCst) {
+        start_hook_thread();
+    }
+}
+
+fn hook_wanted(enabled: bool, reports: bool, now: u32, last_over: u32) -> bool {
+    enabled && (!reports || now.wrapping_sub(last_over) < LINGER_MS)
+}
+
+fn hook_wanted_now() -> bool {
+    hook_wanted(
+        HOOK_ENABLED.load(Ordering::SeqCst),
+        REPORTS.load(Ordering::SeqCst),
+        unsafe { GetTickCount() },
+        LAST_OVER.load(Ordering::SeqCst),
+    )
+}
+
+/// Ends the hook once the pointer has left the taskbar. A resting pointer sends
+/// no events, so a hook that waits for the next movement costs nothing.
+unsafe fn look_for_pointer(point: POINT) {
+    // Not the time of the event: a program that sends input can write any.
+    let now = GetTickCount();
+    if !REPORTS.load(Ordering::Relaxed) || now.wrapping_sub(LAST_LOOK.load(Ordering::Relaxed)) < LOOK_INTERVAL_MS {
+        return;
+    }
+    LAST_LOOK.store(now, Ordering::Relaxed);
+    if crate::win32::is_taskbar_window(WindowFromPoint(point)) {
+        LAST_OVER.store(now, Ordering::SeqCst);
+    } else if !hook_wanted_now() && crate::shell_bridge::sees_every_taskbar() {
         stop_hook_thread();
     }
 }
@@ -151,10 +218,7 @@ fn coalesce_batch(
 }
 
 fn enqueue_audio_request(request: AudioRequest) -> bool {
-    let Some(sender) = AUDIO_REQUESTS.get() else {
-        return false;
-    };
-    match sender.try_send(request) {
+    match AUDIO_REQUESTS.get_or_init(start_audio_worker).try_send(request) {
         Ok(()) => true,
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
     }
@@ -194,6 +258,8 @@ fn hook_thread_proc() {
                 return;
             }
         };
+        // Time to reach the taskbar for a hook that a report started.
+        LAST_LOOK.store(GetTickCount(), Ordering::Relaxed);
 
         HOOK_HANDLE.store(hook.0 as isize, Ordering::SeqCst);
 
@@ -215,7 +281,9 @@ fn hook_thread_proc() {
             let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
         }
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-        if HOOK_ENABLED.load(Ordering::SeqCst) {
+        // A report or a change of the setting that came while this thread
+        // ended found it still there.
+        if hook_wanted_now() {
             start_hook_thread();
         }
     }
@@ -246,6 +314,11 @@ unsafe extern "system" fn low_level_mouse_proc(
         }
     }
 
+    if code >= 0 && wparam.0 == WM_MOUSEMOVE as usize {
+        let mouse = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        look_for_pointer(mouse.pt);
+    }
+
     let h = HOOK_HANDLE.load(Ordering::Relaxed);
     let hook = if h != 0 {
         Some(HHOOK(h as *mut _))
@@ -253,4 +326,55 @@ unsafe extern "system" fn low_level_mouse_proc(
         None
     };
     CallNextHookEx(hook, code, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hook_is_there_while_the_pointer_can_be_on_the_taskbar() {
+        // No bridge, or none that reported yet: always, as long as the user wants it.
+        assert!(hook_wanted(true, false, 90_000, 0));
+        assert!(!hook_wanted(false, false, 90_000, 0));
+        // With reports: on the taskbar, and a second longer.
+        assert!(hook_wanted(true, true, 90_000, 90_000));
+        assert!(hook_wanted(true, true, 90_999, 90_000));
+        assert!(!hook_wanted(true, true, 91_000, 90_000));
+        assert!(!hook_wanted(false, true, 90_000, 90_000));
+        // The tick count starts again after 49.7 days.
+        assert!(hook_wanted(true, true, 5, u32::MAX - 5));
+        assert!(!hook_wanted(true, true, 2_000, u32::MAX - 5));
+    }
+
+    /// The pointer comes at `start`, leaves after `on_taskbar` ms, and moves on
+    /// for `after` ms: how long the hook runs, one event each 8 ms.
+    fn hook_time(start: u32, on_taskbar: u32, after: u32) -> u32 {
+        let (mut last_over, mut last_look) = (start, start);
+        let mut now = start;
+        while now < start + on_taskbar + after {
+            now += 8;
+            if now - last_look >= LOOK_INTERVAL_MS {
+                last_look = now;
+                if now < start + on_taskbar {
+                    last_over = now;
+                } else if !hook_wanted(true, true, now, last_over) {
+                    break;
+                }
+            }
+        }
+        now - start
+    }
+
+    #[test]
+    fn the_hook_ends_about_a_second_after_the_pointer_left() {
+        for on_taskbar in [0, 50, 400, 30_000] {
+            let time = hook_time(1_000_000, on_taskbar, 60_000);
+            let least = (on_taskbar + LINGER_MS).saturating_sub(LOOK_INTERVAL_MS + 8);
+            let most = on_taskbar + LINGER_MS + 2 * LOOK_INTERVAL_MS + 8;
+            assert!((least..=most).contains(&time), "{on_taskbar} ms on the taskbar: {time}");
+        }
+        // Still on the taskbar when it stops: the hook waits there.
+        assert!(hook_time(1_000_000, 10_000, 0) >= 10_000);
+    }
 }

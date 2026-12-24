@@ -69,6 +69,7 @@ impl UpdateControl {
             }
         });
         let interval = cx.spawn(async move |this, cx| {
+            // enforce-ignore timer-loop: one look an hour for an update, also while hidden
             loop {
                 Timer::after(Duration::from_millis(CHECK_INTERVAL_MS)).await;
                 if this.update(cx, |this, cx| this.check_for_update(false, false, cx)).is_err() {
@@ -207,6 +208,7 @@ impl UpdateControl {
                 let poll_version = version.clone();
                 let poll_progress = progress.clone();
                 let poll = this.update(cx, |_, cx| {
+                    // enforce-ignore timer-loop: the end of the download drops this task
                     cx.spawn(async move |this, cx| loop {
                         Timer::after(Duration::from_millis(100)).await;
                         let (downloaded, total) = *poll_progress.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,5 +1,8 @@
 //! Visible top-level windows for Phase 1 (EnumWindows). Kept in-process.
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Threading::{
@@ -30,6 +33,22 @@ pub struct OpenWindow {
     pub hwnd: i64,
     pub title: String,
     pub process_name: String,
+}
+
+/// How long the keys of one word share a list: it takes 0.1 ms and more for
+/// each open window, and the user who types opens none.
+const LIST_FRESH: Duration = Duration::from_secs(1);
+
+/// The open windows, at most `LIST_FRESH` old.
+pub fn recent() -> Arc<Vec<OpenWindow>> {
+    static LAST: Mutex<Option<(Instant, Arc<Vec<OpenWindow>>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, windows)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIST_FRESH) {
+        return windows.clone();
+    }
+    let windows = Arc::new(list());
+    *last = Some((Instant::now(), windows.clone()));
+    windows
 }
 
 pub fn list() -> Vec<OpenWindow> {

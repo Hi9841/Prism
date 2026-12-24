@@ -1,5 +1,6 @@
 //! The result context menu (`src/features/palette/ResultContextMenu.tsx`).
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -40,9 +41,9 @@ pub fn clamp_context_menu_position(x: f32, y: f32, menu_height: f32, viewport: (
 pub fn menu_height(item: &PaletteItem) -> f32 {
     // "Open" is always there: every result has a menu.
     let groups = [
-        [true, item.run_as_admin.is_some()],
-        [item.open_location.is_some(), item.copy_path.is_some()],
-        [item.toggle_taskbar_pin.is_some(), item.show_properties.is_some()],
+        [true, item.run_as_admin().is_some()],
+        [item.open_location().is_some(), item.copy_path.is_some()],
+        [item.toggle_taskbar_pin().is_some(), item.show_properties().is_some()],
     ];
     let rows = groups.iter().flatten().filter(|present| **present).count();
     let shown = groups.iter().filter(|group| group.iter().any(|present| *present)).count();
@@ -92,11 +93,11 @@ impl MenuChoice {
     pub fn is_available(self, item: &PaletteItem) -> bool {
         match self {
             Self::Open => true,
-            Self::RunAsAdmin => item.run_as_admin.is_some(),
-            Self::OpenLocation => item.open_location.is_some(),
+            Self::RunAsAdmin => item.run_as_admin().is_some(),
+            Self::OpenLocation => item.open_location().is_some(),
             Self::CopyAsPath => item.copy_path.is_some(),
-            Self::ToggleTaskbarPin(_) => item.toggle_taskbar_pin.is_some(),
-            Self::ShowProperties => item.show_properties.is_some(),
+            Self::ToggleTaskbarPin(_) => item.toggle_taskbar_pin().is_some(),
+            Self::ShowProperties => item.show_properties().is_some(),
         }
     }
 
@@ -129,7 +130,7 @@ pub enum MenuEvent {
 }
 
 pub struct ResultContextMenu {
-    pub item: PaletteItem,
+    pub item: Rc<PaletteItem>,
     position: ContextMenuPosition,
     focus: FocusHandle,
     focused_index: usize,
@@ -152,7 +153,7 @@ fn exit_ms() -> u64 {
 }
 
 impl ResultContextMenu {
-    pub fn new(item: PaletteItem, position: ContextMenuPosition, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(item: Rc<PaletteItem>, position: ContextMenuPosition, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         // Focus the first menu item, after the right-button press finished
         // dispatching (the row under the cursor is focusable).
@@ -161,9 +162,9 @@ impl ResultContextMenu {
         window.defer(cx, move |window, _| window.focus(&deferred));
         // The shell owns the pin state; resolve it lazily so the menu reads
         // "Unpin from taskbar" exactly when the target is already pinned.
-        let pin_query = match (&item.toggle_taskbar_pin, &item.shell_path) {
+        let pin_query = match (item.toggle_taskbar_pin(), &item.shell_path) {
             (Some(_), Some(path)) => {
-                let path = path.clone();
+                let path = String::from(path.clone());
                 Some(cx.spawn(async move |this, cx| {
                     let pinned = bridge::is_pinned_to_taskbar(path).await.ok();
                     let _ = this.update(cx, |this, cx| {
@@ -200,21 +201,21 @@ impl ResultContextMenu {
     /// Choices in menu order: launch, then location, then shell actions.
     fn choices(&self) -> Vec<MenuChoice> {
         let mut out = vec![MenuChoice::Open];
-        if self.item.run_as_admin.is_some() {
+        if self.item.run_as_admin().is_some() {
             out.push(MenuChoice::RunAsAdmin);
         }
-        if self.item.open_location.is_some() {
+        if self.item.open_location().is_some() {
             out.push(MenuChoice::OpenLocation);
         }
         if self.item.copy_path.is_some() {
             out.push(MenuChoice::CopyAsPath);
         }
-        if self.item.toggle_taskbar_pin.is_some()
+        if self.item.toggle_taskbar_pin().is_some()
             && let Some(pinned) = self.pinned_to_taskbar
         {
             out.push(MenuChoice::ToggleTaskbarPin(pinned));
         }
-        if self.item.show_properties.is_some() {
+        if self.item.show_properties().is_some() {
             out.push(MenuChoice::ShowProperties);
         }
         out

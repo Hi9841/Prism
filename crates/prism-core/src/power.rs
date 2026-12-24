@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use std::mem::size_of;
 
@@ -437,18 +439,40 @@ pub struct PowerPlanHit {
     pub picker_intent: bool,
 }
 
-/// Runs for each typed query: the power API answers in about 2 ms, the
-/// `powercfg` process in about 20 ms. `powercfg` stays the fallback.
+/// How long the names of the plans are trusted to rule a query out.
+const NAMES_FRESH: Duration = Duration::from_secs(60);
+
+/// The plans of the last read. Which of them is active can be wrong.
+static LAST_READ: Mutex<Option<(Instant, Vec<PowerPlan>)>> = Mutex::new(None);
+
+/// Runs for each typed query. Most queries name no plan, and the names seldom
+/// change: such a query reads nothing. The others need to know the active plan:
+/// the power API answers in about 2 ms.
 pub fn search(query: &str) -> Result<Vec<PowerPlanHit>, String> {
-    let plans = match read_power_plans() {
-        Ok(plans) if !plans.is_empty() => plans,
-        Ok(_) => list_power_plans()?,
+    let names_no_plan = |last: &(Instant, Vec<PowerPlan>)| {
+        last.0.elapsed() < NAMES_FRESH && rank(query, &last.1).is_empty()
+    };
+    if LAST_READ.lock().is_ok_and(|last| last.as_ref().is_some_and(names_no_plan)) {
+        return Ok(Vec::new());
+    }
+    let plans = read_plans()?;
+    let hits = rank(query, &plans);
+    if let Ok(mut last) = LAST_READ.lock() {
+        *last = Some((Instant::now(), plans));
+    }
+    Ok(hits)
+}
+
+/// The `powercfg` process takes about 20 ms. It stays the fallback.
+fn read_plans() -> Result<Vec<PowerPlan>, String> {
+    match read_power_plans() {
+        Ok(plans) if !plans.is_empty() => Ok(plans),
+        Ok(_) => list_power_plans(),
         Err(error) => {
             eprintln!("Prism could not read power plans from the power API: {error}");
-            list_power_plans()?
+            list_power_plans()
         }
-    };
-    Ok(rank(query, &plans))
+    }
 }
 
 pub fn set_active(guid: &str) -> Result<(), String> {
@@ -538,6 +562,15 @@ mod tests {
         command.sort_by(|left, right| left.guid.cmp(&right.guid));
         assert_eq!(native, command);
         assert_eq!(native.iter().filter(|plan| plan.active).count(), 1);
+    }
+
+    #[test]
+    fn a_query_finds_a_plan_after_queries_that_name_none() {
+        let name = read_power_plans().expect("the power API lists the plans")[0].name.clone();
+        assert_eq!(search("zzqx"), Ok(Vec::new()));
+        assert_eq!(search("zzqxy"), Ok(Vec::new()));
+        assert!(search(&name).unwrap().iter().any(|hit| hit.name == name));
+        assert!(search("power plan").unwrap().iter().any(|hit| hit.active && hit.picker_intent));
     }
 
     #[test]
