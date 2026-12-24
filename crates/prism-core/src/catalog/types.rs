@@ -111,4 +111,5 @@ pub struct CandidateEntry {
     pub display_path: String,
     pub lower_name: String,
     pub is_directory: bool,
+    pub score: i32,
 }

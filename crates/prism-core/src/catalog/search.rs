@@ -2,8 +2,6 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use rayon::prelude::*;
-
 use super::store::{FileStore, IndexCandidates, NameQuery};
 use super::types::{
     CandidateEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse,
@@ -15,14 +13,6 @@ const DEFAULT_LIMIT: usize = 10;
 /// time and raises its limit as the user scrolls, up to this cap.
 pub const MAX_LIMIT: usize = 500;
 
-/// The store ranks 15 candidates for each result asked of it: the spare ones
-/// stand in for files that are gone. A small page needs that margin; a page of
-/// 50 or more does not, and each candidate costs its full path.
-const FULL_MARGIN_ROWS: usize = 6;
-
-/// Path checks in one parallel task: a check takes 20 to 100 us.
-const PATH_CHECKS_PER_TASK: usize = 4;
-
 pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
@@ -31,6 +21,8 @@ pub fn path_depth(path: &str) -> usize {
     path.bytes().filter(|&b| b == b'\\' || b == b'/').count()
 }
 
+/// Answers a typed text: the entries of a folder for a path, else the best rows
+/// of the index. An index row can be of a file that is gone (see [`gone_paths`]).
 #[allow(clippy::too_many_arguments)]
 pub fn search_with_generation(
     query: &str,
@@ -43,147 +35,146 @@ pub fn search_with_generation(
     indexing: bool,
     ready: bool,
 ) -> FileSearchResponse {
-    let query_trimmed = query.trim();
+    let query = query.trim();
     let limit = clamp_limit(limit);
-
-    if is_cancelled(search_generation, generation) {
-        return response(
-            Vec::new(),
-            ready,
-            indexing,
-            false,
-            volumes,
-            total_indexed,
-            None,
-        );
+    let answer = |items, path_browse, error| FileSearchResponse {
+        items,
+        ready,
+        indexing,
+        path_browse,
+        volumes: volumes.to_vec(),
+        total_indexed,
+        error,
+    };
+    let is_cancelled = || search_generation.load(AtomicOrdering::Acquire) != generation;
+    if is_cancelled() {
+        return answer(Vec::new(), false, None);
     }
-
-    if let Some(result) = browse_path_with_errors(query_trimmed, limit) {
+    if let Some(result) = browse_path_with_errors(query, limit) {
         return match result {
-            Ok(items) => response(items, ready, indexing, true, volumes, total_indexed, None),
-            Err(message) => response(
-                Vec::new(),
-                ready,
-                indexing,
-                true,
-                volumes,
-                total_indexed,
-                Some(FileSearchError {
-                    kind: FileSearchErrorKind::DirectoryAccess,
-                    message,
-                }),
-            ),
+            Ok(items) => answer(items, true, None),
+            Err(message) => {
+                let kind = FileSearchErrorKind::DirectoryAccess;
+                answer(Vec::new(), true, Some(FileSearchError { kind, message }))
+            }
         };
     }
-
-    if query_trimmed.chars().count() < 2 {
-        return response(
-            Vec::new(),
-            ready,
-            indexing,
-            false,
-            volumes,
-            total_indexed,
-            None,
-        );
+    if query.chars().count() < 2 {
+        return answer(Vec::new(), false, None);
     }
+    let rows = ranked_rows(store, query, limit, &is_cancelled);
+    answer(rows.into_iter().map(file_entry).collect(), false, None)
+}
 
-    let query_lower = file_words(query_trimmed);
-    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
-    let cancelled = || is_cancelled(search_generation, generation);
+/// The paths that have no file or folder.
+///
+/// The index follows the journal of a volume within about a second, and a
+/// volume without a journal only from walk to walk, so a row can outlive its
+/// file. A check costs about 25 us, more than a tenth of a whole search, so the
+/// caller checks the rows that it shows and not the others.
+pub fn gone_paths(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|path| !Path::new(path).exists()).collect()
+}
 
-    let parsed = NameQuery::new(&query_lower, &tokens);
-    let IndexCandidates {
-        entries: candidates,
-        typos,
-    } = store.candidates(&parsed, limit.min(FULL_MARGIN_ROWS + limit / 4), true, &cancelled);
-
-    if cancelled() {
-        return response(
-            Vec::new(),
-            ready,
-            indexing,
-            false,
-            volumes,
-            total_indexed,
-            None,
-        );
+/// The best rows for a typed text.
+pub fn ranked_rows(
+    store: &FileStore,
+    query: &str,
+    limit: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<CandidateEntry> {
+    let text = file_words(query);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let query = NameQuery::new(&text, &words);
+    let mut rows = distinct_rows(store, &query, limit, is_cancelled);
+    if rows.len() == limit && lacks_a_program(store, &query, &rows) {
+        rows = distinct_rows(store, &query, limit * 4, is_cancelled);
     }
+    programs_first(&mut rows);
+    rows.truncate(limit);
+    rows
+}
 
-    let mut scored: Vec<(i32, CandidateEntry)> = Vec::with_capacity(candidates.len());
-
-    for candidate in candidates {
-        if is_cancelled(search_generation, generation) {
-            return response(
-                Vec::new(),
-                ready,
-                indexing,
-                false,
-                volumes,
-                total_indexed,
-                None,
-            );
+/// The best `wanted` rows, each path once: a file that was deleted and made
+/// again can have two entries for a moment. Fewer rows mean that there are no
+/// more, which the palette takes as the end of the list.
+fn distinct_rows(
+    store: &FileStore,
+    query: &NameQuery<'_>,
+    wanted: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<CandidateEntry> {
+    let mut asked = wanted;
+    loop {
+        let IndexCandidates { entries: mut rows, typos } = store.candidates(query, asked, true, is_cancelled);
+        rows.extend(typos.into_iter().map(|(row, _)| row));
+        let are_all = rows.len() < asked;
+        rows.sort_by(result_order);
+        let mut distinct: Vec<CandidateEntry> = Vec::with_capacity(wanted.min(rows.len()));
+        for row in rows {
+            let same = |other: &CandidateEntry| {
+                other.display_path.len() == row.display_path.len()
+                    && other.display_path.eq_ignore_ascii_case(&row.display_path)
+            };
+            if distinct.len() < wanted && !distinct.iter().any(same) {
+                distinct.push(row);
+            }
         }
-        if let Some(score) = entry_score(&candidate, &tokens, &query_lower) {
-            scored.push((score, candidate));
+        if distinct.len() == wanted || are_all {
+            return distinct;
         }
+        asked += wanted;
     }
-    // Typo matches carry their rank: below every scored name.
-    scored.extend(typos.into_iter().map(|(candidate, rank)| (rank, candidate)));
+}
 
-    scored.sort_by(result_order);
+const PROGRAM_EXTENSIONS: &[&str] = &["exe", "lnk", "msi", "bat", "cmd", "ps1"];
+/// What a build leaves beside a program.
+const BY_PRODUCT_EXTENSIONS: &[&str] = &["d", "pdb", "rlib", "obj", "lib", "exp", "ilk"];
 
-    // Verify disk existence only for the items we are about to return. A row
-    // can briefly outlive its file (the journal reader removes it within seconds),
-    // so the guarantee stays: results never point at missing files. The checks
-    // are most of the time of a search, and each waits for the file system, so
-    // the page is checked at once; more rows only stand in for missing files.
-    let mut items: Vec<FileEntry> = Vec::with_capacity(limit);
-    let mut seen_paths = std::collections::HashSet::new();
-    let mut ranked = scored
-        .into_iter()
-        .map(|(_, item)| item)
-        .filter(|item| seen_paths.insert(item.display_path.to_lowercase()));
-    while items.len() < limit {
-        if cancelled() {
-            return response(
-                Vec::new(),
-                ready,
-                indexing,
-                false,
-                volumes,
-                total_indexed,
-                None,
-            );
-        }
-        let page: Vec<CandidateEntry> = ranked.by_ref().take(limit - items.len()).collect();
-        if page.is_empty() {
-            break;
-        }
-        let checked: Vec<Option<FileEntry>> = page
-            .into_par_iter()
-            .with_min_len(PATH_CHECKS_PER_TASK)
-            .map(|item| {
-                let exists = !cancelled() && Path::new(&item.display_path).exists();
-                if super::catalog_debug_enabled() && item.lower_name == query_lower {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "search_path_check",
-                            "query": query_trimmed,
-                            "display_path": item.display_path,
-                            "path_exists": exists,
-                            "accepted": exists,
-                        })
-                    );
-                }
-                exists.then(|| file_entry(item))
+/// For a program or a by-product: the name without the extension, and whether it
+/// is a program.
+fn built(row: &CandidateEntry) -> Option<(&str, bool)> {
+    let (name, extension) = row.lower_name.rsplit_once('.')?;
+    let is_program = PROGRAM_EXTENSIONS.contains(&extension);
+    (is_program || BY_PRODUCT_EXTENSIONS.contains(&extension)).then_some((name, is_program))
+}
+
+/// The names that a build left fill the page to its end, and the query finds a
+/// program of one of these names, which is not on the page.
+fn lacks_a_program(store: &FileStore, query: &NameQuery<'_>, rows: &[CandidateEntry]) -> bool {
+    let end = rows.last().map_or(0, |row| row.score);
+    let mut looked_up = "";
+    rows.iter().rev().take_while(|row| row.score <= end + PROGRAM_SCORE_GAP).any(|row| {
+        let Some((name, false)) = built(row).filter(|(name, _)| *name != looked_up) else { return false };
+        looked_up = name;
+        !rows.iter().any(|row| built(row) == Some((name, true)))
+            && PROGRAM_EXTENSIONS
+                .iter()
+                .map(|extension| format!("{name}.{extension}"))
+                .any(|program| query.admits(&program) && store.has_name(&program))
+    })
+}
+
+/// An extension is worth a few points of a score. A larger difference comes from
+/// the folder.
+const PROGRAM_SCORE_GAP: i32 = 3;
+
+/// Puts "tool.exe" before the shorter name "tool.d". Only programs and
+/// by-products with one name but for the extension change places, and only with
+/// each other: every other row stays where it is.
+fn programs_first(rows: &mut [CandidateEntry]) {
+    for at in 0..rows.len() {
+        let Some((name, false)) = built(&rows[at]) else { continue };
+        let places: Vec<usize> = (at..rows.len())
+            .filter(|&place| {
+                (rows[place].score - rows[at].score).abs() <= PROGRAM_SCORE_GAP
+                    && built(&rows[place]).is_some_and(|(other, _)| other == name)
             })
             .collect();
-        items.extend(checked.into_iter().flatten());
+        let mut group: Vec<CandidateEntry> = places.iter().map(|&place| rows[place].clone()).collect();
+        group.sort_by_key(|row| built(row).is_some_and(|(_, is_program)| !is_program));
+        places.into_iter().zip(group).for_each(|(place, row)| rows[place] = row);
     }
-
-    response(items, ready, indexing, false, volumes, total_indexed, None)
 }
 
 /// The words to find in file names. No name has a "*": "*.png" asks for ".png",
@@ -198,32 +189,18 @@ fn file_words(query: &str) -> String {
 }
 
 fn file_entry(item: CandidateEntry) -> FileEntry {
-    let path = Path::new(&item.display_path);
-    let parent = path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or(item.lower_name);
-    FileEntry {
-        name,
-        path: item.display_path,
-        parent,
-        is_directory: item.is_directory,
-        thumbnail: None,
-    }
+    let (parent, name) = item.display_path.rsplit_once('\\').unwrap_or(("", &item.display_path));
+    // The parent of `C:\\name` is the root, which keeps its separator.
+    let parent = if parent.ends_with(':') { format!("{parent}\\") } else { parent.to_owned() };
+    FileEntry { name: name.to_owned(), parent, path: item.display_path, is_directory: item.is_directory, thumbnail: None }
 }
 
-/// The ranking of scored candidates: score, then the shorter and
-/// alphabetically first name, then the shallower and shorter path.
-pub fn result_order(
-    (score_a, item_a): &(i32, CandidateEntry),
-    (score_b, item_b): &(i32, CandidateEntry),
-) -> Ordering {
-    score_b
-        .cmp(score_a)
+/// The order of the rows: score, then the shorter and alphabetically first
+/// name, then the shallower and shorter path.
+fn result_order(item_a: &CandidateEntry, item_b: &CandidateEntry) -> Ordering {
+    item_b
+        .score
+        .cmp(&item_a.score)
         .then_with(|| item_a.lower_name.len().cmp(&item_b.lower_name.len()))
         .then_with(|| item_a.lower_name.cmp(&item_b.lower_name))
         .then_with(|| path_depth(&item_a.display_path).cmp(&path_depth(&item_b.display_path)))
@@ -239,36 +216,6 @@ fn cmp_lowercase(a: &str, b: &str) -> Ordering {
             .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
     }
     a.to_lowercase().cmp(&b.to_lowercase())
-}
-
-fn is_cancelled(search_generation: &AtomicU64, generation: u64) -> bool {
-    search_generation.load(AtomicOrdering::Acquire) != generation
-}
-
-fn response(
-    items: Vec<FileEntry>,
-    ready: bool,
-    indexing: bool,
-    path_browse: bool,
-    volumes: &[VolumeCoverage],
-    total_indexed: u64,
-    error: Option<FileSearchError>,
-) -> FileSearchResponse {
-    FileSearchResponse {
-        items,
-        ready,
-        indexing,
-        path_browse,
-        volumes: volumes.to_vec(),
-        total_indexed,
-        error,
-    }
-}
-
-pub fn entry_score(entry: &CandidateEntry, tokens: &[&str], full_query: &str) -> Option<i32> {
-    let penalty = path_penalty(&entry.display_path, &entry.lower_name);
-    name_score(&entry.lower_name, entry.is_directory, tokens, full_query)
-        .map(|score| score - penalty)
 }
 
 /// `target_score` from which a token matches strongly: the substring tier and
@@ -297,7 +244,7 @@ pub fn is_strong_match(
 
 pub(super) const DIRECTORY_BONUS: i32 = 20;
 
-/// The name-only part of `entry_score`: everything except the location
+/// The score of a name: everything except the location
 /// penalty. The in-memory name index scores every row with this and adds the
 /// penalty it stored at load time.
 pub fn name_score(
@@ -309,7 +256,7 @@ pub fn name_score(
     let directory_bonus = if is_directory { DIRECTORY_BONUS } else { 0 };
 
     if lower_name == full_query {
-        return Some(10_000 + directory_bonus);
+        return Some(EXACT_SCORE + directory_bonus);
     }
 
     // Exact filename without extension. The byte probe is a necessary
@@ -320,7 +267,7 @@ pub fn name_score(
         && lower_name.as_bytes()[full_query.len()] == b'.'
         && Path::new(lower_name).file_stem().and_then(|s| s.to_str()) == Some(full_query)
     {
-        return Some(9_500 + directory_bonus);
+        return Some(STEM_SCORE + directory_bonus);
     }
 
     // The query with one more character (e.g. "agents.md" for "agent.md"):
@@ -340,11 +287,11 @@ pub fn name_score(
         };
     }
 
-    Some(total - lower_name.len().min(80) as i32)
+    Some(total - length_cost(lower_name.len()))
 }
 
 /// Above the start of a name (4,000), below a whole name (5,000).
-const EXTENSION_WORD_SCORE: i32 = 4_500;
+pub(super) const EXTENSION_WORD_SCORE: i32 = 4_500;
 
 /// "report pdf": a word that is the extension counts more than one that starts
 /// the name, so "annual-report.pdf" ranks above the folder "report-to-pdf".
@@ -353,8 +300,13 @@ fn extension_score(token: &str, lower_name: &str) -> i32 {
     if is_extension { EXTENSION_WORD_SCORE } else { 0 }
 }
 
-/// The `name_score` tier of a name that is the query with one more character.
-const NEAR_EXACT_SCORE: i32 = 9_000;
+/// The `name_score` tiers of a name that is the query, that is the query and an
+/// extension, and that is the query with one more character.
+pub(super) const EXACT_SCORE: i32 = 10_000;
+pub(super) const STEM_SCORE: i32 = 9_500;
+pub(super) const NEAR_EXACT_SCORE: i32 = 9_000;
+/// The most bytes of that one character.
+pub(super) const MAX_INSERTED_BYTES: usize = 4;
 /// Shorter queries change too much with one more character ("cat" -> "cart").
 const MIN_NEAR_EXACT_QUERY_CHARS: usize = 4;
 
@@ -364,7 +316,7 @@ const MIN_NEAR_EXACT_QUERY_CHARS: usize = 4;
 /// character is compared.
 fn is_one_insertion(name: &str, query: &str) -> bool {
     let extra = name.len().wrapping_sub(query.len());
-    if !(1..=4).contains(&extra) {
+    if !(1..=MAX_INSERTED_BYTES).contains(&extra) {
         return false;
     }
     let common = name
@@ -577,49 +529,113 @@ pub fn path_penalty(display_path: &str, lower_name: &str) -> i32 {
     penalty.max(file_name_penalty(lower_name))
 }
 
-pub fn target_score(query: &str, target: &str) -> Option<i32> {
-    if target == query {
-        return Some(5_000);
-    }
-    if target.starts_with(query) {
-        return Some(4_000);
-    }
-    if let Some(position) = target.find(query) {
-        let boundary = position == 0
-            || target
-                .as_bytes()
-                .get(position.wrapping_sub(1))
-                .is_some_and(|byte| matches!(*byte, b' ' | b'-' | b'_' | b'.' | b'\\' | b'/'));
-        return Some(3_000 - (position.min(100) as i32 * 2) + if boundary { 500 } else { 0 });
-    }
+/// No word scores more in one name.
+pub(super) const BEST_WORD_SCORE: i32 = 5_000;
+pub(super) const START_SCORE: i32 = 4_000;
+const INSIDE_SCORE: i32 = 3_000;
+pub(super) const WORD_START_BONUS: i32 = 500;
+/// No text scores more that is in a name but not at its start.
+pub(super) const INSIDE_SCORE_BOUND: i32 = INSIDE_SCORE + WORD_START_BONUS - 2;
+const SCATTERED_SCORE: i32 = 1_000;
 
-    subsequence_score(query, target)
+/// What a name of `bytes` loses against a shorter one.
+#[inline]
+pub(super) fn length_cost(bytes: usize) -> i32 {
+    bytes.min(80) as i32
 }
 
-fn subsequence_score(query: &str, target: &str) -> Option<i32> {
-    let mut query_chars = query.chars();
-    let mut current = query_chars.next()?;
-    let query_length = 1 + query_chars.clone().count() as i32;
-    let mut matched = 0i32;
-    let mut gaps = 0i32;
+pub fn target_score(query: &str, target: &str) -> Option<i32> {
+    if target == query {
+        return Some(BEST_WORD_SCORE);
+    }
+    match find_bytes(target.as_bytes(), query.as_bytes()) {
+        Some(0) => Some(START_SCORE),
+        Some(position) => Some(inside_score(target, position)),
+        None => scattered_score(query, target).ok(),
+    }
+}
 
-    for ch in target.chars() {
-        if ch == current {
-            matched += 1;
-            if let Some(next) = query_chars.next() {
-                current = next;
-            } else {
-                if query_length >= 3 && gaps > (query_length * 2).max(6) {
-                    return None;
-                }
-                return Some(1_000 + matched * 8 - gaps.min(120));
+/// The score of a text that is in `target` at `position`, not at its start.
+pub(super) fn inside_score(target: &str, position: usize) -> i32 {
+    let bonus = if is_word_start(target, position) { WORD_START_BONUS } else { 0 };
+    INSIDE_SCORE - (position.min(100) as i32 * 2) + bonus
+}
+
+/// A separator is before `position`, which is not the start of `target`.
+pub(super) fn is_word_start(target: &str, position: usize) -> bool {
+    matches!(target.as_bytes()[position - 1], b' ' | b'-' | b'_' | b'.' | b'\\' | b'/')
+}
+
+/// The first place of `needle`. It compares eight places at a time and has
+/// nothing to prepare, so in a file name it is faster than `str::find`.
+pub(super) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    const LOW: u64 = u64::from_le_bytes([0x01; 8]);
+    const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+    let (Some(&first), Some(&last)) = (needle.first(), needle.last()) else {
+        return Some(0);
+    };
+    let places = (haystack.len() + 1).checked_sub(needle.len())?;
+    // The needle can be at a place that has its first and its last byte.
+    let (starts, ends) = (&haystack[..places], &haystack[needle.len() - 1..]);
+    let (first_bytes, last_bytes) = (LOW * u64::from(first), LOW * u64::from(last));
+    let mut at = 0;
+    for (start, end) in starts.as_chunks::<8>().0.iter().zip(ends.as_chunks::<8>().0) {
+        let differ = (u64::from_le_bytes(*start) ^ first_bytes) | (u64::from_le_bytes(*end) ^ last_bytes);
+        // A zero byte in `differ`; above the first one, a bit can be wrong.
+        let mut equal = differ.wrapping_sub(LOW) & !differ & HIGH;
+        while equal != 0 {
+            let place = at + equal.trailing_zeros() as usize / 8;
+            if haystack[place..].starts_with(needle) {
+                return Some(place);
             }
-        } else if matched > 0 {
+            equal &= equal - 1;
+        }
+        at += 8;
+    }
+    (at..places).find(|&place| haystack[place] == first && haystack[place..].starts_with(needle))
+}
+
+/// No text of `query`'s length scores more in [`scattered_score`].
+pub(super) fn scattered_score_bound(query: &str) -> i32 {
+    SCATTERED_SCORE + query.chars().count() as i32 * 8
+}
+
+/// The score of a target that has the letters of `query` in order. The error is
+/// the length of the start of `target` that rules it out: another target with
+/// this start does not match either.
+pub(super) fn scattered_score(query: &str, target: &str) -> Result<i32, usize> {
+    if query.is_ascii() {
+        // Only the first byte of a letter outside ASCII counts as a gap.
+        let letters = target.bytes().enumerate().filter(|(_, byte)| byte & 0xc0 != 0x80);
+        return scattered_letters(query.bytes(), query.len(), letters);
+    }
+    scattered_letters(query.chars(), query.chars().count(), target.char_indices())
+}
+
+fn scattered_letters<T: PartialEq>(
+    mut query: impl Iterator<Item = T>,
+    length: usize,
+    target: impl Iterator<Item = (usize, T)>,
+) -> Result<i32, usize> {
+    let mut wanted = query.next().ok_or(usize::MAX)?;
+    let most = if length >= 3 { (length * 2).max(6) } else { usize::MAX };
+    let mut started = false;
+    let mut gaps = 0;
+    for (at, letter) in target {
+        if letter == wanted {
+            started = true;
+            match query.next() {
+                Some(next) => wanted = next,
+                None => return Ok(SCATTERED_SCORE + length as i32 * 8 - gaps.min(120) as i32),
+            }
+        } else if started {
             gaps += 1;
+            if gaps > most {
+                return Err(at + 1);
+            }
         }
     }
-
-    None
+    Err(usize::MAX)
 }
 
 pub fn browse_path_with_errors(
@@ -823,6 +839,7 @@ fn path_entry(path: &Path) -> Option<FileEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::store::{FsNode, VolumeBackend, VolumeMeta};
 
     #[test]
     fn target_score_matches_unicode_by_char_not_utf8_bytes() {
@@ -850,6 +867,109 @@ mod tests {
         // One word stays as it was: "pdf" is a name, not a type.
         let one = |name: &str| name_score(name, false, &["pdf"], "pdf").unwrap();
         assert!(one("pdf-tools") > one("report.pdf"));
+    }
+
+    #[test]
+    fn find_bytes_finds_the_first_place() {
+        let texts = ["", "a", "ab", "aab", "report", "a-report-report.pdf", "aaaaaaaaaaaaaaaaaaaaab", "xx\u{1}a\u{1}b", "éa-é.txt"];
+        for text in texts {
+            for needle in ["", "a", "b", "ab", "aab", "report", "port.", "\u{1}", "é", "é.t", "txt", "zz"] {
+                assert_eq!(find_bytes(text.as_bytes(), needle.as_bytes()), text.find(needle), "{needle:?} in {text:?}");
+            }
+        }
+        // Every place, also around the eight that it compares at a time.
+        for length in 0..40 {
+            for place in 0..=length {
+                let text = format!("{}needle{}", "n".repeat(place), "e".repeat(length - place));
+                assert_eq!(find_bytes(text.as_bytes(), b"needle"), text.find("needle"));
+                assert_eq!(find_bytes(text.as_bytes(), b"nex"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_comes_before_what_its_build_left() {
+        let order = |names: &[(&str, i32)]| {
+            let row = |&(name, score): &(&str, i32)| CandidateEntry {
+                id: 0,
+                display_path: format!("C:\\{name}"),
+                lower_name: name.into(),
+                is_directory: false,
+                score,
+            };
+            let mut rows: Vec<CandidateEntry> = names.iter().map(row).collect();
+            programs_first(&mut rows);
+            rows.into_iter().map(|row| row.lower_name).collect::<Vec<_>>()
+        };
+        // The other rows keep their places, also between the two.
+        assert_eq!(
+            order(&[("tool.d", 9_500), ("tool.rs", 9_500), ("tool.exe", 9_500), ("tool.pdb", 9_500)]),
+            ["tool.exe", "tool.rs", "tool.d", "tool.pdb"]
+        );
+        // Prefix matches differ by the length of the extension.
+        assert_eq!(
+            order(&[("tool-a.d", 3_992), ("tool-b.c", 3_992), ("tool-a.lnk", 3_990), ("tool-a.exe", 3_990)]),
+            ["tool-a.lnk", "tool-b.c", "tool-a.exe", "tool-a.d"]
+        );
+        // Another name, another place, no program: nothing moves.
+        for names in [
+            [("tool.d", 9_500), ("tools.exe", 9_000)],
+            [("tool.d", 9_500), ("tool.exe", 8_900)],
+            [("tool.d", 9_500), ("tool.rlib", 9_500)],
+            [("tool.rs", 9_500), ("tool.exe", 9_500)],
+        ] {
+            assert_eq!(order(&names), names.map(|(name, _)| name));
+        }
+    }
+
+    #[test]
+    fn a_page_is_full_while_there_are_more_rows() {
+        let folder = |record, name: String| FsNode {
+            record,
+            seq: 1,
+            parent_record: 5,
+            name,
+            is_dir: true,
+            excluded: false,
+            link: false,
+        };
+        let file = |record, parent_record, name: &str| FsNode {
+            parent_record,
+            is_dir: false,
+            ..folder(record, name.to_owned())
+        };
+        let mut nodes = Vec::new();
+        for at in 0..50 {
+            nodes.push(folder(100 + at, format!("folder-{at}")));
+            nodes.push(file(200 + at, 100 + at, "tool.d"));
+            // The same file with two records.
+            nodes.extend([file(300 + at, 100 + at, "notes.txt"), file(400 + at, 100 + at, "notes.txt")]);
+        }
+        nodes.push(file(500, 100, "tool.exe"));
+        let store = FileStore::new();
+        store.replace_volume(
+            VolumeMeta {
+                volume_id: "c".into(),
+                mount_path: "C:\\".into(),
+                root_record: 5,
+                backend: VolumeBackend::Journal,
+                journal_id: 1,
+                next_usn: 1,
+                exclusions: 0,
+            },
+            nodes,
+        );
+        let page = |query: &str, limit| ranked_rows(&store, query, limit, &|| false);
+        for (limit, rows) in [(1, 1), (30, 30), (49, 49), (50, 50), (60, 50)] {
+            let paths: std::collections::HashSet<String> =
+                page("notes", limit).into_iter().map(|row| row.display_path).collect();
+            assert_eq!(paths.len(), rows, "different files on a page of {limit}");
+        }
+        // The program comes first, though 50 shorter names are before it.
+        for query in ["tool", "too"] {
+            let rows = page(query, 30);
+            assert_eq!((rows.len(), rows[0].lower_name.as_str()), (30, "tool.exe"), "{query}");
+        }
     }
 
     #[test]

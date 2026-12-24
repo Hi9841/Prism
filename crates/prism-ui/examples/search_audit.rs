@@ -29,7 +29,7 @@ use prism_ui::features::palette::sections::{
 use prism_ui::lib::types::{FileEntry, PaletteItem, QuickAccessEntry};
 
 /// The files that the palette asks for first.
-const FILE_LIMIT: usize = 50;
+const FILE_LIMIT: usize = 30;
 
 struct Data {
     apps: Arc<AppList>,

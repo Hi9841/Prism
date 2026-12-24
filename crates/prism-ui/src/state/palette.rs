@@ -33,12 +33,14 @@ use crate::state::app::{AppEvent, AppState, ToastKind, app_state};
 /// images of a long list and fetched them again on each page.
 const THUMBNAIL_CACHE_LIMIT: usize = MAX_FILE_RESULTS + 128;
 /// File results per page: the first request asks for one page, and each
-/// scroll to the end of the list asks for one more.
-const FILE_PAGE: usize = 50;
+/// scroll to the end of the list asks for one more. A page is three screens:
+/// the list asks for the next one a screen before its end.
+const FILE_PAGE: usize = 30;
 /// Rows from the end of the list at which keyboard selection loads the next page.
 const LOAD_MORE_ROWS: usize = 5;
 const POWER_PLAN_QUERY_DELAY_MS: u64 = 50;
-const FILE_SEARCH_DELAY_MS: u64 = 35;
+/// How long after the last key the file rows out of view are checked on disk.
+const FILE_CHECK_DELAY_MS: u64 = 150;
 /// How long the list of the last query stays while the Phase 1 reply of a new
 /// query is on its way. The reply takes a few ms; this bounds a slow backend.
 const PHASE1_WAIT_MS: u64 = 150;
@@ -208,8 +210,9 @@ pub struct PaletteState {
     file_path_browse: bool,
     phase1: Option<Phase1Rows>,
     power_plans: Vec<PowerPlanHit>,
-    /// When the last file search was asked for (see `run_file_search`).
-    last_file_search: Option<std::time::Instant>,
+    /// Whether the file of a row was on disk (see `unchecked_files`), since the
+    /// index changed or the search began.
+    checked_files: HashMap<String, bool>,
     existing_history_paths: HashSet<String>,
     pub selected: usize,
     selection_target: Option<String>,
@@ -406,7 +409,7 @@ impl PaletteState {
             file_path_browse: false,
             phase1: None,
             power_plans: Vec::new(),
-            last_file_search: None,
+            checked_files: HashMap::new(),
             existing_history_paths: HashSet::new(),
             selected: 0,
             selection_target: None,
@@ -739,6 +742,7 @@ impl PaletteState {
         let normalized = search_text.to_lowercase();
         if normalized.chars().count() < 2 {
             self.file_results.clear();
+            self.checked_files.clear();
             self.file_more = false;
             self.file_result_query = normalized;
             self.files_searching = false;
@@ -770,24 +774,22 @@ impl PaletteState {
         self.files_error = false;
         self.file_error = None;
         let limit = self.file_limit;
-        // The wait spares a search for each key of fast typing. A key that
-        // comes after a pause has no key behind it to wait for: it searches at
-        // once (owner decision, 2026-11-10).
-        let now = std::time::Instant::now();
-        let delay = Duration::from_millis(FILE_SEARCH_DELAY_MS);
-        let after_pause = self.last_file_search.is_none_or(|last| now.duration_since(last) >= delay);
-        self.last_file_search = Some(now);
+        if !append && self.file_result_query == normalized {
+            // The same query again: the index changed.
+            self.checked_files.clear();
+        }
+        // Each key searches at once: a search costs less than the frame that
+        // shows it. A new key drops this task, and with it the reply and the
+        // checks of the query before, so an old reply never replaces newer rows.
         self.file_task = Some(cx.spawn(async move |this, cx| {
-            if !after_pause {
-                Timer::after(delay).await;
-            }
             let result = bridge::search_files(search_text, limit).await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(response) => {
                         this.apply_file_status(&response);
-                        let items = response.items;
+                        let mut items = response.items;
                         this.file_more = items.len() >= limit;
+                        items.retain(|entry| this.checked_files.get(&entry.path) != Some(&false));
                         let items = if append && this.file_result_query == normalized {
                             let shown: HashSet<String> =
                                 this.file_results.iter().map(|entry| entry.path.to_lowercase()).collect();
@@ -824,12 +826,61 @@ impl PaletteState {
                 this.files_searching = false;
                 this.rebuild(cx);
             });
+            // The rows show at once, and the index is about a second behind the
+            // disk: a row whose file is gone leaves the list when its check says
+            // so. The rows in view first, the others when no key follows.
+            for in_view in [true, false] {
+                if !in_view {
+                    Timer::after(Duration::from_millis(FILE_CHECK_DELAY_MS)).await;
+                }
+                let Ok(paths) = this.read_with(cx, |this, _| this.unchecked_files(in_view)) else { return };
+                if paths.is_empty() {
+                    continue;
+                }
+                let Ok(gone) = bridge::gone_files(paths.clone()).await else { return };
+                let _ = this.update(cx, |this, cx| this.apply_file_checks(paths, &gone, cx));
+            }
         }));
+    }
+
+    /// The file rows that nobody checked on disk yet: those in view, or all. The
+    /// rows of a browsed folder come from the disk.
+    fn unchecked_files(&self, in_view: bool) -> Vec<String> {
+        if self.file_path_browse {
+            return Vec::new();
+        }
+        let end = self.flat_items.len();
+        let shown = self.rows_ahead.start.min(end)..self.rows_ahead.end.min(end);
+        let shown: HashSet<&str> = self.flat_items[shown].iter().filter_map(|item| item.path()).collect();
+        self.file_results
+            .iter()
+            .enumerate()
+            // The list can still wait to show new rows: the first ones will be in view.
+            .filter(|(index, entry)| !in_view || ROWS_BEFORE_PAINT.contains(index) || shown.contains(entry.path.as_str()))
+            .map(|(_, entry)| &entry.path)
+            .filter(|path| !self.checked_files.contains_key(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// Takes the rows whose file is gone out of the list. When the index has more
+    /// matches, they take the free places.
+    fn apply_file_checks(&mut self, checked: Vec<String>, gone: &[String], cx: &mut Context<Self>) {
+        self.checked_files.extend(checked.into_iter().map(|path| {
+            let on_disk = !gone.contains(&path);
+            (path, on_disk)
+        }));
+        if gone.is_empty() {
+            return;
+        }
+        self.file_results.retain(|entry| !gone.contains(&entry.path));
+        self.rebuild(cx);
+        self.load_more_files(cx);
     }
 
     /// The view reports the rows it shows (`shown`) and the rows within half
     /// a view of it (`ahead`), as flat-list indices. Only these rows get
-    /// previews: a page holds 50 file rows, and most are never scrolled to.
+    /// previews: a page holds 30 file rows, and most are never scrolled to.
     pub fn show_rows(&mut self, shown: Range<usize>, ahead: Range<usize>, cx: &mut Context<Self>) {
         if self.rows_shown == shown && self.rows_ahead == ahead {
             return;
