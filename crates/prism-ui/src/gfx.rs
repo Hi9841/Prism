@@ -612,7 +612,11 @@ pub fn wheel_scroll_layer(
             });
         },
     )
+    // Anchored: with no inset, an absolute child starts where the flow left off,
+    // and the scrollbar landed below the list.
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
 }
 

@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, ElementId, FontWeight, IntoElement, ObjectFit, ParentElement,
-    Rgba, SharedString, Styled, Window, div, img, prelude::*, px, relative,
+    Rgba, SharedString, Styled, TextRun, Window, div, img, prelude::*, px, relative,
 };
 
 use crate::gfx::{Tween, data_url_image, icon, r, zoomed};
@@ -25,6 +25,23 @@ pub fn shadow_sm() -> Vec<BoxShadow> {
 /// A single line of text that truncates with an ellipsis.
 pub fn truncate(text: impl Into<SharedString>) -> gpui::Div {
     div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.into())
+}
+
+/// Measures one line of text at the current rem size, in CSS px.
+pub fn text_width(text: &str, size_px: f32, font_weight: f32, window: &mut Window) -> f32 {
+    let font_size = r(size_px).to_pixels(window.rem_size());
+    let mut style = window.text_style();
+    style.font_weight = weight(font_weight);
+    let run = TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().layout_line(text, font_size, &[run], None);
+    f32::from(line.width) * 16.0 / f32::from(window.rem_size())
 }
 
 /* ---------------- Native tooltip ---------------- */

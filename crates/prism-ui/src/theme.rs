@@ -327,8 +327,8 @@ impl Theme {
                 field_hi: white(0.05),
                 field_line: white(0.05),
                 surface: white(0.06),
-                surface_hover: white(0.06),
-                surface_active: white(0.075),
+                surface_hover: white(0.09),
+                surface_active: white(0.11),
                 seg_active: white(0.1),
                 track: white(0.12),
                 kbd: Gradient::srgb(180.0, white(0.08), white(0.03)),
@@ -368,8 +368,8 @@ impl Theme {
                 field_hi: white(0.8),
                 field_line: black(0.05),
                 surface: black(0.04),
-                surface_hover: black(0.05),
-                surface_active: black(0.06),
+                surface_hover: black(0.06),
+                surface_active: black(0.08),
                 seg_active: white(0.85),
                 track: black(0.12),
                 kbd: Gradient::srgb(180.0, white(0.95), white(0.65)),
@@ -639,6 +639,15 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_hover_fill_differs_from_the_resting_surface() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = Theme::new(mode, Accent::Iris, None, None);
+            assert!(t.surface_hover.a > t.surface.a + 0.015, "{mode:?}");
+            assert!(t.surface_active.a > t.surface_hover.a, "{mode:?}");
         }
     }
 
