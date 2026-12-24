@@ -439,6 +439,7 @@ impl SegmentBuilder {
             all_ancestors_live,
             hidden_seen: AtomicUsize::new(0),
             log: None,
+            save_log: None,
         }
     }
 }

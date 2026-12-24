@@ -1948,3 +1948,82 @@ Next hypotheses: (1) UI layer at rest (~66 MiB WS): release GPU/atlas memory whi
 (needs the app: sandbox); (2) the 18 MiB and 16 MiB private blocks outside the store (unknown owner: needs a
 heap trace on a running build); (3) `names.text` grows by doubling (67 MiB committed for 35 MiB of names in
 the live app): grow by a share as the entry arrays do (commit only, not working set).
+
+## Session 2026-12-24 (J): lighter in the background
+
+Owner: "make it even lighter". Base: `970329da` (release 1.1.0). Branch `t3/prism-footprint-exe-size-memory-idle`.
+The machine ran at 80-100% CPU (other builds), so counts, bytes and memory are the evidence; times are weak.
+The real app did not run. The live 1.1.0 was only read (counters, thread times, memory regions).
+
+### Field profile of the live 1.1.0 (5 days up, read-only)
+
+- CPU 1,800 s: vsync thread 634 s, rayon and other unnamed Prism threads 504 s, index thread 224 s, GPU driver
+  97 s, main 37 s. 161 threads: 103 GPU driver, 39 unnamed Prism (32 rayon), 4 tokio.
+- Private memory has two states: about 220 MiB with the index base on the mapped snapshot, about 319 MiB with
+  the base on the heap after a compaction. Samples each 10 s for 51 minutes: 62% of the time in the high state,
+  median 318.5 MiB, peak 489 MiB (a compaction holds the old and the new base).
+- Two causes. A compaction ran in each 10 minute save period (it merged an overlay, only 697 of 2.48 M
+  entries were dead), and one of five saves in that time did not swap to the new file (generations 741 and 742 both on disk).
+- 81 GB written in 5 days: a snapshot of 100 MB each 10 minutes.
+- With the base mapped, the resident private memory is about 32 MiB, and no single block of it is large.
+  This answers the 18 and 16 MiB blocks of session I: they were arrays of the base.
+
+### Kept
+
+| Step | Commit | Before | After |
+|---|---|---|---|
+| J-001 a save replays the changes that arrive during it, then swaps | 60062ec6 | private 100.6 MiB after a save under churn, 0 of 12 saves swap | 3.2 MiB, 12 of 12 swap, no change lost |
+| J-002 a save merges the overlay, not a compaction; a save for few changes waits 60 min | b9780d55 | store heap after 16,000 changes 97.6 MiB, 1,332 ms to apply | 1.0 MiB, 19 ms |
+| J-003 rayon pool of 8 threads | 53ff0128 | 32 threads | 8 threads, same search time and results |
+| J-004 no vsync wakeups while hidden (patch 41, which is patch 33 again) | 624a6b36 | hidden 6.93 ms/s, 282 switches/s | 2.78 ms/s, 112 switches/s (busy machine) |
+| J-005 one D3D device, lazy path textures (patch 42) | a1ed7177 | private 128.5 MiB open, 78.5 hidden | 70.6 open, 70.7 hidden |
+| J-006 own thread pool in place of tokio | 2709ad6b | exe 12,296,192 bytes | 11,618,816 bytes |
+| J-007 an idle volume thread wakes once a second | a8f94bc8 | 4 wakeups/s | 1 wakeup/s (by construction) |
+| J-008 no async-io reactor on Windows (patch 43) | aad6d521 | exe 11,618,816 bytes | 11,564,544 bytes |
+
+Why J-004 is not a repeat of a rejected idea: patch 33 was measured and kept in session E (E-001), and came out in
+1.0.24 only to find the palette freeze. The freeze came back on 1.0.24, and its cause was a full reload of the
+SQLite name index, which catalog v2 removed.
+
+Harness: `index_mem_bench --churn-saves` (J-001) and `--delta` (J-002), both on a copy of the owner's snapshot.
+`uimem.py` read a folder that left the repo; it works again (e7eae4a2).
+
+### All steps together (`970329da` against `aad6d521`, parity mode, interleaved)
+
+| Metric | Before | After | n a side |
+|---|---|---|---|
+| prism.exe | 12,277,760 bytes | 11,564,544 bytes (-5.8%) | 1 |
+| Private memory, palette open | 127.1 MiB (126.8-128.0) | 70.5 MiB (70.1-70.8) | 3 |
+| Private memory, hidden | 77.9 MiB (77.0-80.8) | 70.7 MiB (70.4-71.0) | 3 |
+| Working set, hidden | 63.3 MiB (63.0-63.5) | 62.6 MiB (62.1-71.2) | 3 |
+| Threads, hidden (parity has no index and no backend pool) | 115 | 114 | 3 |
+| CPU, hidden | 3.81 ms/s (3.66-3.96) | 0.56 ms/s (0.45-0.66) | 2 |
+| Context switches, hidden | 222 /s (221-223) | 71 /s (70-72) | 2 |
+| Process start to visible window | 1,097 ms (922-1,358) | 792 ms (781-1,149) | 3 |
+
+First frame of the first open 22.1 -> 14.3 ms, of a reopen after 1.5 s hidden 6.7 -> 3.3 ms (medians, n=9 a side,
+builds with the frame output restored). Frame counts are equal. All 25 parity journeys run; two runs of the base
+differ in more captures (12 of 36) than base and candidate (8 of 36): fades that a capture meets half way.
+`gpu-loss-recovery` with its test hook recovers. Floor: 145 tests and clippy pass.
+
+### Rejected
+
+- `opt-level = "z"` for 22 cold crates (SVG, JSON, text): -48 KB (0.4%), and it slows the SVG icons of the first
+  open.
+- SSE4.1 as a build flag, to drop the scalar code of the typo matcher: the exe got 24 KB larger. The enum of
+  backends keeps the code.
+- `HeapCompact` and `HeapOptimizeResources` after an index build: 1.6 MiB private before, 1.5 after.
+
+### Next hypotheses
+
+(1) The typo matcher (`neo_frizbee`) is 1.5 MB of the exe, 792 KB of it scalar code for a CPU without SSE4.1.
+Dropping it needs a vendored copy and an owner decision on the oldest CPU. (2) The Explorer hook DLL is 220 KB of
+the exe, mostly the Rust standard library. (3) On a busy PC the index thread opens each changed file by its id
+(224 s of CPU in 5 days): records of excluded folders could be dropped before the open. (4) A save holds the read
+lock while it writes 100 MB, so a journal batch and the searches behind it wait 0.2-0.5 s: skip the timer save
+while the palette is visible. (5) The scrollbar gutter of the results settles a frame late after a fast open and
+type, sometimes not within 500 ms (2 of 48 cycles on the base).
+
+Only the real app can prove: J-001 and J-002 on the live index (expected: about 220 MiB private all the time, no
+319 MiB state, far fewer than 100 MB writes per 10 minutes on a quiet PC), 28 fewer threads (24 rayon, 4 tokio),
+and the show path of the real shell with J-004.

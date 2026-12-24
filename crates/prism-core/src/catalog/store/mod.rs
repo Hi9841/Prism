@@ -30,7 +30,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub(super) use self::buf::{Buf, TextBuf};
@@ -54,8 +54,12 @@ const MIN_CANDIDATES: usize = 150;
 /// `MIN_COMPACT_TOMBSTONES`.
 const COMPACT_SHARE: usize = 8;
 const MIN_COMPACT_TOMBSTONES: usize = 10_000;
-/// Compacts automatically when live journal overrides grow large.
-const MAX_DELTA_OVERRIDES: usize = 16_384;
+/// Compacts automatically when live journal overrides grow large. A save merges
+/// the overrides as well, for less: a compaction rebuilds the whole base in
+/// private memory (about 100 MiB, 1-2 s of CPU). So this limit is only for a
+/// burst that is faster than the saves. At this size the overlay takes about
+/// 6 MiB and does not slow a search down (`index_mem_bench --delta`).
+const MAX_DELTA_OVERRIDES: usize = 1 << 18;
 /// Subsequence stage probes only the first four tokens.
 const PROBE_TOKENS: usize = 4;
 
@@ -402,6 +406,9 @@ pub(super) struct Segment {
     pub(super) all_ancestors_live: bool,
     hidden_seen: AtomicUsize,
     log: Option<Vec<FsChange>>,
+    /// Changes since a running `save_and_map_in` took its snapshot of this
+    /// segment. They are replayed on the mapped copy before it goes live.
+    save_log: Option<Vec<FsChange>>,
 }
 
 fn root_places_of(root_path: &str) -> u32 {
@@ -590,6 +597,7 @@ impl Segment {
             all_ancestors_live,
             hidden_seen: AtomicUsize::new(0),
             log: None,
+            save_log: None,
         })
     }
 
@@ -1286,6 +1294,8 @@ pub struct FileStore {
     dirty: AtomicBool,
     /// Incremented on every mutation so streaming saves can detect concurrent writes.
     mutation_seq: AtomicU64,
+    /// Held for a whole `save_and_map_in`: `save_log` belongs to one save.
+    saving: Mutex<()>,
 }
 
 impl Default for FileStore {
@@ -1294,13 +1304,30 @@ impl Default for FileStore {
     }
 }
 
+/// Sizes rayon's pool, which only the store uses. Its default is one thread for
+/// each core (32 on the owner's PC). A search uses at most `MAX_SCAN_THREADS`,
+/// and each call wakes the others to look for work that is not there.
+fn size_thread_pool() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_SCAN_THREADS);
+        // An error means that the pool runs already; then its size stays.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|_| "prism-index".to_string())
+            .build_global();
+    });
+}
+
 impl FileStore {
     pub fn new() -> Self {
+        size_thread_pool();
         Self {
             inner: RwLock::new(Inner::default()),
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
+            saving: Mutex::new(()),
         }
     }
 
@@ -1441,6 +1468,9 @@ impl FileStore {
             if let Some(log) = segment.log.as_mut() {
                 log.extend_from_slice(changes);
             }
+            if let Some(log) = segment.save_log.as_mut() {
+                log.extend_from_slice(changes);
+            }
             if let Some((journal_id, next_usn)) = checkpoint {
                 segment.meta.journal_id = journal_id;
                 segment.meta.next_usn = next_usn;
@@ -1522,6 +1552,11 @@ impl FileStore {
     /// Zero for a clean memory-mapped snapshot.
     pub fn memory_bytes(&self) -> usize {
         self.read().segments().map(Segment::heap_bytes).sum()
+    }
+
+    /// The size of the change overlay: what the next save merges into the file.
+    pub fn overlay_len(&self) -> usize {
+        self.read().segments().map(|segment| segment.delta.parent.len() + segment.delta.override_count()).sum()
     }
 
     /// File-backed memory-mapped bytes held by the store.

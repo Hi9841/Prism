@@ -55,12 +55,20 @@ const VOLUME_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const WALK_VOLUME_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// A walk volume whose walk failed tries again after this time.
 const WALK_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// The snapshot is written at most this often while the store changes.
+/// The snapshot is written at most this often while many entries change.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// A snapshot is also written for a journal cursor that moved with no entry
-/// change, but not more often than this (a save of a clean store costs
-/// 100 MB or more of writes).
-const CURSOR_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// This many overlay items (about 3,000 files) are many changes. With fewer,
+/// the save waits: it writes the whole file, 100 MB or more, and the next start
+/// reads the few changes from the journal anyway.
+const SNAPSHOT_MIN_OVERLAY: usize = 8_192;
+/// The snapshot is written at most this often for few changes, or for a
+/// journal cursor that moved with no entry change.
+const QUIET_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// After a compaction the whole index is private memory. A save moves it to
+/// the mapped file, so it comes this soon.
+const OWNED_BASE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
+/// More private memory than an overlay takes: the store holds an owned base.
+const OWNED_BASE_BYTES: usize = 32 * 1024 * 1024;
 /// The reader gives its cursor to the store at most this often when no
 /// change comes with it.
 const CURSOR_PUBLISH_GAP: Duration = Duration::from_secs(5);
@@ -321,7 +329,16 @@ impl VolumeCtl {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Sleeps for `total`, in short steps. Returns false when stopped.
+    /// Stops the thread of the volume, also when it sleeps.
+    fn request_stop(&self, thread: Option<&JoinHandle<()>>) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = thread {
+            thread.thread().unpark();
+        }
+    }
+
+    /// Sleeps for `total`. Returns false when stopped: `request_stop` wakes
+    /// it. Only the thread of the volume calls this.
     fn sleep(&self, total: Duration) -> bool {
         let end = Instant::now() + total;
         loop {
@@ -332,7 +349,7 @@ impl VolumeCtl {
             if left.is_zero() {
                 return true;
             }
-            std::thread::sleep(left.min(Duration::from_millis(250)));
+            std::thread::park_timeout(left);
         }
     }
 }
@@ -587,7 +604,7 @@ impl FileIndex {
     /// checkpoints stay as they are.
     pub fn flush_for_exit(&self) {
         for run in self.core.runs.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            run.ctl.stop.store(true, Ordering::Relaxed);
+            run.ctl.request_stop(run.thread.as_ref());
         }
         self.save_snapshot("exit", true);
     }
@@ -639,14 +656,17 @@ impl FileIndex {
         }
     }
 
-    /// The store changed and the last save is `SNAPSHOT_INTERVAL` old, or
-    /// only the journal cursor moved and the last save is
-    /// `CURSOR_SNAPSHOT_INTERVAL` old. A file with an old cursor makes the
-    /// next start read a long journal, or walk the volume.
+    /// Something is not in the file, and the last save is old enough for it
+    /// (`save_interval`). A file with an old cursor makes the next start read
+    /// a long journal, or walk the volume.
     fn snapshot_due(&self) -> bool {
+        let store = self.store();
+        let dirty = store.is_dirty();
+        if !dirty && !self.core.cursor_moved.load(Ordering::SeqCst) {
+            return false;
+        }
         let since_save = self.core.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-        (self.store().is_dirty() && since_save >= SNAPSHOT_INTERVAL)
-            || (self.core.cursor_moved.load(Ordering::SeqCst) && since_save >= CURSOR_SNAPSHOT_INTERVAL)
+        since_save >= save_interval(dirty, store.overlay_len(), store.memory_bytes())
     }
 
     // -----------------------------------------------------------------------
@@ -727,7 +747,7 @@ impl FileIndex {
         // volume took.
         let store = self.store();
         for leave in &leaving {
-            leave.ctl.stop.store(true, Ordering::Relaxed);
+            leave.ctl.request_stop(leave.thread.as_ref());
         }
         for mut leave in leaving {
             if let Some(thread) = leave.thread.take() {
@@ -1177,6 +1197,17 @@ impl FileIndex {
     }
 }
 
+/// How old the last save has to be before the next one.
+fn save_interval(dirty: bool, overlay: usize, private_bytes: usize) -> Duration {
+    if dirty && private_bytes >= OWNED_BASE_BYTES {
+        OWNED_BASE_SNAPSHOT_INTERVAL
+    } else if dirty && overlay >= SNAPSHOT_MIN_OVERLAY {
+        SNAPSHOT_INTERVAL
+    } else {
+        QUIET_SNAPSHOT_INTERVAL
+    }
+}
+
 /// Where a journal reader starts.
 struct JournalStart {
     slot: VolumeSlot,
@@ -1235,7 +1266,7 @@ pub fn warm(index: FileIndex, app_data_dir: PathBuf) {
                 let save_index = index.clone();
                 let _ = crate::runtime::spawn_blocking(move || save_index.save_snapshot("timer", false)).await;
             }
-            tokio::time::sleep(VOLUME_DISCOVERY_INTERVAL).await;
+            crate::runtime::sleep(VOLUME_DISCOVERY_INTERVAL).await;
         }
     });
 }
@@ -1534,6 +1565,33 @@ mod tests {
         assert!(!dir.join(SNAPSHOT_CURRENT_FILE).exists());
         assert!(!dir.join(SNAPSHOT_FILE).exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stop_wakes_a_sleeping_volume_thread() {
+        let ctl = Arc::new(VolumeCtl {
+            volume_id: "v".into(),
+            mount: PathBuf::from("X:\\"),
+            mount_text: "X:\\".into(),
+            ntfs: true,
+            stop: AtomicBool::new(false),
+            shared: RunShared::new(),
+        });
+        assert!(ctl.sleep(Duration::from_millis(20)), "a full sleep");
+        let sleeper = Arc::clone(&ctl);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || assert!(!sleeper.sleep(Duration::from_secs(60))));
+        ctl.request_stop(Some(&thread));
+        thread.join().expect("stopped");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_save_waits_for_changes_that_are_worth_the_write() {
+        assert_eq!(save_interval(true, 20, 4_096), QUIET_SNAPSHOT_INTERVAL);
+        assert_eq!(save_interval(true, SNAPSHOT_MIN_OVERLAY, 1 << 20), SNAPSHOT_INTERVAL);
+        assert_eq!(save_interval(true, 0, 100 << 20), OWNED_BASE_SNAPSHOT_INTERVAL);
+        assert_eq!(save_interval(false, 0, 0), QUIET_SNAPSHOT_INTERVAL);
     }
 
     #[test]

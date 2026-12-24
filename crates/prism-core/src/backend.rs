@@ -29,7 +29,7 @@ pub struct Backend {
     /// When the in-memory index was scanned. Compared with shortcut and
     /// install-folder mtimes so a long-running session can pick up new apps.
     apps_indexed_at: Mutex<Option<SystemTime>>,
-    apps_scan_lock: tokio::sync::Mutex<()>,
+    apps_scan_lock: crate::runtime::AsyncMutex,
     file_index: catalog::FileIndex,
     intent: query::IntentStore,
     launches: query::LaunchStore,
@@ -45,7 +45,7 @@ pub fn backend() -> &'static Backend {
     BACKEND.get_or_init(|| Backend {
         apps_cache: Mutex::new(None),
         apps_indexed_at: Mutex::new(None),
-        apps_scan_lock: tokio::sync::Mutex::new(()),
+        apps_scan_lock: Default::default(),
         file_index: catalog::FileIndex::default(),
         intent: query::IntentStore::new(),
         launches: query::LaunchStore::new(),
@@ -93,7 +93,7 @@ fn apps_cache_path() -> PathBuf {
     crate::host::data_dir().join("apps.json")
 }
 
-fn join_error(context: &str, error: tokio::task::JoinError) -> String {
+fn join_error(context: &str, error: crate::runtime::JoinError) -> String {
     format!("{context}: {error}")
 }
 
@@ -199,7 +199,7 @@ impl Backend {
     async fn apps_changed_since(
         &self,
         since: SystemTime,
-    ) -> Result<bool, tokio::task::JoinError> {
+    ) -> Result<bool, crate::runtime::JoinError> {
         let files = self
             .apps_cache
             .lock()
@@ -588,7 +588,7 @@ impl Backend {
 
             let mut attempts = 0;
             while attempts < STARTUP_SHELL_RETRY_ATTEMPTS {
-                tokio::time::sleep(STARTUP_SHELL_RETRY_DELAY).await;
+                crate::runtime::sleep(STARTUP_SHELL_RETRY_DELAY).await;
                 if self.shutting_down.load(Ordering::Acquire)
                     || self.shortcut_generation.load(Ordering::Acquire) != generation
                 {
@@ -723,9 +723,9 @@ fn schedule_startup_taskbar_alignment() {
             if crate::shell_bridge::shell_windows_ready() {
                 break;
             }
-            tokio::time::sleep(STARTUP_SHELL_RETRY_DELAY).await;
+            crate::runtime::sleep(STARTUP_SHELL_RETRY_DELAY).await;
         }
-        tokio::time::sleep(STARTUP_ALIGNMENT_DELAY).await;
+        crate::runtime::sleep(STARTUP_ALIGNMENT_DELAY).await;
         let _ = crate::runtime::spawn_blocking(move || {
             if let Err(error) = taskbar_alignment::reapply_current() {
                 crate::logs::error("apply the taskbar alignment once Explorer runs", &error);

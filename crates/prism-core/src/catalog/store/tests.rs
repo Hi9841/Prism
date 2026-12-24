@@ -1202,6 +1202,96 @@ fn generation_save_rotates_cleanly_and_preserves_live_store_on_failure() {
 }
 
 #[test]
+fn a_save_leaves_the_private_heap_while_changes_arrive() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let written = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut written = 0u64;
+            while !stop.load(AtomicOrdering::Relaxed) || written < 50 {
+                store.apply(slot, &[upsert(file(1_000 + written, 12, &format!("busy-{written:06}.txt")))]);
+                written += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            written
+        });
+        for _ in 0..5 {
+            store.save_and_map_in(&temp.0).expect("save");
+            assert!(store.mapped_bytes() > 0, "the base stayed in private memory");
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        writer.join().expect("writer")
+    });
+    let busy = |store: &FileStore| {
+        store.paths_below("C:\\").iter().filter(|(path, _)| path.contains("busy-")).count() as u64
+    };
+    assert_eq!(busy(&store), written, "a change was lost in a swap");
+    let (path, _) = store.save_and_map_in(&temp.0).expect("last save");
+    assert!(!store.is_dirty());
+    assert_eq!(busy(&FileStore::load(&path).expect("reload")), written);
+}
+
+/// Runs the steps of `save_and_map_in` with `between` after the snapshot.
+fn save_with(store: &FileStore, path: &std::path::Path, between: impl FnOnce()) {
+    let snapshot = {
+        let mut inner = store.write();
+        store.dirty.store(false, AtomicOrdering::Release);
+        for segment in inner.segs.iter_mut().flatten() {
+            segment.save_log = Some(Vec::new());
+        }
+        let segments: Vec<&Segment> = inner.segments().collect();
+        super::super::snapshot::write_stream(path, &segments).expect("write");
+        segments
+            .iter()
+            .map(|seg| (seg.meta.volume_id.clone(), super::persist::SavedSegment::of(seg)))
+            .collect()
+    };
+    between();
+    let fresh = super::super::snapshot::read_fast(path).expect("map");
+    drop(store.adopt_saved_segments(fresh, &snapshot, path.to_path_buf()));
+}
+
+#[test]
+fn changes_during_a_save_are_replayed_on_the_mapped_copy() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+    save_with(&store, &temp.0.join("a.bin"), || {
+        store.apply_and_checkpoint(
+            slot,
+            &[upsert(file(90, 12, "during.txt")), FsChange::Remove { record: 22, seq: 1 }],
+            7,
+            900,
+        );
+    });
+    assert!(store.mapped_bytes() > 0);
+    assert!(store.is_dirty(), "the file does not hold the change");
+    assert_eq!(find(&store, "during"), vec!["C:\\Users\\hi\\Docs\\during.txt"]);
+    assert!(!store.accepts_children(slot, 22) && store.folder_path(slot, 22).is_none());
+    assert_eq!(store.volumes()[0].next_usn, 900);
+
+    // With no change in between, the file is up to date.
+    save_with(&store, &temp.0.join("b.bin"), || {});
+    assert!(!store.is_dirty());
+    assert_eq!(store.memory_bytes(), 0);
+}
+
+#[test]
+fn a_save_does_not_undo_a_compaction_that_ended_meanwhile() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+    save_with(&store, &temp.0.join("a.bin"), || {
+        store.apply(slot, &[upsert(file(90, 12, "during.txt")), FsChange::Remove { record: 22, seq: 1 }]);
+        store.compact().expect("compacted");
+        store.apply(slot, &[upsert(file(91, 12, "later.txt"))]);
+    });
+    assert_eq!(store.mapped_bytes(), 0, "the compacted segment is newer than the file");
+    assert!(store.is_dirty());
+    assert_eq!(find(&store, "during"), vec!["C:\\Users\\hi\\Docs\\during.txt"]);
+    assert_eq!(find(&store, "later"), vec!["C:\\Users\\hi\\Docs\\later.txt"]);
+}
+
+#[test]
 fn sorted_pruned_search_matches_brute_force() {
     let mut nodes = vec![
         dir(10, 5, "Users"),
