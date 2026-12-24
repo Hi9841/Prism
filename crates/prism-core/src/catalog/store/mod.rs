@@ -1304,8 +1304,24 @@ impl Default for FileStore {
     }
 }
 
+/// Sizes rayon's pool, which only the store uses. Its default is one thread for
+/// each core (32 on the owner's PC). A search uses at most `MAX_SCAN_THREADS`,
+/// and each call wakes the others to look for work that is not there.
+fn size_thread_pool() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_SCAN_THREADS);
+        // An error means that the pool runs already; then its size stays.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|_| "prism-index".to_string())
+            .build_global();
+    });
+}
+
 impl FileStore {
     pub fn new() -> Self {
+        size_thread_pool();
         Self {
             inner: RwLock::new(Inner::default()),
             next_id: AtomicU64::new(1),
