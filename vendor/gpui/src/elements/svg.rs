@@ -8,7 +8,7 @@ use crate::util::ResultExt;
 
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    interactivity: Box<Interactivity>,
     transformation: Option<Transformation>,
     path: Option<SharedString>,
 }

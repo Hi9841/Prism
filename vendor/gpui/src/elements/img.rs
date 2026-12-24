@@ -1,9 +1,9 @@
+use crate::util::ResultExt;
 use crate::{
     App, Bounds, DefiniteLength, Element, ElementId, GlobalElementId, Hitbox, InspectorElementId,
     InteractiveElement, Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels,
     RenderImage, StyleRefinement, Styled, Window, px,
 };
-use crate::util::ResultExt;
 use std::sync::Arc;
 
 use super::StatefulInteractiveElement;
@@ -16,7 +16,7 @@ pub trait StyledImage: Sized {
 
 /// An image element. It shows pixels that the app has decoded: GPUI has no image codecs.
 pub struct Img {
-    interactivity: Interactivity,
+    interactivity: Box<Interactivity>,
     image: Arc<RenderImage>,
     object_fit: ObjectFit,
 }

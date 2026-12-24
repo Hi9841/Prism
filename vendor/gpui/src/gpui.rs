@@ -152,6 +152,19 @@ pub trait AppContext {
     where
         T: 'static;
 
+    /// Update an entity in the app context, unless it is gone.
+    fn update_weak_entity<T, R>(
+        &mut self,
+        handle: &WeakEntity<T>,
+        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
+    ) -> Result<Self::Result<R>>
+    where
+        T: 'static,
+    {
+        let handle = handle.upgrade().ok_or_else(entity_released)?;
+        Ok(self.update_entity(&handle, update))
+    }
+
     /// Update a entity in the app context.
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> Self::Result<GpuiBorrow<'a, T>>
     where

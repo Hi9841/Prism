@@ -285,6 +285,13 @@ pub struct Style {
     pub debug_below: bool,
 }
 
+/// For the closures of [`crate::InteractiveElement::hover`] and the like: a boxed style moves as one pointer.
+impl Styled for Box<StyleRefinement> {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self
+    }
+}
+
 impl Styled for StyleRefinement {
     fn style(&mut self) -> &mut StyleRefinement {
         self

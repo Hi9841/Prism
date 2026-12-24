@@ -833,7 +833,9 @@ impl VisualTestContext {
             window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
 
             window.invalidator.set_phase(DrawPhase::Paint);
-            let (request_layout_state, prepaint_state) = element.paint(window, cx);
+            let (request_layout_state, prepaint_state) = element
+                .paint(window, cx)
+                .expect("the element has its state");
 
             window.invalidator.set_phase(DrawPhase::None);
             window.refresh();

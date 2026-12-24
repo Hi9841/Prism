@@ -265,3 +265,16 @@
     `RenderImage`, which the app makes from pixels (`prism_core::pixels`, the Windows Imaging Component). Image files by
     path or URL, animated images, image caches, and the copy of a clipboard image as PNG are gone. `AnyImageCache` is an
     empty type, because `window.rs` still has a stack of them.
+62. `src/elements/div.rs`: `Div` is one pointer to its parts, and `Interactivity` has its base style inline (one
+    allocation, as before). The builder API moves the element at each call, and `Div` had 600 bytes. The style closures
+    (`hover`, `focus`, ...) get a boxed `StyleRefinement` for the same reason.
+63. `src/arena.rs` `Arena::store`, `src/app/entity_map.rs` (`retain_entity`, `release_entity`, `try_retain_entity`),
+    `src/app.rs` (`start_entity_update`, `start_weak_entity_update`), `src/elements/div.rs` (`add_child`,
+    `add_listener`): these functions are `extern "C"`, so a panic in them ends the process and does not unwind to the
+    caller. On Windows each call that can unwind while the caller holds a value costs about 100 bytes of cleanup code
+    and tables, and a view makes hundreds of these calls. They panic only for a bug in GPUI (an entity in two updates,
+    a reference count below 0) or when a list does not fit into memory. All other code unwinds as before.
+64. `src/app.rs` `update_entity`, `update_weak_entity` (new in `AppContext`), `update_window_id`: the work before and
+    after the caller's closure is in functions without type parameters. It was in the app once for each of 130 callers.
+65. `src/element.rs` `Drawable`: the state of a drawn element that does not depend on its type is `DrawState`, with one
+    copy of its code for all types. It stays in place: before, each phase moved it (about 1 KB) out and in again.
