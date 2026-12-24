@@ -15,6 +15,11 @@ const DEFAULT_LIMIT: usize = 10;
 /// time and raises its limit as the user scrolls, up to this cap.
 pub const MAX_LIMIT: usize = 500;
 
+/// The store ranks 15 candidates for each result asked of it: the spare ones
+/// stand in for files that are gone. A small page needs that margin; a page of
+/// 50 or more does not, and each candidate costs its full path.
+const FULL_MARGIN_ROWS: usize = 6;
+
 /// Path checks in one parallel task: a check takes 20 to 100 us.
 const PATH_CHECKS_PER_TASK: usize = 4;
 
@@ -91,7 +96,7 @@ pub fn search_with_generation(
     let IndexCandidates {
         entries: candidates,
         typos,
-    } = store.candidates(&parsed, limit, true, &cancelled);
+    } = store.candidates(&parsed, limit.min(FULL_MARGIN_ROWS + limit / 4), true, &cancelled);
 
     if cancelled() {
         return response(
