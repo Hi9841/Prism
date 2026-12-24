@@ -10,19 +10,21 @@ use std::time::Duration;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task, Timer};
 use prism_core::catalog::THUMBNAIL_BATCH_CAP;
 use prism_core::catalog::search::MAX_LIMIT as MAX_FILE_RESULTS;
+use prism_core::query::AppList;
 
+use crate::features::palette::apps::PaletteApps;
+use crate::features::palette::phase1::Phase1Rows;
 use crate::features::palette::sections::{
-    BuiltSections, PaletteSources, Section, build_sections, history_file_path, is_clipboard_kind,
+    BuiltSections, PaletteSources, Section, build_sections, file_row, history_file_path, is_clipboard_kind,
     quick_access_palette_item,
 };
 use crate::lib::bridge::{self, BackendEvent, FileStamp, Thumbnail};
-use crate::lib::emoji::locale_compare;
+use crate::lib::icon_images;
 use crate::lib::launch_gate::LaunchGate;
 use crate::lib::row_detail::confirm_prompt;
-use crate::lib::search::dedupe_apps;
 use crate::lib::types::{
-    AppEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, PaletteIcon, PaletteItem,
-    Phase1Response, PowerPlanHit, QuickAccessEntry, RowAction, VolumeCoverage, VolumeState,
+    FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse, PaletteIcon, PaletteItem,
+    PowerPlanHit, QuickAccessEntry, RowAction, VolumeCoverage, VolumeState,
 };
 use crate::state::app::{AppEvent, AppState, ToastKind, app_state};
 
@@ -152,6 +154,19 @@ fn same_volume_coverage(current: &[VolumeCoverage], next: &[VolumeCoverage]) -> 
             .all(|(a, b)| a.drive == b.drive && a.state == b.state && a.indexed_count == b.indexed_count)
 }
 
+/// What the views show of the state beside the rows and the selection.
+#[derive(Debug, Default, PartialEq)]
+struct Shown {
+    list_query: String,
+    files_busy: bool,
+    file_error: Option<FileSearchError>,
+    file_path_browse: bool,
+    file_indexing: bool,
+    volumes: Vec<VolumeCoverage>,
+    apps_loaded: bool,
+    apps_error: bool,
+}
+
 pub enum PaletteEvent {
     /// The selected index changed (the view keeps it in view).
     SelectionChanged,
@@ -169,13 +184,15 @@ pub struct PaletteState {
     /// Set while the list waits for that reply: shows the list without it
     /// after `PHASE1_WAIT_MS`.
     list_wait: Option<Task<()>>,
-    apps: Vec<AppEntry>,
+    apps: PaletteApps,
     apps_revision: u64,
     apps_request_id: u64,
     pub apps_loaded: bool,
     pub apps_error: bool,
     quick_access: Vec<QuickAccessEntry>,
     file_results: Vec<FileEntry>,
+    /// The rows of `file_results` (see `sync_file_rows`).
+    file_rows: Vec<Rc<PaletteItem>>,
     /// The file results the current query asks for (grows by `FILE_PAGE`).
     file_limit: usize,
     /// The last reply filled its page: more matches may exist.
@@ -189,7 +206,7 @@ pub struct PaletteState {
     file_index_ready: bool,
     pub file_indexing: bool,
     file_path_browse: bool,
-    phase1: Option<Phase1Response>,
+    phase1: Option<Phase1Rows>,
     power_plans: Vec<PowerPlanHit>,
     /// When the last file search was asked for (see `run_file_search`).
     last_file_search: Option<std::time::Instant>,
@@ -208,11 +225,12 @@ pub struct PaletteState {
     file_status_known: bool,
     index_status: (bool, bool),
     // Derived (the useMemo values).
-    visible_apps: Vec<AppEntry>,
-    quick_items: Vec<PaletteItem>,
+    quick_items: Vec<Rc<PaletteItem>>,
     /// Shared with the view, which reads it on every frame without a copy.
     pub sections: Rc<[Section]>,
-    pub flat_items: Vec<PaletteItem>,
+    pub flat_items: Vec<Rc<PaletteItem>>,
+    /// What the last rebuild showed beside the rows.
+    shown: Shown,
     // In-flight requests: replacing a task drops (cancels) the older one, as the
     // request counters in the original ignore stale replies.
     phase1_task: Option<Task<()>>,
@@ -366,13 +384,14 @@ impl PaletteState {
             query: String::new(),
             list_query: String::new(),
             list_wait: None,
-            apps: Vec::new(),
+            apps: PaletteApps::default(),
             apps_revision: 0,
             apps_request_id: 0,
             apps_loaded: false,
             apps_error: false,
             quick_access: Vec::new(),
             file_results: Vec::new(),
+            file_rows: Vec::new(),
             file_limit: FILE_PAGE,
             file_more: false,
             volumes: Vec::new(),
@@ -398,10 +417,10 @@ impl PaletteState {
             rows_ahead: ROWS_BEFORE_PAINT,
             file_status_known: false,
             index_status: (false, true),
-            visible_apps: Vec::new(),
             quick_items: Vec::new(),
             sections: Rc::from(Vec::new()),
             flat_items: Vec::new(),
+            shown: Shown::default(),
             phase1_task: None,
             power_task: None,
             file_task: None,
@@ -454,11 +473,8 @@ impl PaletteState {
         .detach();
     }
 
-    fn set_apps(&mut self, list: Vec<AppEntry>) {
-        self.apps = list;
-        let mut visible = dedupe_apps(&self.apps);
-        visible.sort_by(|a, b| locale_compare(&a.name, &b.name));
-        self.visible_apps = visible;
+    fn set_apps(&mut self, list: Arc<AppList>) {
+        self.apps = PaletteApps::new(list);
     }
 
     /// Recomputes the memoized inputs that depend on settings.
@@ -470,12 +486,26 @@ impl PaletteState {
             .quick_access
             .iter()
             .filter_map(|kind| entries_by_kind.get(kind.as_str()))
-            .map(|entry| quick_access_palette_item(entry))
+            .map(|entry| Rc::new(quick_access_palette_item(entry)))
             .collect();
     }
 
-    pub fn visible_apps(&self) -> &[AppEntry] {
-        &self.visible_apps
+    pub fn apps(&self) -> &PaletteApps {
+        &self.apps
+    }
+
+    /// Makes the rows of the file results. A result that has its row keeps it.
+    fn sync_file_rows(&mut self) {
+        let mut last = std::mem::take(&mut self.file_rows).into_iter();
+        let is_row_of = |row: &PaletteItem, entry: &FileEntry| {
+            row.is_directory == entry.is_directory
+                && row.path() == Some(entry.path.as_str())
+                && entry.thumbnail.is_none()
+        };
+        let rows = self.file_results.iter().map(|entry| {
+            last.next().filter(|row| is_row_of(row, entry)).unwrap_or_else(|| Rc::new(file_row(entry)))
+        });
+        self.file_rows = rows.collect();
     }
 
     /// The query of the shown list. It can trail the search field for a few ms.
@@ -510,6 +540,7 @@ impl PaletteState {
             .then(|| self.flat_items.get(self.selected).map(|item| item.id.clone()))
             .flatten();
         self.list_query.clone_from(&self.query);
+        self.sync_file_rows();
         // While the next file search runs, the rows of the last one stay, for
         // the same reason.
         let file_result_query = if self.files_searching {
@@ -519,16 +550,10 @@ impl PaletteState {
         };
         let app = self.app.read(cx);
         let settings = &app.settings;
-        let apps_by_id: HashMap<&str, &AppEntry> =
-            self.visible_apps.iter().map(|entry| (entry.app_id.as_str(), entry)).collect();
-        let pinned_apps: Vec<&AppEntry> =
-            settings.pinned_apps.iter().filter_map(|id| apps_by_id.get(id.as_str()).copied()).collect();
         let lookup_thumb = |path: &str| self.thumbnails.get(path);
         let sources = PaletteSources {
             query: &self.query,
-            apps: &self.visible_apps,
-            apps_by_id: &apps_by_id,
-            pinned_apps,
+            apps: &self.apps,
             quick_items: &self.quick_items,
             quick_access_collapsed: settings.quick_access_collapsed,
             app_groups: &settings.app_groups,
@@ -537,7 +562,7 @@ impl PaletteState {
             history: &app.history,
             existing_history_paths: &self.existing_history_paths,
             file_thumbnail: &lookup_thumb,
-            file_results: &self.file_results,
+            file_rows: &self.file_rows,
             file_result_query: &file_result_query,
             file_path_browse: self.file_path_browse,
             files_busy: self.files_busy(),
@@ -548,8 +573,33 @@ impl PaletteState {
             power_plans: &self.power_plans,
         };
         let BuiltSections { sections, flat_items } = build_sections(&sources);
-        self.sections = sections.into();
-        self.flat_items = flat_items;
+        let shown = Shown {
+            list_query: self.list_query.clone(),
+            files_busy: self.files_busy(),
+            file_error: self.file_error.clone(),
+            file_path_browse: self.file_path_browse,
+            file_indexing: self.file_indexing,
+            // The footer names them only while they are indexed.
+            volumes: if self.file_indexing { self.volumes.clone() } else { Vec::new() },
+            apps_loaded: self.apps_loaded,
+            apps_error: self.apps_error,
+        };
+        // Most updates of the file index and most late replies change nothing
+        // in view: then the last frame is still right.
+        let changed = shown != self.shown || *sections != *self.sections;
+        if changed {
+            self.shown = shown;
+            self.sections = sections.into();
+            self.flat_items = flat_items;
+            if self.list_query.is_empty() {
+                // The rows that the next opening shows first.
+                let icons = self.flat_items.iter().take(ROWS_BEFORE_PAINT.end).filter_map(|item| match &item.icon {
+                    PaletteIcon::App { icon, .. } => icon.as_ref(),
+                    _ => None,
+                });
+                icon_images::warm(icons);
+            }
+        }
         self.request_visible_thumbnails(cx);
 
         // Clamp the selection to the list, then honor a pending selection target.
@@ -566,7 +616,9 @@ impl PaletteState {
             self.selected = index;
             cx.emit(PaletteEvent::SelectionChanged);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Shows the list of the typed query, with what has arrived for it.
@@ -616,7 +668,7 @@ impl PaletteState {
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge::query_phase1(search_text).await;
             let _ = this.update(cx, |this, cx| {
-                this.phase1 = result.ok().filter(|response| !response.query.is_empty());
+                this.phase1 = result.ok().filter(|response| !response.query.is_empty()).map(Phase1Rows::new);
                 this.show_query(cx);
             });
         }));
@@ -798,7 +850,7 @@ impl PaletteState {
         let mut later: Vec<(String, Option<FileStamp>)> = Vec::new();
         for index in order.filter(|&index| index < end) {
             let item = &self.flat_items[index];
-            let Some(path) = item.shell_path.as_deref().filter(|_| item.is_picture == Some(true)) else { continue };
+            let Some(path) = item.path().filter(|_| item.is_picture()) else { continue };
             // A preview that came with the search reply needs no request.
             let from_reply = matches!(item.icon, PaletteIcon::Image { .. }) && !self.thumbnails.has(path);
             if from_reply
@@ -943,7 +995,7 @@ impl PaletteState {
     }
 
     /// The selected result of the typed query, not of the list it replaces.
-    pub fn selected_item(&mut self, cx: &mut Context<Self>) -> Option<PaletteItem> {
+    pub fn selected_item(&mut self, cx: &mut Context<Self>) -> Option<Rc<PaletteItem>> {
         if self.list_wait.is_some() {
             self.show_query(cx);
         }
@@ -956,10 +1008,10 @@ impl PaletteState {
         }
     }
 
-    pub fn run_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
+    pub fn run_item(&mut self, item: Rc<PaletteItem>, cx: &mut Context<Self>) {
         // Restart and shut down close every app: one stray Enter must not do it.
         if confirm_prompt(&item.id).is_some() && !self.is_armed(&item.id) {
-            self.armed = Some(item.id);
+            self.armed = Some(item.id.to_string());
             cx.notify();
             return;
         }
@@ -974,7 +1026,7 @@ impl PaletteState {
                 let title = title.to_owned();
                 let _ = app.update(cx, |app, cx| app.show_toast(title, Some(detail), kind, cx));
             };
-            if item.power_plan_guid.is_some() {
+            if item.is_power_plan() {
                 let result = match cx.update(|cx| run_action(item.run.clone(), cx)) {
                     Ok(task) => task.await,
                     Err(error) => Err(error.to_string()),
@@ -987,7 +1039,7 @@ impl PaletteState {
                 }
                 let current = this.update(cx, |this, _| this.query.trim().to_owned()).unwrap_or_default();
                 if current != submitted_query {
-                    toast("Power plan changed", item.title.clone(), ToastKind::Success, cx);
+                    toast("Power plan changed", item.title.to_string(), ToastKind::Success, cx);
                     return;
                 }
                 let refresh = this.update(cx, |this, cx| this.refresh_power_plans(submitted_query.clone(), cx));
@@ -999,11 +1051,11 @@ impl PaletteState {
                     Ok(()) => {
                         let _ = this.update(cx, |this, cx| {
                             if this.query.trim() == submitted_query {
-                                this.selection_target = Some(item.id.clone());
+                                this.selection_target = Some(item.id.to_string());
                                 this.rebuild(cx);
                             }
                         });
-                        toast("Power plan changed", item.title.clone(), ToastKind::Success, cx);
+                        toast("Power plan changed", item.title.to_string(), ToastKind::Success, cx);
                     }
                     Err(error) => {
                         toast(
@@ -1034,9 +1086,9 @@ impl PaletteState {
             match result {
                 Ok(()) => {
                     let _ = app.update(cx, |app, cx| {
-                        app.push_history(&item.id, &item.history_title, cx);
+                        app.push_history(&item.id, item.history_title(), cx);
                         if clipboard_item {
-                            let detail = item.toast_detail.clone().unwrap_or_else(|| item.title.clone());
+                            let detail = item.toast_detail.as_ref().unwrap_or(&item.title).to_string();
                             app.show_toast("Copied to clipboard", Some(detail), ToastKind::Success, cx);
                         }
                     });
@@ -1055,8 +1107,8 @@ impl PaletteState {
         .detach();
     }
 
-    pub fn run_item_as_admin(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
-        let Some(action) = item.run_as_admin.clone() else { return };
+    pub fn run_item_as_admin(&mut self, item: Rc<PaletteItem>, cx: &mut Context<Self>) {
+        let Some(action) = item.run_as_admin() else { return };
         let Some(ticket) = self.launch_gate.try_begin() else { return };
         let app = self.app.clone();
         cx.spawn(async move |_, cx| {
@@ -1074,7 +1126,7 @@ impl PaletteState {
             }
             drop(ticket);
             let _ = app.update(cx, |app, cx| match result {
-                Ok(()) => app.push_history(&item.id, &item.history_title, cx),
+                Ok(()) => app.push_history(&item.id, item.history_title(), cx),
                 Err(error) => app.show_toast(
                     "Could not run as administrator",
                     Some(error.to_string()),
@@ -1124,7 +1176,7 @@ impl PaletteState {
                         this.apps_error = false;
                         this.apps_revision += 1;
                         this.query_phase1(cx);
-                        let detail = format!("{} found", this.visible_apps.len());
+                        let detail = format!("{} found", this.apps.len());
                         app.update(cx, |app, cx| app.show_toast("Apps refreshed", Some(detail), ToastKind::Success, cx));
                     }
                     Err(error) => {

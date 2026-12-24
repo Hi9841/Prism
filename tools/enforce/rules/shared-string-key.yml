@@ -1,0 +1,15 @@
+language: rust
+message: >-
+  Key this map by `Arc<str>` or `String`. The vendored gpui `SharedString` hashes and compares its variant
+  (borrowed or owned) with its text, so a lookup by `&str` finds nothing: every app row and pin went missing.
+files: ["crates/**"]
+rule:
+  kind: generic_type
+  regex: ^((std::)?collections::)?(Hash|BTree)(Map|Set)<\s*(gpui::)?SharedString\b
+bad:
+  - "struct Apps { by_id: HashMap<SharedString, usize> }"
+  - "fn f() { let mut ids: HashSet<SharedString> = HashSet::new(); }"
+  - "fn f() { let ids: std::collections::BTreeMap<gpui::SharedString, u8> = Default::default(); }"
+good:
+  - "struct Apps { by_id: HashMap<Arc<str>, usize> }"
+  - "struct Apps { titles: HashMap<usize, SharedString>, rows: Vec<SharedString> }"

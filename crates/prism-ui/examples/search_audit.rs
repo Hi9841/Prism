@@ -14,22 +14,27 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use prism_core::apps::AppEntry;
 use prism_core::catalog::FileIndex;
-use prism_core::query::{self, IntentStore, LaunchStore, OpenWindow, Phase1Response};
-use prism_ui::features::palette::sections::{BuiltSections, PaletteSources, build_sections, quick_access_palette_item};
-use prism_ui::lib::search::dedupe_apps;
+use prism_core::query::{self, AppList, IntentStore, LaunchStore, OpenWindow, Phase1Response};
+use prism_ui::features::palette::apps::PaletteApps;
+use prism_ui::features::palette::phase1::Phase1Rows;
+use prism_ui::features::palette::sections::{
+    BuiltSections, PaletteSources, build_sections, file_row, quick_access_palette_item,
+};
 use prism_ui::lib::types::{FileEntry, PaletteItem, QuickAccessEntry};
 
 /// The files that the palette asks for first.
 const FILE_LIMIT: usize = 50;
 
 struct Data {
-    apps: Vec<AppEntry>,
-    visible: Vec<AppEntry>,
-    quick: Vec<PaletteItem>,
+    apps: Arc<AppList>,
+    visible: PaletteApps,
+    quick: Vec<Rc<PaletteItem>>,
     windows: Vec<OpenWindow>,
     launches: LaunchStore,
     intents: IntentStore,
@@ -43,8 +48,8 @@ fn load(folder: &str) -> Data {
     let mut apps: Vec<AppEntry> = serde_json::from_value(value["apps"].take()).expect("apps");
     // The copy can be from before the scan did this.
     prism_core::apps::merge_packaged_executables(&mut apps);
-    let mut visible = dedupe_apps(&apps);
-    visible.sort_by_cached_key(|app| app.name.to_lowercase());
+    let apps = Arc::new(AppList::new(apps));
+    let visible = PaletteApps::new(apps.clone());
     let launches = LaunchStore::new();
     launches.set_path(folder.join("launch-counts.json"));
     let files = FileIndex::default();
@@ -62,11 +67,8 @@ fn load(folder: &str) -> Data {
     ]
     .iter()
     .map(|(name, kind)| {
-        quick_access_palette_item(&QuickAccessEntry {
-            name: (*name).into(),
-            path: format!("C:\\Users\\demo\\{name}"),
-            kind: (*kind).into(),
-        })
+        let path = format!("C:\\Users\\demo\\{name}");
+        Rc::new(quick_access_palette_item(&QuickAccessEntry { name: (*name).into(), path, kind: (*kind).into() }))
     })
     .collect();
     let windows = [
@@ -97,16 +99,18 @@ impl Data {
         self.files.search_with_generation(text, Some(FILE_LIMIT), generation).items
     }
 
-    /// What one `rebuild` does for a query, with the app lookup it builds.
+    /// The list for a query, from the replies.
     fn sections(&self, text: &str, phase1: &Phase1Response, files: Option<&[FileEntry]>) -> BuiltSections {
-        let apps_by_id: HashMap<&str, &AppEntry> =
-            self.visible.iter().map(|entry| (entry.app_id.as_str(), entry)).collect();
+        let files = files.map(rows_of);
+        self.rebuild(text, &Phase1Rows::new(phase1.clone()), files.as_deref())
+    }
+
+    /// What one `rebuild` does for a query. The rows of the replies are there already.
+    fn rebuild(&self, text: &str, phase1: &Phase1Rows, files: Option<&[Rc<PaletteItem>]>) -> BuiltSections {
         let normalized = text.trim().to_lowercase();
         build_sections(&PaletteSources {
             query: text,
             apps: &self.visible,
-            apps_by_id: &apps_by_id,
-            pinned_apps: Vec::new(),
             quick_items: &self.quick,
             quick_access_collapsed: false,
             app_groups: &[],
@@ -115,7 +119,7 @@ impl Data {
             history: &[],
             existing_history_paths: &HashSet::new(),
             file_thumbnail: &|_| None,
-            file_results: files.unwrap_or(&[]),
+            file_rows: files.unwrap_or(&[]),
             file_result_query: if files.is_some() { &normalized } else { "" },
             file_path_browse: false,
             files_busy: files.is_none(),
@@ -126,6 +130,10 @@ impl Data {
             power_plans: &[],
         })
     }
+}
+
+fn rows_of(files: &[FileEntry]) -> Vec<Rc<PaletteItem>> {
+    files.iter().map(|file| Rc::new(file_row(file))).collect()
 }
 
 fn first_title(built: &BuiltSections) -> &str {
@@ -173,7 +181,7 @@ fn show(data: &Data, text: &str) {
         println!("  [{}]", section.id);
         for item in section.items.iter().take(6) {
             let score = scores.get(item.id.as_str()).map_or(String::new(), |score| format!(" ({score})"));
-            println!("    {}{score}  {}", item.title, item.subtitle.as_deref().unwrap_or_default());
+            println!("    {}{score}  {}", item.title, item.subtitle.clone().unwrap_or_default());
         }
         if section.items.len() > 6 {
             println!("    ... {} more", section.items.len() - 6);
@@ -252,11 +260,17 @@ fn bench(data: &Data, reps: usize) {
     });
     let answers: HashMap<&str, (Phase1Response, Vec<FileEntry>)> =
         queries.iter().map(|text| (*text, (data.phase1(text), data.files(text)))).collect();
+    let rows: HashMap<&str, (Phase1Rows, Vec<Rc<PaletteItem>>)> =
+        answers.iter().map(|(text, (phase1, files))| (*text, (Phase1Rows::new(phase1.clone()), rows_of(files)))).collect();
+    stage("rows of both replies", &|text| {
+        let (phase1, files) = &answers[text];
+        std::hint::black_box((Phase1Rows::new(phase1.clone()), rows_of(files)));
+    });
     stage("sections before files", &|text| {
-        std::hint::black_box(data.sections(text, &answers[text].0, None));
+        std::hint::black_box(data.rebuild(text, &rows[text].0, None));
     });
     stage("sections with files", &|text| {
-        std::hint::black_box(data.sections(text, &answers[text].0, Some(&answers[text].1)));
+        std::hint::black_box(data.rebuild(text, &rows[text].0, Some(&rows[text].1)));
     });
     stage("files", &|text| {
         std::hint::black_box(data.files(text));

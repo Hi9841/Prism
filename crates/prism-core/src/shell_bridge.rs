@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, PCSTR, PCWSTR};
+use windows::core::{w, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -28,9 +28,11 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW,
-    EnumChildWindows, FindWindowW, GetClassNameW, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetShellWindow, GetSystemMetrics,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostThreadMessageW, RegisterWindowMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE, QS_ALLINPUT, WH_GETMESSAGE, WH_MOUSE, WM_APP,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE, QS_ALLINPUT, SM_MAXIMUMTOUCHES,
+    WH_GETMESSAGE, WH_MOUSE, WM_APP, WindowFromPoint,
 };
 
 use crate::shell_protocol::*;
@@ -40,7 +42,10 @@ use crate::win32::wide;
 pub(crate) const WAKE_MESSAGE: u32 = WM_APP + 1;
 /// How often the observer thread reads the Start and Search button rects: the
 /// UIA query is expensive and runs on Explorer's side.
-pub(crate) const START_RECT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const START_RECT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// The same when nothing can need the rect before the pointer comes to the
+/// taskbar, which asks for a new one: a safety net only.
+const START_RECT_IDLE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The bridge is installed and Explorer answers it.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -146,12 +151,33 @@ pub(crate) fn connect(bridge: &ShellBridge) {
 /// The bridge stops serving requests and events (observation stops).
 pub(crate) fn deactivate() {
     ACTIVE.store(false, Ordering::Release);
+    crate::audio_hook::pointer_reports_ended();
 }
 
 /// The bridge is gone (the observer thread ends).
 pub(crate) fn disconnect() {
     ACTIVE.store(false, Ordering::Release);
     TASKBAR_THREAD.store(0, Ordering::Release);
+    crate::audio_hook::pointer_reports_ended();
+}
+
+/// The bridge's mouse hook is on the thread of the main taskbar. Explorer runs
+/// the taskbars of the other displays on the same one; if it ever does not, the
+/// bridge does not see the pointer there.
+pub(crate) fn sees_every_taskbar() -> bool {
+    let thread = TASKBAR_THREAD.load(Ordering::Acquire);
+    let mut taskbar = HWND::default();
+    loop {
+        match unsafe { FindWindowExW(None, Some(taskbar), w!("Shell_SecondaryTrayWnd"), None) } {
+            Ok(next) if !next.0.is_null() => {
+                if unsafe { GetWindowThreadProcessId(next, None) } != thread {
+                    return false;
+                }
+                taskbar = next;
+            }
+            _ => return thread != 0,
+        }
+    }
 }
 
 pub(crate) fn is_active() -> bool {
@@ -205,6 +231,8 @@ pub fn request_start_rect_refresh() {
 }
 
 pub fn notify_start_icon_changed() {
+    // The icon follows the button from now on.
+    request_start_rect_refresh();
     let taskbar_thread = TASKBAR_THREAD.load(Ordering::Acquire);
     let Ok(message) = message_id() else {
         return;
@@ -309,6 +337,8 @@ pub(crate) struct ShellBridge {
     search_button_locator: SearchButtonLocator,
     search_rect: Option<RECT>,
     last_rect_refresh: Option<Instant>,
+    /// From the last refresh to the next one.
+    rect_interval: Duration,
     /// The hooks are gone (`release`); the struct only keeps the last rects.
     released: bool,
 }
@@ -494,6 +524,7 @@ impl ShellBridge {
                 search_button_locator,
                 search_rect,
                 last_rect_refresh: None,
+                rect_interval: START_RECT_REFRESH_INTERVAL,
                 released: false,
             });
         }
@@ -606,6 +637,7 @@ impl ShellBridge {
             search_button_locator,
             search_rect,
             last_rect_refresh: None,
+            rect_interval: START_RECT_REFRESH_INTERVAL,
             released: false,
         })
     }
@@ -614,17 +646,24 @@ impl ShellBridge {
         valid_rect(self.start_rect).then_some(self.start_rect)
     }
 
-    pub(crate) fn refresh_start_rect(&mut self) {
+    /// Reads the rects of the Start and Search buttons when that is due or
+    /// asked for. Returns the time to the next read.
+    pub(crate) fn refresh_start_rect(&mut self) -> Duration {
         let requested = REFRESH_REQUEST.swap(false, Ordering::AcqRel);
         let now = Instant::now();
-        if !requested
-            && self
-                .last_rect_refresh
-                .is_some_and(|last| now.duration_since(last) < START_RECT_REFRESH_INTERVAL)
-        {
-            return;
+        if let Some(last) = self.last_rect_refresh.filter(|_| !requested) {
+            let left = self.rect_interval.saturating_sub(now.duration_since(last));
+            if !left.is_zero() {
+                return left;
+            }
         }
         self.last_rect_refresh = Some(now);
+        self.read_rects(requested);
+        self.rect_interval = rect_interval();
+        self.rect_interval
+    }
+
+    fn read_rects(&mut self, requested: bool) {
 
         let Ok(message) = message_id() else {
             return;
@@ -654,6 +693,19 @@ impl ShellBridge {
             self.search_rect = search_rect;
         }
     }
+}
+
+/// How long the rects stay right without a request. A click by mouse comes after
+/// a movement over the taskbar, which the bridge reports. A touch comes without
+/// one, and Prism's own Start icon must follow the button at once.
+fn rect_interval() -> Duration {
+    let mut pointer = POINT::default();
+    let needs_polling = !crate::audio_hook::has_pointer_reports()
+        || unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) } > 0
+        || crate::shell_protocol::icon_file_path().is_none_or(|icon| icon.exists())
+        || unsafe { GetCursorPos(&mut pointer) }.is_err()
+        || crate::win32::is_taskbar_window(unsafe { WindowFromPoint(pointer) });
+    if needs_polling { START_RECT_REFRESH_INTERVAL } else { START_RECT_IDLE_INTERVAL }
 }
 
 impl StartButtonLocator {

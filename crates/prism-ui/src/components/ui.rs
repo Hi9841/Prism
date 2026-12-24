@@ -9,6 +9,7 @@ use gpui::{
 use crate::gfx::{Tween, data_url_image, icon, r, zoomed};
 use crate::transition::{self, Timing};
 use crate::lib::emoji::{hue_for_name, name_to_monogram};
+use crate::lib::icon_images::icon_image;
 use crate::lib::types::PaletteIcon;
 use crate::theme::{Theme, hsla, motion, shadow, shadow_tile, white};
 
@@ -256,7 +257,7 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
             }
             frame.into_any_element()
         }
-        PaletteIcon::App { name, icon: src } => match src.as_deref().and_then(|src| data_url_image(src, window, cx)) {
+        PaletteIcon::App { name, icon } => match icon.as_ref().and_then(|icon| icon_image(icon, window, cx)) {
             Some(image) => div()
                 .flex()
                 .flex_none()
