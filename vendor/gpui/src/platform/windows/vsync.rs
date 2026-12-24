@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::util::ResultExt;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
@@ -32,12 +32,14 @@ const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 /// A visible window gets a frame this often even when nothing asked for one: a
 /// lost request must not freeze it.
 const HEARTBEAT: Duration = Duration::from_millis(250);
+/// Messages that never pause can hold a frame back this long in the message loop
+/// of a dialog or a drag.
+const LONGEST_WAIT_IN_OTHER_LOOP: Duration = Duration::from_millis(100);
 
 /// What the main thread and the vsync thread share.
 struct Pacer {
     /// The window that takes `WM_GPUI_FRAME`, and its validation number.
     target: Option<(SafeHwnd, usize)>,
-    interval: Duration,
     /// When the main thread began its last frame.
     last_frame: Option<Instant>,
     /// A `WM_GPUI_FRAME` waits in the queue of the main thread.
@@ -50,7 +52,6 @@ struct Pacer {
 
 static PACER: Mutex<Pacer> = Mutex::new(Pacer {
     target: None,
-    interval: DEFAULT_VSYNC_INTERVAL,
     last_frame: None,
     queued: false,
     wanted: false,
@@ -88,7 +89,7 @@ pub(crate) fn request_frame() {
     if pacer.queued || pacer.wanted {
         return;
     }
-    if pacer.last_frame.is_none_or(|last| last.elapsed() >= pacer.interval) {
+    if pacer.last_frame.is_none_or(|last| last.elapsed() >= refresh_interval()) {
         pacer.queue_frame();
     } else {
         pacer.want_next_blank();
@@ -114,25 +115,41 @@ pub(crate) fn frame_taken(visible: bool) {
 /// The main thread begins to draw.
 pub(crate) fn frame_begins() {
     pacer().last_frame = Some(Instant::now());
+    #[cfg(debug_assertions)]
+    test_slow_frames::draw_slowly();
+}
+
+/// The main thread took a `WM_GPUI_FRAME`, and draws after what else waits in its queue.
+/// Until then others can come: a message can start a loop of its own (a drag, a dialog).
+pub(crate) fn frame_goes_last() {
+    pacer().queued = false;
+}
+
+/// Puts a frame off to the next vertical blank. False when that went on for too long.
+pub(crate) fn put_frame_off() -> bool {
+    let mut pacer = pacer();
+    if pacer.last_frame.is_none_or(|last| last.elapsed() >= LONGEST_WAIT_IN_OTHER_LOOP) {
+        return false;
+    }
+    pacer.queued = false;
+    pacer.want_next_blank();
+    true
 }
 
 /// Starts the thread that waits for the vertical blank before a frame that comes
 /// soon after another one. It sleeps while no window asks for frames, and while
 /// no window is visible nothing wakes it.
 pub(crate) fn begin_vsync_thread(target: SafeHwnd, validation_number: usize) {
-    let interval =
-        get_dwm_interval().context("Failed to get DWM interval").log_err().unwrap_or(DEFAULT_VSYNC_INTERVAL);
     {
         let mut pacer = pacer();
         pacer.target = Some((target, validation_number));
-        pacer.interval = interval;
         // What asked for a frame before now.
         pacer.queue_frame();
     }
-    std::thread::Builder::new().name("VSyncProvider".to_owned()).spawn(move || run(interval)).unwrap();
+    std::thread::Builder::new().name("VSyncProvider".to_owned()).spawn(run).unwrap();
 }
 
-fn run(interval: Duration) {
+fn run() {
     let mut last_blank = Instant::now();
     let mut state = pacer();
     loop {
@@ -150,22 +167,28 @@ fn run(interval: Duration) {
             }
         }
         drop(state);
-        wait_for_vsync(interval, &mut last_blank);
+        wait_for_vsync(&mut last_blank);
         state = pacer();
         state.wanted = false;
         state.queue_frame();
     }
 }
 
-fn wait_for_vsync(interval: Duration, last_blank: &mut Instant) {
+fn wait_for_vsync(last_blank: &mut Instant) {
     let wait_succeeded = unsafe { DwmFlush() }.is_ok();
     // DwmFlush returns at once instead of at the vertical blank when the monitor
     // sleeps or is unplugged. Two blanks this close are not two refreshes.
     if !wait_succeeded || last_blank.elapsed() < VSYNC_INTERVAL_THRESHOLD {
         log::trace!("DwmFlush() took less time than expected");
-        std::thread::sleep(interval);
+        std::thread::sleep(refresh_interval());
     }
     *last_blank = Instant::now();
+}
+
+/// The time between two refreshes of the display now. It is not kept: it changes with
+/// the display (a dock, a laptop panel that saves power), and it takes 1 us to read.
+fn refresh_interval() -> Duration {
+    get_dwm_interval().unwrap_or(DEFAULT_VSYNC_INTERVAL)
 }
 
 fn get_dwm_interval() -> Result<Duration> {
@@ -191,4 +214,30 @@ fn get_dwm_interval() -> Result<Duration> {
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
     let ticks_per_microsecond = ticks_per_second / 1_000_000;
     Duration::from_micros(counts / ticks_per_microsecond)
+}
+
+/// Test hook, debug builds only: `PRISM_TEST_SLOW_FRAMES=<ms>[,flood]` makes each frame take
+/// <ms> longer. `flood` keeps a `WM_TIMER` of 12 ms due at all times.
+#[cfg(debug_assertions)]
+mod test_slow_frames {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+
+    unsafe extern "system" fn busy(_: HWND, _: u32, _: usize, _: u32) {
+        std::thread::sleep(Duration::from_millis(12));
+    }
+
+    static DELAY: LazyLock<Option<Duration>> = LazyLock::new(|| {
+        let value = std::env::var("PRISM_TEST_SLOW_FRAMES").ok()?;
+        if value.ends_with(",flood") {
+            unsafe { SetTimer(None, 0, 10, Some(busy)) };
+        }
+        Some(Duration::from_millis(value.split(',').next()?.parse().ok()?))
+    });
+
+    pub(super) fn draw_slowly() {
+        if let Some(delay) = *DELAY {
+            std::thread::sleep(delay);
+        }
+    }
 }

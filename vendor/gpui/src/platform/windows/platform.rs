@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::util::{ResultExt, paths::SanitizedPath};
@@ -25,6 +26,10 @@ use windows::{
 };
 
 use crate::*;
+
+/// The messages that wait for a frame to end get this much time before the next one, or as
+/// much as the last frame took: slow frames and slow input share the time.
+const MESSAGES_BEFORE_FRAME: Duration = Duration::from_millis(8);
 
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -215,6 +220,41 @@ impl WindowsPlatform {
             .find(|hwnd| hwnd.as_raw() == active_window_hwnd)
             .map(|hwnd| hwnd.as_raw())
     }
+
+    fn is_frame(&self, msg: &MSG) -> bool {
+        msg.message == WM_GPUI_FRAME
+            && msg.hwnd == self.handle
+            && msg.wParam.0 == self.inner.validation_number
+    }
+
+    /// PRISM PATCH 47: runs the messages that wait, in the order and in the way of the
+    /// message loop, until none is left or the time is up. False when the app ends.
+    ///
+    /// `GetMessageW` returns the keyboard, the mouse, timers and `WM_QUIT` only when no
+    /// posted message is left. While frames took longer than a refresh, the next
+    /// `WM_GPUI_FRAME` was there before the last one ended, and an animation kept every key
+    /// and click waiting until it stopped. `WM_PAINT`, which a layered window does not get,
+    /// came after all of them.
+    fn dispatch_waiting(&self, time: Duration) -> bool {
+        frame_goes_last();
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            if self.is_frame(&msg) {
+                // The frame after these messages covers it.
+                frame_goes_last();
+                continue;
+            }
+            unsafe { DispatchMessageW(&msg) };
+            if start.elapsed() >= time {
+                break;
+            }
+        }
+        true
+    }
 }
 
 impl Platform for WindowsPlatform {
@@ -255,10 +295,19 @@ impl Platform for WindowsPlatform {
         begin_vsync_thread(self.handle.into(), self.inner.validation_number);
 
         let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                DispatchMessageW(&msg);
+        let mut last_frame = Duration::ZERO;
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            if !self.is_frame(&msg) {
+                unsafe { DispatchMessageW(&msg) };
+                continue;
             }
+            // PRISM PATCH 47: what the user did goes before the frame, and into it.
+            if !self.dispatch_waiting(last_frame.max(MESSAGES_BEFORE_FRAME)) {
+                break;
+            }
+            let start = Instant::now();
+            self.inner.draw_visible_windows();
+            last_frame = start.elapsed();
         }
 
         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
@@ -667,7 +716,7 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            WM_GPUI_FRAME => self.draw_visible_windows(),
+            WM_GPUI_FRAME => self.frame_of_another_loop(),
             _ => unreachable!(),
         }
     }
@@ -724,6 +773,18 @@ impl WindowsPlatformInner {
         callback();
         self.state.borrow_mut().callbacks.keyboard_layout_change = Some(callback);
         Some(0)
+    }
+
+    /// PRISM PATCH 47: `Platform::run` draws its frames itself. This one came to the message
+    /// loop of a dialog or of a drag. Only that loop may take the messages that wait, so the
+    /// frame makes room for them until the next vertical blank.
+    fn frame_of_another_loop(&self) -> Option<isize> {
+        let mut msg = MSG::default();
+        let others_wait = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) }.as_bool();
+        if others_wait && put_frame_off() {
+            return Some(0);
+        }
+        self.draw_visible_windows()
     }
 
     /// PRISM PATCH 46: one frame for each visible window that has something to draw.

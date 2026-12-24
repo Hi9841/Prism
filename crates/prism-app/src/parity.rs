@@ -5,10 +5,10 @@
 //! script drives the window through GPUI's normal input path and captures
 //! PNGs with PrintWindow, and writes the backend calls it recorded.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Keystroke, Modifiers, Point, Task, Timer,
@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindowVisible, PostMessageW, SW_HIDE, SendMessageW, WM_DPICHANGED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    DispatchMessageW, GetMessageW, GetWindowRect, IsWindowVisible, KillTimer, MSG, PostMessageW, SW_HIDE, SendMessageW, SetTimer, WM_DPICHANGED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP,
 };
@@ -237,6 +237,39 @@ fn key_event(window: &mut gpui::Window, spec: &str, cx: &mut App) {
     }
 }
 
+struct LateKey {
+    due: Instant,
+    key: String,
+    window: AnyWindowHandle,
+    cx: AsyncApp,
+}
+
+thread_local! {
+    static LATE_KEY: RefCell<Option<LateKey>> = const { RefCell::new(None) };
+}
+
+/// Presses a key from a `WM_TIMER`. The keys of the other steps come as posted messages; Windows
+/// returns a timer, as it returns the real keyboard and mouse, only when no posted message is left.
+fn set_late_key(key: &str, after: Duration, window: AnyWindowHandle, cx: &AsyncApp) {
+    unsafe extern "system" fn press(_: HWND, _: u32, timer: usize, _: u32) {
+        let _ = unsafe { KillTimer(None, timer) };
+        let Some(LateKey { due, key, window, mut cx }) = LATE_KEY.take() else { return };
+        eprintln!("late key '{key}' waited {:?}", due.elapsed());
+        let _ = cx.update_window(window, |_, window, cx| key_event(window, &key, cx));
+    }
+    LATE_KEY.set(Some(LateKey { due: Instant::now() + after, key: key.to_owned(), window, cx: cx.clone() }));
+    unsafe { SetTimer(None, 0, after.as_millis() as u32, Some(press)) };
+}
+
+/// A message loop of its own, as a dialog or a drag runs it.
+fn run_modal_loop(time: Duration) {
+    let end = Instant::now() + time;
+    let mut msg = MSG::default();
+    while Instant::now() < end && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe { DispatchMessageW(&msg) };
+    }
+}
+
 fn point_of(value: &Value) -> Point<gpui::Pixels> {
     let x = value.get(0).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let y = value.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32;
@@ -271,6 +304,11 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
         } else if let Some(spec) = step.get("key").and_then(Value::as_str) {
             let spec = spec.to_owned();
             cx.update_window(window, |_, window, cx| key_event(window, &spec, cx)).map_err(|e| e.to_string())?;
+        } else if let Some(key) = step.get("late_key").and_then(Value::as_str) {
+            let after = step.get("after").and_then(Value::as_u64).unwrap_or(10);
+            set_late_key(key, Duration::from_millis(after), window, cx);
+        } else if let Some(ms) = step.get("modal_loop").and_then(Value::as_u64) {
+            run_modal_loop(Duration::from_millis(ms));
         } else if let Some(position) = step.get("move") {
             let mouse = point_of(position);
             post_mouse(shell.hwnd(), WM_MOUSEMOVE, if pressed { MK_LBUTTON.0 as usize } else { 0 }, mouse);
