@@ -1312,6 +1312,45 @@
           "capture": "up-to-date"
         }
       ]
+    },
+    {
+      "name": "late-files-keep-selection",
+      "fixture": "late-files",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "hosts"
+        },
+        {
+          "wait": 350
+        },
+        {
+          "key": "down"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "before-files"
+        },
+        {
+          "wait": 1400
+        },
+        {
+          "capture": "after-files"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
     }
   ]
 }

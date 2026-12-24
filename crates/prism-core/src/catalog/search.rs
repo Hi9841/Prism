@@ -2,6 +2,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use rayon::prelude::*;
+
 use super::store::{FileStore, IndexCandidates, NameQuery};
 use super::types::{
     CandidateEntry, FileEntry, FileSearchError, FileSearchErrorKind, FileSearchResponse,
@@ -12,6 +14,14 @@ const DEFAULT_LIMIT: usize = 10;
 /// The most results one search returns. The palette asks for one page at a
 /// time and raises its limit as the user scrolls, up to this cap.
 pub const MAX_LIMIT: usize = 500;
+
+/// The store ranks 15 candidates for each result asked of it: the spare ones
+/// stand in for files that are gone. A small page needs that margin; a page of
+/// 50 or more does not, and each candidate costs its full path.
+const FULL_MARGIN_ROWS: usize = 6;
+
+/// Path checks in one parallel task: a check takes 20 to 100 us.
+const PATH_CHECKS_PER_TASK: usize = 4;
 
 pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
@@ -78,7 +88,7 @@ pub fn search_with_generation(
         );
     }
 
-    let query_lower = query_trimmed.to_lowercase();
+    let query_lower = file_words(query_trimmed);
     let tokens: Vec<&str> = query_lower.split_whitespace().collect();
     let cancelled = || is_cancelled(search_generation, generation);
 
@@ -86,7 +96,7 @@ pub fn search_with_generation(
     let IndexCandidates {
         entries: candidates,
         typos,
-    } = store.candidates(&parsed, limit, true, &cancelled);
+    } = store.candidates(&parsed, limit.min(FULL_MARGIN_ROWS + limit / 4), true, &cancelled);
 
     if cancelled() {
         return response(
@@ -125,13 +135,17 @@ pub fn search_with_generation(
 
     // Verify disk existence only for the items we are about to return. A row
     // can briefly outlive its file (the journal reader removes it within seconds),
-    // so the guarantee stays: results never point at missing files. Checking
-    // every candidate instead cost one stat syscall per candidate (up to 300)
-    // per keystroke.
+    // so the guarantee stays: results never point at missing files. The checks
+    // are most of the time of a search, and each waits for the file system, so
+    // the page is checked at once; more rows only stand in for missing files.
     let mut items: Vec<FileEntry> = Vec::with_capacity(limit);
     let mut seen_paths = std::collections::HashSet::new();
-    for (_, item) in scored {
-        if is_cancelled(search_generation, generation) {
+    let mut ranked = scored
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| seen_paths.insert(item.display_path.to_lowercase()));
+    while items.len() < limit {
+        if cancelled() {
             return response(
                 Vec::new(),
                 ready,
@@ -142,48 +156,64 @@ pub fn search_with_generation(
                 None,
             );
         }
-        if items.len() >= limit {
+        let page: Vec<CandidateEntry> = ranked.by_ref().take(limit - items.len()).collect();
+        if page.is_empty() {
             break;
         }
-        let path = Path::new(&item.display_path);
-        let exists = path.exists();
-        if super::catalog_debug_enabled() && item.lower_name == query_lower {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "search_path_check",
-                    "query": query_trimmed,
-                    "display_path": item.display_path,
-                    "path_exists": exists,
-                    "accepted": exists,
-                })
-            );
-        }
-        if !exists {
-            continue;
-        }
-        if !seen_paths.insert(item.display_path.to_lowercase()) {
-            continue;
-        }
-        let parent = path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| item.lower_name.clone());
-
-        items.push(FileEntry {
-            name,
-            path: item.display_path,
-            parent,
-            is_directory: item.is_directory,
-            thumbnail: None,
-        });
+        let checked: Vec<Option<FileEntry>> = page
+            .into_par_iter()
+            .with_min_len(PATH_CHECKS_PER_TASK)
+            .map(|item| {
+                let exists = !cancelled() && Path::new(&item.display_path).exists();
+                if super::catalog_debug_enabled() && item.lower_name == query_lower {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "search_path_check",
+                            "query": query_trimmed,
+                            "display_path": item.display_path,
+                            "path_exists": exists,
+                            "accepted": exists,
+                        })
+                    );
+                }
+                exists.then(|| file_entry(item))
+            })
+            .collect();
+        items.extend(checked.into_iter().flatten());
     }
 
     response(items, ready, indexing, false, volumes, total_indexed, None)
+}
+
+/// The words to find in file names. No name has a "*": "*.png" asks for ".png",
+/// "report*.pdf" for both parts. In a calculation ("12*8") it is no wildcard,
+/// or the result would stand above every file with a 12 and an 8 in its name.
+fn file_words(query: &str) -> String {
+    let lower = query.to_lowercase();
+    if !lower.contains('*') || !lower.contains(char::is_alphabetic) {
+        return lower;
+    }
+    lower.replace('*', " ").trim().to_owned()
+}
+
+fn file_entry(item: CandidateEntry) -> FileEntry {
+    let path = Path::new(&item.display_path);
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(item.lower_name);
+    FileEntry {
+        name,
+        path: item.display_path,
+        parent,
+        is_directory: item.is_directory,
+        thumbnail: None,
+    }
 }
 
 /// The ranking of scored candidates: score, then the shorter and
@@ -304,10 +334,23 @@ pub fn name_score(
     let mut total = directory_bonus;
 
     for token in tokens {
-        total += target_score(token, lower_name)?;
+        total += match target_score(token, lower_name)? {
+            score if tokens.len() > 1 => score.max(extension_score(token, lower_name)),
+            score => score,
+        };
     }
 
     Some(total - lower_name.len().min(80) as i32)
+}
+
+/// Above the start of a name (4,000), below a whole name (5,000).
+const EXTENSION_WORD_SCORE: i32 = 4_500;
+
+/// "report pdf": a word that is the extension counts more than one that starts
+/// the name, so "annual-report.pdf" ranks above the folder "report-to-pdf".
+fn extension_score(token: &str, lower_name: &str) -> i32 {
+    let is_extension = lower_name.strip_suffix(token).is_some_and(|stem| stem.ends_with('.'));
+    if is_extension { EXTENSION_WORD_SCORE } else { 0 }
 }
 
 /// The `name_score` tier of a name that is the query with one more character.
@@ -782,6 +825,25 @@ mod tests {
         // appeared across two different code points.
         assert_eq!(target_score("é", "à©"), None);
         assert!(target_score("ün", "üxnx.txt").is_some());
+    }
+
+    #[test]
+    fn a_star_is_a_wildcard_in_a_name_and_not_in_a_calculation() {
+        assert_eq!(file_words("*.png"), ".png");
+        assert_eq!(file_words("Report*.PDF"), "report .pdf");
+        assert_eq!(file_words("12*8"), "12*8");
+        assert_eq!(file_words("(3+4)*2.5"), "(3+4)*2.5");
+        assert_eq!(file_words("notes"), "notes");
+    }
+
+    #[test]
+    fn an_extension_in_the_query_ranks_files_of_that_type_first() {
+        let score = |name: &str| name_score(name, false, &["report", "pdf"], "report pdf").unwrap();
+        assert!(score("report-2026.pdf") > score("report-to-pdf") + DIRECTORY_BONUS);
+        assert!(score("annual-report.pdf") > score("pdf-report-template.docx"));
+        // One word stays as it was: "pdf" is a name, not a type.
+        let one = |name: &str| name_score(name, false, &["pdf"], "pdf").unwrap();
+        assert!(one("pdf-tools") > one("report.pdf"));
     }
 
     #[test]

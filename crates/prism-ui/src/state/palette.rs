@@ -502,6 +502,13 @@ impl PaletteState {
         if self.list_wait.is_some() {
             return;
         }
+        // More results of the typed query can put rows above the selected one.
+        // A selection that the user moved stays on its item. The first row is
+        // the answer to the query, so it stays the first row. In the idle list
+        // the place counts: a pinned or removed item must not take it along.
+        let kept = (self.selected > 0 && self.list_query == self.query && !self.query.trim().is_empty())
+            .then(|| self.flat_items.get(self.selected).map(|item| item.id.clone()))
+            .flatten();
         self.list_query.clone_from(&self.query);
         // While the next file search runs, the rows of the last one stay, for
         // the same reason.
@@ -546,7 +553,8 @@ impl PaletteState {
         self.request_visible_thumbnails(cx);
 
         // Clamp the selection to the list, then honor a pending selection target.
-        let clamped = self.selected.min(self.flat_items.len().saturating_sub(1));
+        let place = kept.and_then(|id| self.flat_items.iter().position(|item| item.id == id)).unwrap_or(self.selected);
+        let clamped = place.min(self.flat_items.len().saturating_sub(1));
         if clamped != self.selected {
             self.selected = clamped;
             cx.emit(PaletteEvent::SelectionChanged);

@@ -50,13 +50,20 @@ pub struct SettingEntry {
     pub id: String,
     pub title: String,
     pub subtitle: &'static str,
-    pub keywords: Vec<String>,
+    /// One keyword a line. The index has about 9,000, and each keystroke reads
+    /// them all: one text per entry spares a cache miss for each keyword.
+    keywords: Box<str>,
     pub kind: SettingKind,
     pub icon_key: &'static str,
     target: Target,
 }
 
 impl SettingEntry {
+    /// The keywords, one a line.
+    pub fn keywords(&self) -> &str {
+        &self.keywords
+    }
+
     /// The URI that opens a page, for display and copy. Tasks have none.
     pub fn uri(&self) -> Option<&str> {
         match (&self.target, self.kind) {
@@ -296,6 +303,7 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry>
             .clone()
     };
     let mut entries: Vec<SettingEntry> = Vec::new();
+    let mut keyword_lists: Vec<Vec<String>> = Vec::new();
     let mut by_title: HashMap<String, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         if replaced.contains(&index) {
@@ -335,7 +343,7 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry>
         // row and merge the keywords.
         let title_key = title.to_lowercase();
         if let Some(&existing) = by_title.get(&title_key) {
-            merge_keywords(&mut entries[existing].keywords, keywords);
+            merge_keywords(&mut keyword_lists[existing], keywords);
             continue;
         }
         let icon_key = match &target {
@@ -343,17 +351,20 @@ fn build(records: Vec<Record>, conditions: &mut Conditions) -> Vec<SettingEntry>
             _ => "control-panel",
         };
         by_title.insert(title_key, entries.len());
-        let mut entry = SettingEntry {
+        entries.push(SettingEntry {
             id: format!("{ID_PREFIX}{}", slug(&record.filename)),
             title,
             subtitle,
-            keywords: Vec::new(),
+            keywords: Box::default(),
             kind,
             icon_key,
             target,
-        };
-        merge_keywords(&mut entry.keywords, keywords);
-        entries.push(entry);
+        });
+        keyword_lists.push(Vec::new());
+        merge_keywords(&mut keyword_lists[entries.len() - 1], keywords);
+    }
+    for (entry, keywords) in entries.iter_mut().zip(keyword_lists) {
+        entry.keywords = keywords.join("\n").into();
     }
     entries
 }

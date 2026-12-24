@@ -1,7 +1,7 @@
 # File search
 
-Typing a name also searches the local file index and shows FILES & FOLDERS rows with their parent
-folder. Typing a folder path that ends with `\` browses that folder (FOLDER CONTENTS). Enter opens
+Typing a name also searches the local file index and shows Files & Folders rows with their parent
+folder. Typing a folder path that ends with `\` browses that folder (Folder Contents). Enter opens
 the selected file or folder and adds it to Recent. Before the first index finishes, the list shows
 "Searching local files..." and the footer shows "indexing files".
 
@@ -11,7 +11,9 @@ the selected file or folder and adds it to Recent. Before the first index finish
 - `file-select-open`: Down then Enter records `open_path` for the second row.
 - `file-drag`: a drag from anywhere on a file row starts the native file drag; a plain click opens the file.
 - `file-path-text`: a path that does not fit loses its middle folders and keeps the drive and the last ones.
-- `file-path-browse`: `C:\Users\demo\` shows matching Quick Access folders and FOLDER CONTENTS.
+- `file-path-browse`: `C:\Users\demo\` shows Folder Contents only: Enter opens what the path names.
+- `file-exact-name`: a file of exactly the typed name goes above weak matches of other sections, and
+  below every row that starts a word with the query, so late file results do not move a real match.
 - `file-indexing`: with the index not ready, the search shows the indexing placeholder.
 - States not reached: a search error, thumbnails (the fixture has none), many pages of results.
 
@@ -29,8 +31,11 @@ Preconditions: `doctor: ready`.
   `Reports` (folder icon), `report-data.xlsx`, `setup-report.exe`, `build-report.ps1`.
   `file-second.png` shows `report-final.docx` selected.
 - **Drag.** Run `run file-row-drag --expect start_file_drag --forbid open_path`.
-- **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows QUICK
-  ACCESS (Music, Desktop, Pictures) and FOLDER CONTENTS (Desktop, Documents, `notes.txt`).
+- **Late files.** Run `run late-files-keep-selection --expect 'execute_action:id=settings.ghosts' --forbid open_path`
+  (fixture `late-files`: the rows come 900 ms after the others). Down selects "Show host names"; the file `hosts`
+  then goes first, and the highlight and Enter stay on "Show host names".
+- **Path browse.** Run `run file-search-path --forbid open_path`. `path-browse.png` shows
+  Folder Contents (Desktop, Documents, `notes.txt`) and no Quick Access rows.
 - **Indexing.** Run `run file-search-indexing` (fixture `empty`). `indexing.png` shows "Searching
   local files..." and "The first file index finishes in the background".
 

@@ -298,6 +298,13 @@ pub fn focus_window(hwnd: i64) -> Reply<()> {
 }
 
 pub fn search_files(query: String, limit: usize) -> Reply<FileSearchResponse> {
+    if let Some(fixture) = fixture::get().filter(|fixture| fixture.file_delay_ms > 0) {
+        return run(async move {
+            prism_core::runtime::sleep(std::time::Duration::from_millis(fixture.file_delay_ms)).await;
+            from_fixture(fixture.search_files(&query))
+        })
+        .boxed();
+    }
     let canned = query.clone();
     answer(move |f| from_fixture(f.search_files(&canned)), async move {
         backend().search_files(query, Some(limit)).await

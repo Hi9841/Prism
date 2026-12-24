@@ -1,6 +1,8 @@
 # App search
 
-Typing in the search field filters the installed apps with fuzzy matching and shows them under Apps.
+Typing in the search field filters the installed apps and shows them under Apps. A name, its start,
+a word in it, its initials (`tm`), its words in any order, and a name with a typing error all match
+(`crates/prism-core/src/query/score.rs` has the table). The section with the best match goes first.
 Enter launches the selected app, hides the palette, and adds it to Recent. Escape clears the query.
 
 ## Sub-features
