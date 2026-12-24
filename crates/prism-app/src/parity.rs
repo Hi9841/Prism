@@ -307,8 +307,14 @@ async fn run_steps(steps: Vec<Value>, window: AnyWindowHandle, shell: Rc<ParityS
             let lparam = ((screen.x as u16 as u32) | ((screen.y as u16 as u32) << 16)) as i32 as isize;
             // GPUI reads modifiers from this thread's key state, not from the message.
             set_ctrl(ctrl);
-            unsafe {
-                let _ = PostMessageW(Some(shell.hwnd()), WM_MOUSEWHEEL, WPARAM(wparam), LPARAM(lparam));
+            // `times` messages, `every` milliseconds apart, as a touchpad sends them.
+            for sent in 0..step.get("times").and_then(Value::as_u64).unwrap_or(1) {
+                if sent > 0 {
+                    Timer::after(Duration::from_millis(step.get("every").and_then(Value::as_u64).unwrap_or(16))).await;
+                }
+                unsafe {
+                    let _ = PostMessageW(Some(shell.hwnd()), WM_MOUSEWHEEL, WPARAM(wparam), LPARAM(lparam));
+                }
             }
             Timer::after(Duration::from_millis(60)).await;
             set_ctrl(false);

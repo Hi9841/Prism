@@ -18,8 +18,8 @@ layout, drawing, and everything that the input starts. `--dpi` simulates the dis
 `exe@NAME=VALUE` sets environment variables, so that two modes of one build can be compared. The runs of all
 exes alternate, and the table gives the median, the 95th percentile and the maximum over all rounds.
 
-The phase `steady scroll` turns the wheel again before the last turn's motion ends, so each refresh of the display
-needs a new frame. `missed` counts the refreshes between the first and the last frame that got none.
+The phase `steady scroll` sends small wheel steps every 15 ms, as a touchpad does, so the list moves all the time and
+each refresh of the display needs a new frame. `missed` counts the refreshes that got none.
 """
 
 from __future__ import annotations
@@ -43,17 +43,17 @@ INPUT = re.compile(r"input to frame: ([0-9.]+)(ns|µs|ms|s)")
 SHOWN = re.compile(r"frame shown at: ([0-9.]+)(ns|µs|ms|s)")
 CYCLES = re.compile(r"parity-info cycles=(\d+)")
 UNIT_MS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
-KEYS, SCROLLS, STEADY = 16, 5, 24
+KEYS, SCROLLS, STEADY = 16, 5, 180
 
 
 def refresh_ms() -> float:
     """The refresh period of the display, from the desktop compositor."""
-    class Timing(C.Structure):
+    class Timing(C.Structure):  # DWM_TIMING_INFO: the period is the third of its fields
         _pack_ = 1
-        _fields_ = [("size", C.c_uint32), ("rate", C.c_uint32 * 2), ("period", C.c_uint64), ("rest", C.c_uint8 * 300)]
+        _fields_ = [("size", C.c_uint32), ("rate", C.c_uint32 * 2), ("period", C.c_uint64), ("rest", C.c_uint8 * 272)]
     timing, frequency = Timing(), C.c_uint64()
-    timing.size = 0x128
-    C.WinDLL("dwmapi").DwmGetCompositionTimingInfo(None, C.byref(timing))
+    timing.size = C.sizeof(Timing)
+    C.OleDLL("dwmapi").DwmGetCompositionTimingInfo(None, C.byref(timing))
     C.WinDLL("kernel32").QueryPerformanceFrequency(C.byref(frequency))
     return timing.period * 1000 / frequency.value
 
@@ -66,8 +66,8 @@ def phases(scale: float, words: str = "") -> list[tuple[str, int, list[dict]]]:
         ("arrow key", KEYS, [s for i in range(KEYS) for s in ({"key": "down" if i < 9 else "up"}, {"wait": 40})]),
         ("scroll", SCROLLS, [s for i in range(SCROLLS) for s in (
             {"wheel": [x, y, 300 if i % 2 == 0 else -300]}, {"wait": 220})]),
-        ("steady scroll", STEADY, [s for i in range(STEADY) for s in (
-            {"wheel": [x, y, 200 if i // 6 % 2 == 0 else -200]}, {"wait": 1})] + [{"wait": 300}]),
+        ("steady scroll", STEADY, [
+            {"wheel": [x, y, delta], "times": STEADY // 2, "every": 15} for delta in (12, -12)] + [{"wait": 300}]),
         ("typing", 6, [s for c in "report" for s in ({"type": c}, {"wait": 160})] + [{"wait": 100}]),
         ("menu", 1, [{"key": "shift-f10"}, {"wait": 400}, {"key": "escape"}, {"wait": 300}]),
         ("settings", 1, [{"click": [593 * scale, 44 * scale]}, {"wait": 700}, {"key": "escape"}, {"wait": 300}]),

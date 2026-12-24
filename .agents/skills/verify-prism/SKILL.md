@@ -93,7 +93,7 @@ Steps (all from `parity.rs`):
 | `{"key": "spec"}` | One GPUI key stroke with its release: `enter`, `escape`, `down`, `up`, `tab`, `shift-tab`, `menu`, `shift-f10`, `ctrl-backspace`, `ctrl-=`, `ctrl-0`, `end`. |
 | `{"click": [x, y]}`, `"button": "right"` | Left or right click at client pixels. |
 | `{"move": [x, y]}`, `{"down": [x, y]}`, `{"up": [x, y]}` | Hover and drags. |
-| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. |
+| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. `"times": 90, "every": 15` repeats it as a touchpad does. |
 | `{"wait": ms}` | Lets timers and animations finish. |
 | `{"dpi": 144}` | The display gets another scale while the window is open (96 = 100%). |
 | `{"capture": "name"}` | Waits 120 ms, writes `name.png`. |
