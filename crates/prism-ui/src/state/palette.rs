@@ -19,6 +19,7 @@ use crate::features::palette::sections::{
     quick_access_palette_item,
 };
 use crate::lib::bridge::{self, BackendEvent, FileStamp, Thumbnail};
+use crate::lib::icon_images;
 use crate::lib::launch_gate::LaunchGate;
 use crate::lib::row_detail::confirm_prompt;
 use crate::lib::types::{
@@ -590,6 +591,14 @@ impl PaletteState {
             self.shown = shown;
             self.sections = sections.into();
             self.flat_items = flat_items;
+            if self.list_query.is_empty() {
+                // The rows that the next opening shows first.
+                let icons = self.flat_items.iter().take(ROWS_BEFORE_PAINT.end).filter_map(|item| match &item.icon {
+                    PaletteIcon::App { icon, .. } => icon.as_ref(),
+                    _ => None,
+                });
+                icon_images::warm(icons, cx);
+            }
         }
         self.request_visible_thumbnails(cx);
 

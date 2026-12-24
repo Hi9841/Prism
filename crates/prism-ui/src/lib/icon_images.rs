@@ -32,6 +32,25 @@ thread_local! {
     static IMAGES: RefCell<IconImages> = RefCell::default();
 }
 
+fn decode(file: IconFile, cx: &App) -> Option<Arc<RenderImage>> {
+    file.read().and_then(|png| png_image(png).to_image_data(cx.svg_renderer()).ok())
+}
+
+/// Reads the icons of rows that will show, so that the first frame of an
+/// opening does not wait for the disk.
+pub fn warm<'a>(icons: impl Iterator<Item = &'a Icon>, cx: &App) {
+    IMAGES.with_borrow_mut(|images| {
+        for icon in icons {
+            let Icon::File(file) = icon else { continue };
+            if images.entries.len() < LIMIT && !images.entries.contains_key(file) {
+                images.clock += 1;
+                let entry = Entry { image: decode(*file, cx), used: images.clock };
+                images.entries.insert(*file, entry);
+            }
+        }
+    });
+}
+
 /// The pixels of an icon, ready to paint in this frame.
 pub fn icon_image(icon: &Icon, window: &mut Window, cx: &App) -> Option<Arc<RenderImage>> {
     let file = match icon {
@@ -45,7 +64,7 @@ pub fn icon_image(icon: &Icon, window: &mut Window, cx: &App) -> Option<Arc<Rend
             entry.used = used;
             return entry.image.clone();
         }
-        let image = file.read().and_then(|png| png_image(png).to_image_data(cx.svg_renderer()).ok());
+        let image = decode(file, cx);
         if images.entries.len() >= LIMIT
             && let Some(oldest) = images.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(file, _)| *file)
             && let Some(Entry { image: Some(image), .. }) = images.entries.remove(&oldest)

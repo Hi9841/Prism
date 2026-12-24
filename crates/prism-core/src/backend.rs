@@ -147,6 +147,10 @@ impl Backend {
     fn warm_apps(&'static self) {
         crate::runtime::spawn(async move {
             if self.get_apps().await.is_ok() {
+                // This check covers the files of the apps too.
+                if let Ok(mut checked_at) = self.app_files_checked_at.lock() {
+                    *checked_at = Some(Instant::now());
+                }
                 self.rescan_apps_if(|apps, scanned_at| apps::needs_scan(apps, scanned_at, &apps_cache_path())).await;
             }
         });
