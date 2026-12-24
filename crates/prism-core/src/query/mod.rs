@@ -291,7 +291,7 @@ fn setting_score(query: &score::Query, setting: &SettingEntry) -> Option<i32> {
     if title.is_some_and(|score| score >= SETTING_KEYWORD_CAP) {
         return title;
     }
-    title.max(setting.keywords.iter().filter_map(|keyword| query.keyword_score(keyword)).max().map(|score| score.min(SETTING_KEYWORD_CAP)))
+    title.max(query.best_keyword(setting.keywords()).map(|score| score.min(SETTING_KEYWORD_CAP)))
 }
 
 fn search_settings(query: &score::Query, typos: bool, hits: &mut Vec<ActionMatch>) {

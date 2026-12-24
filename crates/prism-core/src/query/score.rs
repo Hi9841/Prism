@@ -188,6 +188,41 @@ impl Query {
         }
     }
 
+    /// The best `keyword_score` of a text with one keyword a line.
+    pub fn best_keyword(&self, lines: &str) -> Option<i32> {
+        let text = lines.as_bytes();
+        let pair = match self.words.first().map(Vec::as_slice) {
+            Some([first, second, ..]) if first.is_ascii() && second.is_ascii() && lines.is_ascii() => [*first, *second],
+            _ => return lines.lines().filter_map(|line| self.keyword_score(line)).max(),
+        };
+        // A match starts with the first two letters of the query, at most with
+        // separators between them (all but "_" sort before "0"). Few blocks
+        // have that pair, and the test of a block compiles to vector code.
+        let is_pair = |at: usize| {
+            (text[at] | 0x20 == pair[0]) & ((text[at + 1] | 0x20 == pair[1]) | (text[at + 1] < b'0'))
+        };
+        const BLOCK: usize = 32;
+        let mut best = None;
+        let mut start = 0;
+        let last = text.len().saturating_sub(1);
+        while start < last {
+            let end = (start + BLOCK).min(last);
+            let window = &text[start..=end];
+            let found = window[..end - start].iter().zip(&window[1..]).fold(false, |found, (one, two)| {
+                found | ((one | 0x20 == pair[0]) & ((two | 0x20 == pair[1]) | (*two < b'0')))
+            });
+            let Some(at) = found.then(|| (start..end).find(|&at| is_pair(at) && starts_word(text, at))).flatten() else {
+                start = end;
+                continue;
+            };
+            let line_start = text[..at].iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+            let line_end = text[at..].iter().position(|byte| *byte == b'\n').map_or(text.len(), |length| at + length);
+            best = best.max(self.keyword_score(&lines[line_start..line_end]));
+            start = line_end + 1;
+        }
+        best
+    }
+
     /// The score of a title that has the query with a typing error: one wrong,
     /// missing, extra, or swapped letter in a word of 4 to 7 letters, two in a
     /// longer one. Slower than `score`: ask only when nothing matches.
@@ -641,6 +676,17 @@ mod tests {
         assert_eq!(score("env", "Visual Studio", &["devenv"]), 0);
         assert_eq!(score("cmd", "Command Prompt", &["cmd"]), KEYWORD_CAP);
         in_order("internet", &[("Internet Options", &[]), ("Google Chrome", &["access the internet"])]);
+    }
+
+    #[test]
+    fn a_keyword_list_scores_as_its_best_keyword() {
+        let lines = "blue light\nnight mode\nsleep\nwi-fi settings\n7 zip\nturn wireless off\nscreen brightness\ne-mail";
+        for query in ["night", "wifi", "wi fi", "wireless", "7zip", "7", "mode night", "email", "zzz", "off", "brightnes", "c++"] {
+            let query = Query::new(query);
+            let each = lines.lines().filter_map(|line| query.keyword_score(line)).max();
+            assert_eq!(query.best_keyword(lines), each, "{}", query.lower);
+        }
+        assert_eq!(Query::new("mail").best_keyword(""), None);
     }
 
     #[test]
