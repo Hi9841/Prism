@@ -6,6 +6,7 @@
 //! `phase1_audit <data folder> show <query> [query ...]`  the answers as JSON
 //! `phase1_audit <data folder> bench [reps]`  CPU cycles and allocations per keystroke
 //! `phase1_audit <data folder> heap`  live bytes and blocks of each index
+//! `phase1_audit <data folder> around`  what else a keystroke asks of the backend, on this PC now
 //!
 //! The data folder holds copies of `apps.json` and `launch-counts.json`. The
 //! tools and the settings come from this PC. The query set holds real names:
@@ -296,8 +297,27 @@ fn heap(folder: &str) {
     black_box((&apps, &launches));
 }
 
+fn around() {
+    let time = |name: &str, run: &dyn Fn()| {
+        let mut times: Vec<f64> = (0..60)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("{name:<44} {:8.1} us least {:8.1} us median", times[0], times[30]);
+    };
+    println!("{} open windows", query::list_open_windows().len());
+    time("list the open windows", &|| drop(black_box(query::list_open_windows())));
+    time("the open windows of the last second", &|| drop(black_box(query::recent_open_windows())));
+    time("power plans, a query that names one", &|| drop(black_box(prism_core::power::search("power plan"))));
+    time("power plans, a query that names none", &|| drop(black_box(prism_core::power::search("visual st"))));
+}
+
 fn main() {
-    const USAGE: &str = "usage: phase1_audit <data folder> dump|show|bench|heap ...";
+    const USAGE: &str = "usage: phase1_audit <data folder> dump|show|bench|heap|around ...";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let folder = args.first().expect(USAGE);
     match args.get(1).expect(USAGE).as_str() {
@@ -310,6 +330,7 @@ fn main() {
         }
         "bench" => bench(&load(folder), args.get(2).map_or(41, |reps| reps.parse().expect("reps is a number"))),
         "heap" => heap(folder),
+        "around" => around(),
         _ => panic!("{USAGE}"),
     }
 }

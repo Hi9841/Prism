@@ -406,7 +406,7 @@ impl Backend {
 
     pub fn query_phase1(&self, query: String) -> query::Phase1Response {
         let timer = perf::start();
-        let windows = query::list_open_windows();
+        let windows = query::recent_open_windows();
         let apps = self.app_list().unwrap_or_default();
         let response = query::phase1(&query, &apps, &windows, &self.intent, &self.launches);
         perf::finish(timer, "query_phase1", || {

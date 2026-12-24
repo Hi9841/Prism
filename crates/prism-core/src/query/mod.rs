@@ -28,7 +28,7 @@ use score::MatchClass;
 pub use app_list::AppList;
 pub use jev::IntentStore;
 pub use launches::LaunchStore;
-pub use open_windows::list as list_open_windows;
+pub use open_windows::{list as list_open_windows, recent as recent_open_windows};
 pub use open_windows::OpenWindow;
 
 const WINDOW_LIMIT: usize = 8;
