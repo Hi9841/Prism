@@ -1463,6 +1463,64 @@ mod tests {
     }
 
     #[test]
+    fn a_target_folder_that_an_index_dropped_comes_back_without_a_walk_of_the_volume() {
+        let dir = data_dir("adopt-target").canonicalize().unwrap();
+        let root = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.";
+        let write = |name: &str, text: &str| {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), text).unwrap();
+        };
+        write(r"app\Cargo.toml", "");
+        write(r"app\target\CACHEDIR.TAG", tag);
+        write(r"app\target\debug\.cargo-lock", "");
+        write(r"app\target\debug\app.exe", "");
+        write(r"app\target\debug\deps\app-1a2b.o", "");
+        write("notes.txt", "");
+        let ctl = VolumeCtl {
+            volume_id: "vol-target".into(),
+            mount_text: mount_text(&root),
+            mount: root.clone(),
+            ntfs: true,
+            stop: AtomicBool::new(false),
+            wake: StopSignal::default(),
+            shared: RunShared::new(),
+        };
+        let index = FileIndex::default();
+        // An index that left out the whole folder, by its name or as a cache.
+        *index.core.exclusions.write().unwrap() = Arc::new(Exclusions::with_home(&["target"], None));
+        let meta = index.volume_meta(&ctl, VolumeBackend::Journal, walk::root_record(&root).unwrap());
+        let Ok(Walked::Replaced(slot)) = index.walk_into_store(&ctl, meta, false, true) else {
+            panic!("the walk failed")
+        };
+        let store = index.store();
+        assert_eq!(store.live_count(slot), 4);
+
+        // Only a walk of the volume could find this one.
+        write("later.txt", "");
+        let list = Exclusions::default_list(Path::new(r"C:\data"));
+        assert!(index.adopt_exclusions(&ctl, &store, slot, &list));
+        let prefix = ctl.mount_text.to_lowercase();
+        let mut paths: Vec<String> =
+            store.paths_below(&prefix).into_iter().map(|(path, _)| path[prefix.len()..].to_string()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "app",
+                r"app\Cargo.toml",
+                r"app\target",
+                r"app\target\CACHEDIR.TAG",
+                r"app\target\debug",
+                r"app\target\debug\.cargo-lock",
+                r"app\target\debug\app.exe",
+                "notes.txt",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_volume_with_no_journal_is_replaced_only_when_its_names_changed() {
         let dir = data_dir("same-names").canonicalize().unwrap();
         let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));

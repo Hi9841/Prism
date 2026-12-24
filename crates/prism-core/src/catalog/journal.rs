@@ -20,13 +20,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
     ERROR_JOURNAL_NOT_ACTIVE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, FileIdType, FileNameInfo, GetFileInformationByHandleEx,
+    CreateFileW, FileAttributeTagInfo, FileIdType, FileNameInfo, FindClose, FindFirstFileNameW, FindNextFileNameW,
+    GetFileInformationByHandleEx,
     OpenFileById, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -397,6 +398,33 @@ impl JournalVolume {
         Some(Located { path: format!("{}{path}", self.root), link })
     }
 
+    /// The paths of all hard links of a file, `limit` of them at most.
+    pub fn links(&self, path: &str, limit: usize) -> Vec<String> {
+        let wide: Vec<u16> = format!(r"\\?\{path}").encode_utf16().chain(Some(0)).collect();
+        // The longest path that NTFS has.
+        let mut name = vec![0u16; 32 * 1024];
+        let mut length = name.len() as u32;
+        // SAFETY: `wide` is NUL-terminated. `name` is writable for `length` units.
+        let found =
+            unsafe { FindFirstFileNameW(PCWSTR(wide.as_ptr()), 0, &mut length, PWSTR(name.as_mut_ptr())) };
+        let Ok(search) = found else { return Vec::new() };
+        let mut links = Vec::new();
+        loop {
+            // The path below the volume root, with a NUL that `length` counts.
+            let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+            links.push(format!("{}{}", self.root, String::from_utf16_lossy(&name[..end])));
+            length = name.len() as u32;
+            // SAFETY: as above. `search` is open until the loop ends.
+            let next = unsafe { FindNextFileNameW(search, &mut length, PWSTR(name.as_mut_ptr())) };
+            if links.len() >= limit || next.is_err() {
+                break;
+            }
+        }
+        // SAFETY: `search` was opened above and is closed once.
+        let _ = unsafe { FindClose(search) };
+        links
+    }
+
     fn ioctl<I: Sized>(
         &self,
         control_code: u32,
@@ -662,6 +690,34 @@ mod tests {
         assert_eq!(parse_file_name_info(&raw).as_deref(), Some(text));
         // A length that goes past the buffer.
         assert_eq!(parse_file_name_info(&raw[..10]), None);
+    }
+
+    // --- the volume ---
+
+    #[test]
+    fn a_file_is_located_by_its_id_and_tells_its_links() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/prism-links-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("deps")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let dir = Path::new(dir.to_str().unwrap().trim_start_matches(r"\\?\")).to_path_buf();
+        std::fs::write(dir.join(r"deps\app-1a2b.exe"), "").unwrap();
+        std::fs::hard_link(dir.join(r"deps\app-1a2b.exe"), dir.join("app.exe")).unwrap();
+        // This opens the root folder of the volume. It reads no journal.
+        let volume = JournalVolume::open(dir.ancestors().last().unwrap()).unwrap();
+        let folder = super::super::walk::folder_id(&dir).unwrap();
+        assert_eq!(volume.locate(folder, true).unwrap().path, dir.to_str().unwrap());
+
+        let mut expected = [r"deps\app-1a2b.exe", "app.exe"].map(|name| dir.join(name).to_str().unwrap().to_string());
+        expected.sort();
+        for path in &expected {
+            let mut links = volume.links(path, 10);
+            links.sort();
+            assert_eq!(links, expected);
+        }
+        assert_eq!(volume.links(&expected[0], 1).len(), 1);
+        assert!(volume.links(dir.join("missing").to_str().unwrap(), 10).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // --- fold ---
