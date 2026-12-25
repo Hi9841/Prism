@@ -13,6 +13,7 @@ On Windows 11, you can also customize the taskbar. Prism uses Rust and [GPUI](ht
 - Search Windows tools, Control Panel applets, and installed power plans.
 - Find local files and folders by name or path.
 - Pin and reorder apps, and keep up to six Quick Access folders.
+- Drag a file from its result row into another app.
 - Open Prism with a global shortcut or the Windows Start button.
 - Run eligible apps and scripts as administrator from the context menu.
 - Follow the Windows theme or select the light or dark theme. Set the accent and background colors
@@ -34,6 +35,16 @@ in-app updates with its minisign public key.
 1. Open Prism with the Windows key or your shortcut.
 2. Type an app name, a file name, a folder path, a Windows tool, or a calculation.
 3. Use the arrow keys to select a result. Press Enter.
+
+| Key | Action on the selected result |
+|---|---|
+| `Enter` | Open, copy, or switch to it. Restart and Shut down ask for a second press |
+| `Ctrl+Enter` | Open its location |
+| `Ctrl+Shift+Enter` | Run as administrator |
+| `Ctrl+Shift+C` | Copy as path |
+| `Alt+Enter` | Properties |
+| `Page Up`, `Page Down` | Move by 8 results |
+| `Esc` | Clear the search, then close Prism |
 
 Prism starts in the background when you sign in to Windows. To change this, open **Task Manager > Startup apps**.
 
@@ -86,6 +97,7 @@ cargo run -p prism-app
 ```powershell
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
+uv run tools/enforce/enforce.py    # project rules, see tools/enforce/rules
 ```
 
 ## Project structure

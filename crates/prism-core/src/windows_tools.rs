@@ -8,9 +8,10 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -21,115 +22,74 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFObject, IEnumIDList, ILFree, IShellFolder, IShellItem, SHCreateItemFromParsingName,
-    SHCreateItemWithParent, SHGetIDListFromObject, SHLoadIndirectString, ShellExecuteExW,
+    FOLDERID_AdminTools, FOLDERID_CommonAdminTools, SHCreateItemWithParent, SHGetIDListFromObject, SHLoadIndirectString, ShellExecuteExW,
     ShellExecuteW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN,
     SHCONTF_NONFOLDERS, SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use crate::action_store::{ActionStore, Reading};
+use crate::icons::IconCache;
+use crate::reader::List;
+use crate::query::actions::{Action, ActionIndex, ActionKind, Target};
 use crate::win32::{registry, wide, ComGuard};
 
-#[derive(Clone, Debug)]
-pub struct WindowsTool {
-    pub id: String,
-    pub title: String,
-    pub subtitle: String,
-    pub keywords: Vec<String>,
-    pub icon_key: &'static str,
-    pub icon: Option<String>,
-    target: ToolTarget,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ToolTarget {
-    Shell {
-        target: String,
-        parameters: Option<String>,
-    },
-    ControlPanel(String),
-    // Some Windows Tools parsing names are shell-only and cannot be passed
-    // back to ShellExecuteW, so keep the absolute PIDL for invocation.
-    ShellItem {
-        pidl: Vec<u8>,
-        parameter: String,
-    },
-}
-
-struct CatalogState {
-    loaded_at: Instant,
-    tools: Arc<Vec<WindowsTool>>,
-}
-
-static CATALOG: OnceLock<RwLock<CatalogState>> = OnceLock::new();
-
-fn catalog_slot() -> &'static RwLock<CatalogState> {
-    CATALOG.get_or_init(|| {
-        RwLock::new(CatalogState {
-            loaded_at: Instant::now(),
-            tools: Arc::new(Vec::new()),
-        })
-    })
-}
-
-/// Refreshes the native tool catalog. Discovery is intentionally explicit so a
-/// later app refresh can pick up newly installed Control Panel applets.
-pub fn refresh() -> Arc<Vec<WindowsTool>> {
-    let tools = Arc::new(discover());
-    if let Ok(mut slot) = catalog_slot().write() {
-        *slot = CatalogState {
-            loaded_at: Instant::now(),
-            tools: tools.clone(),
-        };
-    }
-    tools
-}
+/// The tools change with Windows, its language, and the Control Panel items
+/// that other programs install.
+pub(crate) static STORE: ActionStore = ActionStore::new(List::Tools, "windows-tools", discover);
 
 pub fn warm() {
-    let _ = refresh();
+    let _ = STORE.refresh();
 }
 
-pub fn cached() -> Option<Arc<Vec<WindowsTool>>> {
-    let slot = catalog_slot().read().ok()?;
-    (!slot.tools.is_empty()).then(|| slot.tools.clone())
-}
-
-pub fn snapshot() -> Arc<Vec<WindowsTool>> {
-    if let Some(tools) = cached() {
-        if catalog_slot()
-            .read()
-            .ok()
-            .is_some_and(|slot| slot.loaded_at.elapsed() < Duration::from_secs(5 * 60))
-        {
-            return tools;
-        }
-    }
-    refresh()
+/// The tools, or `None` while the first list is still being read.
+pub fn cached() -> Option<Arc<ActionIndex>> {
+    STORE.cached()
 }
 
 /// The prefixes of every tool id: the built-in tools and the Control Panel items.
 const ID_PREFIXES: [&str; 2] = ["windows.", "control-panel::"];
 
-/// Runs the tool `id`; `None` when `id` is not a tool id or no tool has it. An
-/// id of another source returns before `snapshot`, which can rebuild the list.
+/// Runs the tool `id`; `None` when `id` is not a tool id or no tool has it.
+/// The list is read again only for an id that it does not have: a tool that
+/// shows opens at once, however old the list is.
 pub fn execute(id: &str) -> Option<Result<(), String>> {
     if !ID_PREFIXES.iter().any(|prefix| id.starts_with(prefix)) {
         return None;
     }
-    let tools = snapshot();
-    let tool = tools.iter().find(|tool| tool.id == id)?;
-    Some(execute_target(&tool.target))
+    let target = |tools: Arc<ActionIndex>| tools.find(id).map(|tool| tool.target());
+    let target = cached().and_then(target).or_else(|| target(STORE.refresh()))?;
+    Some(open_target(&target))
 }
 
-fn discover() -> Vec<WindowsTool> {
+/// The tools found so far.
+struct ToolList<'a> {
+    actions: Vec<Action>,
+    reading: &'a mut Reading,
+}
+
+fn discover(reading: &mut Reading) -> Vec<Action> {
     let _com = ComGuard::init();
-    let mut tools = Vec::new();
+    // Where Windows and other programs add Control Panel items.
+    for root in ["HKLM\\SOFTWARE", "HKCU\\SOFTWARE", "HKLM\\SOFTWARE\\WOW6432Node"] {
+        for key in [r"Control Panel\Cpls", r"Explorer\ControlPanel\NameSpace"] {
+            reading.facts.value("key", &format!(r"{root}\Microsoft\Windows\CurrentVersion\{key}"));
+        }
+    }
+    for folder in [FOLDERID_AdminTools, FOLDERID_CommonAdminTools] {
+        if let Some(folder) = crate::win32::known_folder(&folder) {
+            reading.facts.value("modified", &folder.to_string_lossy());
+        }
+    }
+    let mut tools = ToolList { actions: Vec::new(), reading };
     add_fallback_tools(&mut tools);
     add_control_panel_applets(&mut tools);
     add_shell_control_panel_items(&mut tools);
-
-    tools
+    let ToolList { actions, reading } = tools;
+    reading.icons.prune();
+    actions
 }
 
-fn add_fallback_tools(tools: &mut Vec<WindowsTool>) {
+fn add_fallback_tools(tools: &mut ToolList) {
     add_shell_tool(
         tools,
         "windows.control-panel",
@@ -756,7 +716,7 @@ fn add_fallback_tools(tools: &mut Vec<WindowsTool>) {
 }
 
 fn add_control_tool(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     id: &str,
     title: &str,
     subtitle: &str,
@@ -770,13 +730,14 @@ fn add_control_tool(
         .unwrap_or_default()
         .to_ascii_lowercase();
     if matches!(extension.as_str(), "cpl" | "dll" | "msc" | "exe")
-        && !system32_path(applet).is_file()
+        && !tools.reading.facts.is_file(&system32_path(applet))
     {
         return;
     }
     add_tool(
         tools,
-        WindowsTool {
+        Action {
+            kind: ActionKind::Tool,
             id: id.to_string(),
             title: title.to_string(),
             subtitle: subtitle.to_string(),
@@ -784,15 +745,15 @@ fn add_control_tool(
                 .iter()
                 .map(|keyword| (*keyword).to_string())
                 .collect(),
-            icon_key,
+            icon_key: icon_key.to_string(),
             icon: None,
-            target: ToolTarget::ControlPanel(applet.to_string()),
+            target: Target::ControlPanel(applet.to_string()),
         },
     );
 }
 
 fn add_system_tool(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     id: &str,
     title: &str,
     subtitle: &str,
@@ -801,15 +762,18 @@ fn add_system_tool(
     keywords: &[&str],
 ) {
     let path = system32_path(file);
-    if !path.is_file() {
+    if !tools.reading.facts.is_file(&path) {
         return;
     }
-    add_shell_tool_with_keywords(tools, id, title, subtitle, &path, None, icon_key, keywords);
+    // "devmgmt", "diskmgmt": the names people type in the Run box.
+    let command = file.split('.').next().unwrap_or(file);
+    let keywords: Vec<&str> = keywords.iter().copied().chain([command]).collect();
+    add_shell_tool_with_keywords(tools, id, title, subtitle, &path, None, icon_key, &keywords);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn add_shell_tool(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     id: &str,
     title: &str,
     subtitle: &str,
@@ -819,7 +783,7 @@ fn add_shell_tool(
     keywords: &[&str],
 ) {
     let path = system32_path(file);
-    if !path.is_file() {
+    if !tools.reading.facts.is_file(&path) {
         return;
     }
     add_shell_tool_with_keywords(
@@ -829,7 +793,7 @@ fn add_shell_tool(
 
 #[allow(clippy::too_many_arguments)]
 fn add_shell_tool_with_keywords(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     id: &str,
     title: &str,
     subtitle: &str,
@@ -840,7 +804,8 @@ fn add_shell_tool_with_keywords(
 ) {
     add_tool(
         tools,
-        WindowsTool {
+        Action {
+            kind: ActionKind::Tool,
             id: id.to_string(),
             title: title.to_string(),
             subtitle: subtitle.to_string(),
@@ -848,17 +813,17 @@ fn add_shell_tool_with_keywords(
                 .iter()
                 .map(|keyword| (*keyword).to_string())
                 .collect(),
-            icon_key,
+            icon_key: icon_key.to_string(),
             icon: None,
-            target: ToolTarget::Shell {
-                target: path.to_string_lossy().into_owned(),
+            target: Target::Command {
+                file: path.to_string_lossy().into_owned(),
                 parameters: parameters.map(str::to_string),
             },
         },
     );
 }
 
-fn add_shell_control_panel_items(tools: &mut Vec<WindowsTool>) {
+fn add_shell_control_panel_items(tools: &mut ToolList) {
     unsafe {
         let root = wide("shell:::{21EC2020-3AEA-1069-A2DD-08002B30309D}");
         let root_item: IShellItem = match SHCreateItemFromParsingName(PCWSTR(root.as_ptr()), None) {
@@ -873,7 +838,7 @@ fn add_shell_control_panel_items(tools: &mut Vec<WindowsTool>) {
 }
 
 unsafe fn enumerate_shell_items(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     folder: &IShellFolder,
     recurse_folders: bool,
 ) {
@@ -906,7 +871,7 @@ unsafe fn enumerate_shell_items(
             break;
         }
         if let Some(item) = shell_item_with_parent(folder, parent_pidl, child_pidl) {
-            if let Some(tool) = shell_control_panel_item(&item) {
+            if let Some(tool) = shell_control_panel_item(&item, &tools.reading.icons) {
                 let recurse = recurse_folders && is_windows_tools_folder(&tool);
                 add_tool(tools, tool);
                 if recurse {
@@ -930,7 +895,7 @@ unsafe fn shell_item_with_parent(
     SHCreateItemWithParent(Some(parent_pidl), folder, child_pidl).ok()
 }
 
-fn is_windows_tools_folder(tool: &WindowsTool) -> bool {
+fn is_windows_tools_folder(tool: &Action) -> bool {
     if tool.title.eq_ignore_ascii_case("Windows Tools")
         || tool.title.eq_ignore_ascii_case("Administrative Tools")
     {
@@ -938,14 +903,14 @@ fn is_windows_tools_folder(tool: &WindowsTool) -> bool {
     }
     matches!(
         &tool.target,
-        ToolTarget::ShellItem { parameter, .. }
+        Target::ShellItem { parameter, .. }
             if parameter
                 .to_ascii_lowercase()
                 .contains("d20ea4e1-3957-11d2-a40b-0c5020524153")
     )
 }
 
-unsafe fn shell_control_panel_item(item: &IShellItem) -> Option<WindowsTool> {
+unsafe fn shell_control_panel_item(item: &IShellItem, icons: &IconCache) -> Option<Action> {
     let title_pointer = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
     let title = title_pointer.to_string().unwrap_or_default();
     CoTaskMemFree(Some(title_pointer.as_ptr() as *const c_void));
@@ -965,8 +930,11 @@ unsafe fn shell_control_panel_item(item: &IShellItem) -> Option<WindowsTool> {
     let pidl_pointer = SHGetIDListFromObject(item).ok()?;
     let pidl = copy_pidl(pidl_pointer);
     ILFree(Some(pidl_pointer));
-    let icon = crate::shell_icon::shell_item_icon_data_url(item);
-    Some(WindowsTool {
+    let icon = crate::shell_icon::shell_item_icon_data_url(item)
+        .and_then(|url| BASE64.decode(url.split_once(',')?.1).ok())
+        .map(|png| icons.put(&png));
+    Some(Action {
+        kind: ActionKind::Tool,
         id: format!("control-panel::shell-{}", slug(&title)),
         title: title.clone(),
         subtitle: "Control Panel".to_string(),
@@ -976,16 +944,16 @@ unsafe fn shell_control_panel_item(item: &IShellItem) -> Option<WindowsTool> {
             parameter.clone(),
             "windows tool".to_string(),
         ],
-        icon_key: "control-panel",
+        icon_key: "control-panel".to_string(),
         icon,
-        target: ToolTarget::ShellItem {
-            pidl: pidl?,
+        target: Target::ShellItem {
+            pidl: BASE64.encode(pidl?),
             parameter,
         },
     })
 }
 
-fn add_control_panel_applets(tools: &mut Vec<WindowsTool>) {
+fn add_control_panel_applets(tools: &mut ToolList) {
     // Built on the first registered applet only: most machines have none.
     let titles = OnceCell::new();
     for (root, path) in [
@@ -1047,7 +1015,7 @@ fn add_control_panel_applets(tools: &mut Vec<WindowsTool>) {
 }
 
 fn add_cpl_candidate(
-    tools: &mut Vec<WindowsTool>,
+    tools: &mut ToolList,
     titles: &OnceCell<HashMap<String, String>>,
     name: &str,
     value: Option<&str>,
@@ -1067,14 +1035,15 @@ fn add_cpl_candidate(
     let id = format!("control-panel::{}", slug(name));
     add_tool(
         tools,
-        WindowsTool {
+        Action {
+            kind: ActionKind::Tool,
             id,
             title,
             subtitle: "Control Panel".to_string(),
             keywords,
-            icon_key: "control-panel",
+            icon_key: "control-panel".to_string(),
             icon: None,
-            target: ToolTarget::ControlPanel(applet),
+            target: Target::ControlPanel(applet),
         },
     );
 }
@@ -1338,17 +1307,18 @@ pub(crate) fn slug(value: &str) -> String {
     }
 }
 
-fn target_key(target: &ToolTarget) -> String {
+fn target_key(target: &Target) -> String {
     match target {
-        ToolTarget::Shell { target, parameters } => format!(
+        Target::Catalog(uri) | Target::Uri(uri) => format!("uri:{uri}"),
+        Target::Command { file, parameters } => format!(
             "shell:{}:{}",
-            target.to_ascii_lowercase(),
+            file.to_ascii_lowercase(),
             parameters
                 .as_deref()
                 .unwrap_or_default()
                 .to_ascii_lowercase()
         ),
-        ToolTarget::ControlPanel(parameter) => {
+        Target::ControlPanel(parameter) => {
             let path = cpl_path(parameter);
             let file = Path::new(path)
                 .file_name()
@@ -1360,24 +1330,25 @@ fn target_key(target: &ToolTarget) -> String {
                 split_cpl_resource(parameter).1.unwrap_or_default()
             )
         }
-        ToolTarget::ShellItem { parameter, .. } => {
+        Target::ShellItem { parameter, .. } => {
             format!("shell-item:{}", parameter.to_ascii_lowercase())
         }
     }
 }
 
-fn target_rank(target: &ToolTarget) -> u8 {
+fn target_rank(target: &Target) -> u8 {
     match target {
-        ToolTarget::ShellItem { .. } => 4,
-        ToolTarget::Shell { .. } => 2,
-        ToolTarget::ControlPanel(_) => 1,
+        Target::ShellItem { .. } => 4,
+        Target::Command { .. } => 2,
+        Target::ControlPanel(_) => 1,
+        Target::Catalog(_) | Target::Uri(_) => 0,
     }
 }
 
-fn add_tool(tools: &mut Vec<WindowsTool>, tool: WindowsTool) {
+fn add_tool(tools: &mut ToolList, tool: Action) {
     debug_assert!(ID_PREFIXES.iter().any(|prefix| tool.id.starts_with(prefix)), "tool id {}", tool.id);
     let new_target_rank = target_rank(&tool.target);
-    if let Some(existing) = tools.iter_mut().find(|existing| {
+    if let Some(existing) = tools.actions.iter_mut().find(|existing| {
         target_key(&existing.target) == target_key(&tool.target)
             || existing.title.eq_ignore_ascii_case(&tool.title)
     }) {
@@ -1398,20 +1369,25 @@ fn add_tool(tools: &mut Vec<WindowsTool>, tool: WindowsTool) {
         }
         return;
     }
-    tools.push(tool);
+    tools.actions.push(tool);
 }
 
-fn execute_target(target: &ToolTarget) -> Result<(), String> {
+/// Opens the target of a tool or of a Windows setting.
+pub(crate) fn open_target(target: &Target) -> Result<(), String> {
     match target {
-        ToolTarget::Shell { target, parameters } => shell_execute(target, parameters.as_deref()),
-        ToolTarget::ControlPanel(applet) => {
+        Target::Catalog(uri) | Target::Uri(uri) => crate::windows_settings::open(uri),
+        Target::Command { file, parameters } => shell_execute(file, parameters.as_deref()),
+        Target::ControlPanel(applet) => {
             let parameter = control_panel_parameter(applet);
             shell_execute(
                 &system32_path("control.exe").to_string_lossy(),
                 Some(&parameter),
             )
         }
-        ToolTarget::ShellItem { pidl, .. } => shell_execute_pidl(pidl),
+        Target::ShellItem { pidl, .. } => {
+            let pidl = BASE64.decode(pidl).map_err(|_| "invalid Windows shell item".to_string())?;
+            shell_execute_pidl(&pidl)
+        }
     }
 }
 

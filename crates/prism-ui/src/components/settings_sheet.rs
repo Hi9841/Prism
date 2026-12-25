@@ -16,13 +16,12 @@ use crate::components::taskbar_customization::TaskbarCustomization;
 use crate::components::text_input::{Changed, InputStyle, TextInput};
 use crate::components::focus;
 use crate::components::ui::{
-    SegmentOption, SegmentedProps, ToggleProps, row_icon, segmented, settings_row, title_tooltip, toggle, truncate,
-    weight,
+    ButtonTone, SegmentOption, SegmentedProps, SettingsButtonProps, ToggleProps, danger_fg, row_icon, segmented,
+    settings_block, settings_button, settings_note, settings_row, title_tooltip, toggle, truncate, weight,
 };
 use crate::state::app::theme;
-use crate::gfx::{Tween, icon, icon_stroke, r, reduced_motion, zoomed};
+use crate::gfx::{Tween, columns, icon, icon_stroke, r, reduced_motion, zoomed};
 use crate::lib::bridge;
-use crate::lib::emoji::locale_compare;
 use crate::lib::types::{
     APP_GROUP_APP_LIMIT, APP_GROUP_LIMIT, AppEntry, AppGroup, PaletteIcon, QUICK_ACCESS_LIMIT, Settings,
     VIEW_ZOOM_LEVELS, step_view_zoom,
@@ -130,6 +129,24 @@ fn random_base36(len: usize) -> String {
         .collect()
 }
 
+/// The collection whose delete button waits for its second press.
+struct DeleteConfirm {
+    group_id: String,
+    /// When "Delete?" was first drawn.
+    shown: Option<Instant>,
+}
+
+/// A mouse press this soon after "Delete?" shows belongs to the first press (a double click).
+/// GPUI counts clicks by the time it handles them, so a slow frame splits a double click in two.
+const DELETE_GUARD: Duration = Duration::from_millis(400);
+
+struct GroupRow {
+    name: Entity<TextInput>,
+    /// The "Add apps" button: it takes the focus back when the app picker closes.
+    trigger: FocusHandle,
+    _changed: gpui::Subscription,
+}
+
 pub struct SettingsSheet {
     app: Entity<AppState>,
     palette: Entity<PaletteState>,
@@ -152,8 +169,9 @@ pub struct SettingsSheet {
     taskbar: Entity<TaskbarCustomization>,
     // App collections.
     new_name: Entity<TextInput>,
-    group_names: HashMap<String, (Entity<TextInput>, gpui::Subscription)>,
+    group_rows: HashMap<String, GroupRow>,
     open_group_id: Option<String>,
+    delete_confirming: Option<DeleteConfirm>,
     app_query: Entity<TextInput>,
     picker_scroll: ScrollHandle,
     picker_wheel: std::rc::Rc<std::cell::RefCell<crate::gfx::WheelScroll>>,
@@ -194,6 +212,7 @@ impl SettingsSheet {
                     window.focus(&this.close_focus);
                 } else {
                     this.reset_confirming = false;
+                    this.delete_confirming = None;
                     this.open_group_id = None;
                     this.color_picker = None;
                     // Focus returns to the settings button in the search field.
@@ -209,6 +228,13 @@ impl SettingsSheet {
             }
         });
         let taskbar = cx.new(TaskbarCustomization::new);
+        // The focused control can leave the sheet (a deleted collection, a removed app, a closed
+        // picker). The sheet takes the focus, or Escape and Tab would reach nothing.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            if this.app.read(cx).open_settings {
+                window.focus(&this.focus);
+            }
+        });
         Self {
             app,
             palette,
@@ -228,8 +254,9 @@ impl SettingsSheet {
             alignment_busy: false,
             taskbar,
             new_name,
-            group_names: HashMap::new(),
+            group_rows: HashMap::new(),
             open_group_id: None,
+            delete_confirming: None,
             app_query,
             picker_scroll: ScrollHandle::new(),
             picker_wheel: Default::default(),
@@ -241,7 +268,7 @@ impl SettingsSheet {
             hue_focus: cx.focus_handle().tab_stop(true),
             accent_custom_focus: cx.focus_handle().tab_stop(true),
             background_custom_focus: cx.focus_handle().tab_stop(true),
-            _subscriptions: vec![app_sub, query_sub, palette_obs, hex_sub],
+            _subscriptions: vec![app_sub, query_sub, palette_obs, hex_sub, focus_lost],
         }
     }
 
@@ -357,9 +384,12 @@ impl SettingsSheet {
 
     /* ---------------- app collections ---------------- */
 
-    fn create_group(&mut self, cx: &mut Context<Self>) {
+    fn create_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_name.read(cx).text().trim().to_owned();
         if name.is_empty() {
+            // The button without a name leads to the field.
+            self.new_name.read(cx).focus(window);
+            cx.notify();
             return;
         }
         if self.app.read(cx).settings.app_groups.len() >= APP_GROUP_LIMIT {
@@ -367,7 +397,7 @@ impl SettingsSheet {
                 app.show_toast(
                     "Collection limit reached",
                     Some(format!("Prism supports up to {APP_GROUP_LIMIT} collections")),
-                    ToastKind::Success,
+                    ToastKind::Error,
                     cx,
                 )
             });
@@ -391,10 +421,32 @@ impl SettingsSheet {
         });
     }
 
-    fn remove_group(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.group_names.remove(id);
+    /// The first press asks, the second deletes. A double click only asks.
+    fn press_delete(&mut self, id: &str, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.delete_confirming.as_ref().filter(|confirm| confirm.group_id == id) else {
+            self.delete_confirming = Some(DeleteConfirm { group_id: id.to_owned(), shown: None });
+            cx.notify();
+            return;
+        };
+        let seen = confirm.shown.is_some_and(|shown| shown.elapsed() >= DELETE_GUARD);
+        if matches!(event, gpui::ClickEvent::Keyboard(_)) || (seen && event.click_count() == 1) {
+            self.remove_group(id, window, cx);
+        }
+    }
+
+    fn remove_group(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_confirming = None;
+        self.group_rows.remove(id);
         if self.open_group_id.as_deref() == Some(id) {
             self.open_group_id = None;
+        }
+        // Focus moves to the collection that takes the place of the deleted one.
+        let groups = &self.app.read(cx).settings.app_groups;
+        let neighbor = groups.iter().position(|g| g.id == id).and_then(|index| {
+            groups.get(index + 1).or_else(|| groups.get(index.checked_sub(1)?)).and_then(|g| self.group_rows.get(&g.id))
+        });
+        if let Some(row) = neighbor {
+            window.focus(&row.trigger);
         }
         let id = id.to_owned();
         self.app.update(cx, |app, cx| app.update_settings(cx, |s| s.app_groups.retain(|g| g.id != id)));
@@ -426,7 +478,7 @@ impl SettingsSheet {
                 app.show_toast(
                     "Collection is full",
                     Some(format!("Each collection supports up to {APP_GROUP_APP_LIMIT} apps")),
-                    ToastKind::Success,
+                    ToastKind::Error,
                     cx,
                 )
             });
@@ -460,10 +512,14 @@ impl SettingsSheet {
         cx.notify();
     }
 
+    fn close_app_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.open_group_id.take().and_then(|id| self.group_rows.get(&id)) else { return };
+        window.focus(&row.trigger);
+        cx.notify();
+    }
+
     fn available_apps(&self, cx: &App) -> Vec<AppEntry> {
-        let mut apps = self.palette.read(cx).visible_apps().to_vec();
-        apps.sort_by(|a, b| locale_compare(&a.name, &b.name));
-        apps
+        self.palette.read(cx).apps().iter().cloned().collect()
     }
 
     fn filtered_apps(&self, cx: &App) -> Vec<AppEntry> {
@@ -643,6 +699,11 @@ impl SettingsSheet {
             .rounded_full()
             .bg(hsla(fill))
             .when(edge, |d| d.border_1().border_color(hsla(t.divider)))
+            // The focus ring goes around the selection ring instead of over it.
+            .when(active && focus::keyboard_modality(), |d| {
+                let rings = [(7.5, fade(t.accent, 35.)), (3.5, ring), (2., gap)].map(|(spread, color)| shadow(0., 0., 0., spread, color));
+                d.focus(move |style| style.shadow(zoomed(rings.to_vec(), zoom)))
+            })
             // GPUI paints the list bottom-up: the ring first, the gap over it.
             .when(shown > 0.0, |d| d.shadow(zoomed(vec![shadow(0., 0., 0., 3.5, ring), shadow(0., 0., 0., 2., gap)], zoom)))
             .when(!active, |d| {
@@ -838,14 +899,16 @@ impl SettingsSheet {
 
         let done = {
             let key = gpui::ElementId::Name("color-done".into());
-            let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
+            let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_active), Timing::PRESS, window, cx);
             let button = transition::press(div().id(key.clone()), &key, true, window, cx);
             focus::button(button, true, t)
                 .flex_none()
                 .rounded(r(7.))
                 .bg(hsla(paint.bg))
+                .flex()
+                .items_center()
+                .h(r(28.))
                 .px(r(10.))
-                .py(r(4.))
                 .text_size(r(11.))
                 .font_weight(weight(600.))
                 .line_height(relative(1.45))
@@ -884,18 +947,23 @@ impl SettingsSheet {
             .into_any_element()
     }
 
-    fn group_name_input(&mut self, group: &AppGroup, focused: bool, t: &Theme, cx: &mut Context<Self>) -> Entity<TextInput> {
-        if let Some((input, _)) = self.group_names.get(&group.id) {
-            if !focused {
-                input.update(cx, |input, cx| input.set_text(group.name.clone(), cx));
-            }
-            input.update(cx, |input, _| input.style = field_style(t));
-            return input.clone();
+    fn group_row(&mut self, group: &AppGroup, window: &Window, t: &Theme, cx: &mut Context<Self>) -> (Entity<TextInput>, FocusHandle) {
+        if let Some(row) = self.group_rows.get(&group.id) {
+            let focused = row.name.read(cx).focus_handle(cx).is_focused(window);
+            row.name.update(cx, |input, cx| {
+                if !focused {
+                    input.set_text(group.name.clone(), cx);
+                }
+                // At rest a label covers the field: a long name shows its start, not its end.
+                input.style = InputStyle { text: if focused { t.fg } else { TRANSPARENT }, ..field_style(t) };
+            });
+            return (row.name.clone(), row.trigger.clone());
         }
         let group_id = group.id.clone();
         let name = group.name.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("", field_style(t), cx).with_max_len(64);
+            let style = InputStyle { text: TRANSPARENT, ..field_style(t) };
+            let mut input = TextInput::new("", style, cx).with_max_len(64);
             input.set_text(name, cx);
             input
         });
@@ -908,8 +976,9 @@ impl SettingsSheet {
                 this.update_group(&group_id, cx, |group| group.name = name);
             }
         });
-        self.group_names.insert(group.id.clone(), (input.clone(), sub));
-        input
+        let trigger = cx.focus_handle();
+        self.group_rows.insert(group.id.clone(), GroupRow { name: input.clone(), trigger: trigger.clone(), _changed: sub });
+        (input, trigger)
     }
 }
 
@@ -926,83 +995,82 @@ fn section_title(label: &str, first: bool, t: &Theme) -> gpui::Div {
         .when(first, |d| d.pt(r(12.)))
         .when(!first, |d| d.border_t_1().border_color(hsla(t.line)).pt(r(16.)))
         .pb(r(4.))
-        .text_size(r(10.5))
+        .text_size(r(12.))
         .font_weight(weight(600.))
         .line_height(relative(1.45))
-        .text_color(hsla(t.fg_quiet))
-        .child(label.to_uppercase())
+        .text_color(hsla(t.fg_tertiary))
+        .child(label.to_owned())
 }
 
-/// A small pill button used by several pickers. Colors move like `.press`.
-fn chip(id: impl Into<gpui::ElementId>, active: bool, t: &Theme, window: &mut Window, cx: &mut App) -> gpui::Stateful<gpui::Div> {
+struct OptionChipProps {
+    label: SharedString,
+    glyph: Option<&'static str>,
+    active: bool,
+    disabled: bool,
+}
+
+/// One option of a two-column grid (shortcuts, Quick Access). Colors move like `.press`.
+fn option_chip(
+    id: impl Into<gpui::ElementId>,
+    props: OptionChipProps,
+    t: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let OptionChipProps { label, glyph, active, disabled } = props;
     let id: gpui::ElementId = id.into();
-    let paint = if active {
-        transition::hover_paint(&id, (t.fg, t.fg), (t.accent_soft, t.accent_soft), Timing::PRESS, window, cx)
-    } else {
-        transition::hover_paint(&id, (t.fg_tertiary, t.fg_secondary), (t.surface, t.surface_hover), Timing::PRESS, window, cx)
+    let (text, bg) = match (active, disabled) {
+        (true, _) => ((t.fg, t.fg), (t.accent_soft, t.accent_soft)),
+        (false, true) => ((t.fg_tertiary, t.fg_tertiary), (t.surface, t.surface)),
+        (false, false) => ((t.fg_tertiary, t.fg), (t.surface, t.surface_active)),
     };
-    focus::button(div().id(id), true, t)
+    let paint = transition::hover_paint(&id, text, bg, Timing::PRESS, window, cx);
+    let opacity = transition::number(&id, "opacity", if disabled { 0.45 } else { 1.0 }, Timing::PRESS, window, cx);
+    let button = transition::press(div().id(id.clone()), &id, !disabled, window, cx);
+    focus::button(button, !disabled, t)
         .flex()
+        .h(r(32.))
+        .min_w_0()
         .items_center()
-        .rounded(r(9.))
+        .gap(r(6.))
+        .rounded(r(8.))
         .px(r(8.))
-        .py(r(4.))
         .text_size(r(11.))
         .font_weight(weight(500.))
         .line_height(relative(1.45))
         .bg(hsla(paint.bg))
         .text_color(hsla(paint.text))
+        .opacity(opacity)
+        .when_some(glyph, |d, glyph| d.child(icon(glyph, 14., if active { t.accent_text } else { paint.text })))
+        // The label takes the free width: at its own width, zoom rounding cuts it.
+        .child(truncate(label).flex_1())
         .child(paint.tracker)
+}
+
+fn option_grid(options: impl Iterator<Item = gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    columns(2, r(6.), options.map(IntoElement::into_any_element))
 }
 
 impl SettingsSheet {
     fn keybind_picker(&self, settings: &Settings, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.shortcut_busy;
         div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .flex_col()
-            .items_end()
-            .gap(r(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(r(8.))
-                    .child(
-                        div()
-                            .text_size(r(12.))
-                            .font_weight(weight(500.))
-                            .line_height(relative(1.45))
-                            .text_color(hsla(t.fg))
-                            .child(display_shortcut(&settings.shortcut)),
-                    )
-                    .child(icon("keyboard", 14., t.fg_tertiary)),
-            )
-            .child(div().flex().flex_wrap().justify_end().gap(r(6.)).children(prism_vocab::settings::SHORTCUTS.iter().enumerate().map(
-                |(index, option)| {
-                    let active = settings.shortcut == *option;
-                    let value = (*option).to_owned();
-                    let key: gpui::ElementId = ("shortcut", index).into();
-                    let opacity = transition::number(&key, "opacity", if busy { 0.5 } else { 1.0 }, Timing::PRESS, window, cx);
-                    let chip = chip(key.clone(), active, t, window, cx);
-                    transition::press(chip, &key, !busy, window, cx)
-                        .opacity(opacity)
-                        .when(!busy, |d| d.on_click(cx.listener(move |this, _, _, cx| this.apply_shortcut(value.clone(), cx))))
-                        .child(shortcut_label(option))
-                },
-            )))
+            .child(option_grid(prism_vocab::settings::SHORTCUTS.iter().enumerate().map(|(index, option)| {
+                let props = OptionChipProps {
+                    label: shortcut_label(option).into(),
+                    glyph: None,
+                    active: settings.shortcut == *option,
+                    disabled: busy,
+                };
+                option_chip(("shortcut", index), props, t, window, cx).when(!busy, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| this.apply_shortcut((*option).to_owned(), cx)))
+                })
+            })))
             .when(settings.shortcut == prism_vocab::settings::WIN_SHORTCUT, |d| {
-                d.child(
-                    div()
-                        .max_w(r(250.))
-                        .text_right()
-                        .text_size(r(11.))
-                        .line_height(relative(1.625))
-                        .text_color(hsla(t.fg_tertiary))
-                        .child("Standalone Win opens only Prism, including with replacement Start menus. Win + key shortcuts keep working."),
-                )
+                d.child(settings_note(
+                    "Standalone Win opens only Prism, including with replacement Start menus. Win + key shortcuts keep working.",
+                    t,
+                ))
             })
             .into_any_element()
     }
@@ -1023,8 +1091,8 @@ impl SettingsSheet {
                       cx: &mut App| {
             // `.press`: color, background-color, opacity, and scale.
             let key = gpui::ElementId::Name(id.into());
-            // The hover classes have no `enabled:` guard, and `:hover` also matches a disabled button.
-            let paint = transition::hover_paint(&key, (t.fg_tertiary, t.fg), (TRANSPARENT, t.surface_hover), Timing::PRESS, window, cx);
+            let (text, bg) = if disabled { (t.fg_tertiary, TRANSPARENT) } else { (t.fg, t.surface_active) };
+            let paint = transition::hover_paint(&key, (t.fg_tertiary, text), (TRANSPARENT, bg), Timing::PRESS, window, cx);
             let opacity = transition::number(&key, "opacity", if disabled { 0.35 } else { 1.0 }, Timing::PRESS, window, cx);
             let button = transition::press(div().id(key.clone()), &key, !disabled, window, cx);
             focus::button(button, !disabled, t)
@@ -1032,6 +1100,7 @@ impl SettingsSheet {
                 .flex()
                 .items_center()
                 .justify_center()
+                .flex_none()
                 .size(r(28.))
                 .rounded(r(7.))
                 .bg(hsla(paint.bg))
@@ -1042,6 +1111,7 @@ impl SettingsSheet {
         };
         div()
             .flex()
+            .w_full()
             .items_center()
             .gap(r(4.))
             .rounded(r(10.))
@@ -1062,7 +1132,7 @@ impl SettingsSheet {
             ))
             .child(tabular_nums(
                 div()
-                    .w(r(44.))
+                    .flex_1()
                     .text_center()
                     .text_size(r(12.))
                     .font_weight(weight(500.))
@@ -1097,95 +1167,70 @@ impl SettingsSheet {
     }
 
     fn quick_access_picker(&self, settings: &Settings, t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
-        let app = self.app.clone();
-        div()
-            .grid()
-            .grid_cols(2)
-            .w(r(198.))
-            .gap(r(6.))
-            .children(QUICK_ACCESS_OPTIONS.iter().enumerate().map(|(index, (kind, label, glyph))| {
-                let active = settings.quick_access.iter().any(|k| k == kind);
-                let disabled = !active && settings.quick_access.len() >= QUICK_ACCESS_LIMIT;
-                let kind = kind.to_string();
-                let app = app.clone();
-                // `.press`: color, background-color, opacity, and scale.
-                let key: gpui::ElementId = ("quick-access-option", index).into();
-                let paint = if active {
-                    transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.accent_soft), Timing::PRESS, window, cx)
-                } else {
-                    transition::hover_paint(&key, (t.fg_tertiary, t.fg_secondary), (t.surface, t.surface_hover), Timing::PRESS, window, cx)
-                };
-                let opacity = transition::number(&key, "opacity", if disabled { 0.35 } else { 1.0 }, Timing::PRESS, window, cx);
-                let button = transition::press(div().id(key.clone()), &key, !disabled, window, cx);
-                focus::button(button, true, t)
-                    .flex()
-                    .h(r(32.))
-                    .min_w_0()
-                    .items_center()
-                    .gap(r(6.))
-                    .rounded(r(8.))
-                    .px(r(8.))
-                    .text_size(r(11.))
-                    .font_weight(weight(500.))
-                    .line_height(relative(1.45))
-                    .bg(hsla(paint.bg))
-                    .text_color(hsla(paint.text))
-                    .opacity(opacity)
-                    .when(!disabled, |d| {
-                        d.on_click(move |_, _, cx| {
-                            let kind = kind.clone();
-                            app.update(cx, |app, cx| {
-                                app.update_settings(cx, |s| {
-                                    if s.quick_access.contains(&kind) {
-                                        s.quick_access.retain(|k| k != &kind);
-                                    } else {
-                                        s.quick_access.push(kind);
-                                    }
-                                })
+        option_grid(QUICK_ACCESS_OPTIONS.iter().enumerate().map(|(index, (kind, label, glyph))| {
+            let active = settings.quick_access.iter().any(|k| k == kind);
+            let disabled = !active && settings.quick_access.len() >= QUICK_ACCESS_LIMIT;
+            let kind = kind.to_string();
+            let app = self.app.clone();
+            let props = OptionChipProps { label: (*label).into(), glyph: Some(*glyph), active, disabled };
+            option_chip(("quick-access-option", index), props, t, window, cx)
+                .when(disabled, |d| d.tooltip(title_tooltip(format!("Remove a folder first: the limit is {QUICK_ACCESS_LIMIT}"), t.mode)))
+                .when(!disabled, |d| {
+                    d.on_click(move |_, _, cx| {
+                        let kind = kind.clone();
+                        app.update(cx, |app, cx| {
+                            app.update_settings(cx, |s| {
+                                if s.quick_access.contains(&kind) {
+                                    s.quick_access.retain(|k| k != &kind);
+                                } else {
+                                    s.quick_access.push(kind);
+                                }
                             })
                         })
                     })
-                    // The icon is `currentColor` unless active (`text-accent`): it follows the chip text.
-                    .child(icon(glyph, 14., if active { t.accent } else { paint.text }))
-                    .child(truncate(*label))
-                    .child(paint.tracker)
-            }))
-            .into_any_element()
+                })
+        }))
+        .into_any_element()
     }
 
     fn app_groups_picker(&mut self, settings: &Settings, t: &Theme, zoom: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let apps = self.palette.read(cx).visible_apps().to_vec();
+        let apps = self.available_apps(cx);
         let apps_loaded = self.palette.read(cx).apps_loaded;
         let new_name_focused = self.new_name.read(cx).focus_handle(cx).is_focused(window);
         self.new_name.update(cx, |input, _| input.style = field_style(t));
         self.app_query.update(cx, |input, _| input.style = field_style(t));
-        let mut root = div().w(r(258.)).min_w_0().flex().flex_col().gap(r(8.)).child(
+        let at_limit = settings.app_groups.len() >= APP_GROUP_LIMIT;
+        let mut root = div().w_full().min_w_0().flex().flex_col().gap(r(8.)).child(
             div()
                 .flex()
                 .gap(r(6.))
                 .child(
                     div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
+                        .h(r(32.))
+                        .items_center()
                         .rounded(r(8.))
                         .bg(hsla(t.surface))
                         .px(r(10.))
-                        .py(r(6.))
                         .text_size(r(12.))
                         .line_height(relative(1.45))
                         .when(new_name_focused, |d| d.shadow(field_ring(t, zoom)))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key == "enter" && !this.new_name.read(cx).is_composing() {
-                                this.create_group(cx);
+                                this.create_group(window, cx);
                             }
                         }))
                         .child(self.new_name.clone()),
                 )
                 .child({
                     let key = gpui::ElementId::Name("create-collection".into());
-                    let paint = transition::hover_paint(&key, (t.accent, t.accent), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
-                    let button = transition::press(div().id(key.clone()), &key, true, window, cx);
-                    focus::button(button, true, t)
+                    let hover_bg = if at_limit { t.accent_soft } else { t.surface_active };
+                    let paint = transition::hover_paint(&key, (t.accent_text, t.accent_text), (t.accent_soft, hover_bg), Timing::PRESS, window, cx);
+                    let opacity = transition::number(&key, "opacity", if at_limit { 0.45 } else { 1.0 }, Timing::PRESS, window, cx);
+                    let button = transition::press(div().id(key.clone()), &key, !at_limit, window, cx);
+                    focus::button(button, !at_limit, t)
                         .tooltip(title_tooltip("Create app collection", t.mode))
                         .flex()
                         .flex_none()
@@ -1194,7 +1239,8 @@ impl SettingsSheet {
                         .size(r(32.))
                         .rounded(r(8.))
                         .bg(hsla(paint.bg))
-                        .on_click(cx.listener(|this, _, _, cx| this.create_group(cx)))
+                        .opacity(opacity)
+                        .when(!at_limit, |d| d.on_click(cx.listener(|this, _, window, cx| this.create_group(window, cx))))
                         .child(icon("plus", 16., paint.text))
                         .child(paint.tracker)
                 }),
@@ -1202,17 +1248,56 @@ impl SettingsSheet {
         let groups = settings.app_groups.clone();
         let filtered = if self.open_group_id.is_some() { self.filtered_apps(cx) } else { Vec::new() };
         for (group_index, group) in groups.iter().enumerate() {
-            let name_input_focused = self
-                .group_names
-                .get(&group.id)
-                .is_some_and(|(input, _)| input.read(cx).focus_handle(cx).is_focused(window));
-            let name_input = self.group_name_input(group, name_input_focused, t, cx);
+            let (name_input, trigger_focus) = self.group_row(group, window, t, cx);
+            let name_input_focused = name_input.read(cx).focus_handle(cx).is_focused(window);
             let assigned: Vec<AppEntry> =
                 group.app_ids.iter().filter_map(|id| apps.iter().find(|entry| &entry.app_id == id).cloned()).collect();
             let is_open = self.open_group_id.as_deref() == Some(group.id.as_str());
             let first = group_index == 0;
             let last = group_index + 1 == groups.len();
             let gid = group.id.clone();
+            let name_key = gpui::ElementId::Name(format!("group-name-{}", group.id).into());
+            let name_paint = transition::hover_paint(&name_key, (t.fg, t.fg), (TRANSPARENT, t.surface), Timing::PRESS, window, cx);
+            let delete_key = gpui::ElementId::Name(format!("group-delete-{}", group.id).into());
+            let on_delete = {
+                let gid = gid.clone();
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.press_delete(&gid, event, window, cx))
+            };
+            // Both states share the id: the button keeps its focus between the presses.
+            let confirm = self.delete_confirming.as_mut().filter(|confirm| confirm.group_id == group.id);
+            let delete = if let Some(confirm) = confirm {
+                confirm.shown.get_or_insert_with(Instant::now);
+                let text = danger_fg(t);
+                let paint = transition::hover_paint(&delete_key, (text, text), (t.danger, t.danger), Timing::PRESS, window, cx);
+                let button = transition::press(div().id(delete_key.clone()), &delete_key, true, window, cx);
+                focus::button(button, true, t)
+                    .flex()
+                    .items_center()
+                    .h(r(28.))
+                    .rounded(r(7.))
+                    .px(r(8.))
+                    .text_size(r(11.))
+                    .font_weight(weight(600.))
+                    .line_height(relative(1.45))
+                    .bg(hsla(paint.bg))
+                    .text_color(hsla(paint.text))
+                    .on_click(on_delete)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.delete_confirming = None;
+                        cx.notify();
+                    }))
+                    .child("Delete?")
+                    .child(paint.tracker)
+            } else {
+                self.small_icon_button(
+                    delete_key,
+                    SmallButtonProps { title: "Delete collection", glyph: "trash-2", disabled: false, danger: true },
+                    t,
+                    on_delete,
+                    window,
+                    cx,
+                )
+            };
             let mut block = div()
                 .border_t_1()
                 .border_color(hsla(t.line))
@@ -1223,14 +1308,34 @@ impl SettingsSheet {
                         .items_center()
                         .gap(r(6.))
                         .child(
+                            // The name is a field: the hover shows it, and its text stays on the label's edge.
                             div()
+                                .relative()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
+                                .h(r(28.))
+                                .ml(r(-6.))
+                                .items_center()
+                                .rounded(r(7.))
+                                .bg(hsla(if name_input_focused { t.surface } else { name_paint.bg }))
                                 .text_size(r(12.))
                                 .font_weight(weight(600.))
                                 .line_height(relative(1.45))
                                 .when(name_input_focused, |d| d.shadow(field_ring(t, zoom)))
-                                .child(name_input),
+                                .child(name_paint.tracker)
+                                .child(div().flex().flex_1().min_w_0().px(r(6.)).child(name_input))
+                                .when(!name_input_focused, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .px(r(6.))
+                                            .child(truncate(group.name.clone()).flex_1()),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1260,17 +1365,7 @@ impl SettingsSheet {
                                     window,
                                     cx,
                                 ))
-                                .child(self.small_icon_button(
-                                    gpui::ElementId::Name(format!("group-delete-{}", group.id).into()),
-                                    SmallButtonProps { title: "Delete collection", glyph: "trash-2", disabled: false, danger: true },
-                                    t,
-                                    {
-                                        let gid = gid.clone();
-                                        cx.listener(move |this, _, _, cx| this.remove_group(&gid, cx))
-                                    },
-                                    window,
-                                    cx,
-                                )),
+                                .child(delete),
                         ),
                 );
             // The picker trigger.
@@ -1291,12 +1386,11 @@ impl SettingsSheet {
             let paint = if is_open {
                 transition::hover_paint(&trigger_key, (t.fg, t.fg), (t.surface_active, t.surface_active), Timing::tw(150), window, cx)
             } else {
-                transition::hover_paint(&trigger_key, (t.fg_secondary, t.fg), (t.surface, t.surface_hover), Timing::tw(150), window, cx)
+                transition::hover_paint(&trigger_key, (t.fg_secondary, t.fg), (t.surface, t.surface_active), Timing::tw(150), window, cx)
             };
             let trigger = div()
                 .id(trigger_key)
-                .tab_index(0)
-                .tab_stop(true)
+                .track_focus(&trigger_focus.clone().tab_stop(true))
                 .when(!is_open, |d| focus::focus_ring(d, t))
                 .flex()
                 .h(r(36.))
@@ -1315,7 +1409,7 @@ impl SettingsSheet {
                     let gid = gid.clone();
                     move |this, _, window, cx| this.toggle_app_picker(&gid, window, cx)
                 }))
-                .child(icon("plus", 14., t.accent))
+                .child(icon("plus", 14., t.accent_text))
                 .child(truncate(if is_open { "Choose apps" } else { "Add apps" }).flex_1())
                 .when(!group.app_ids.is_empty(), |d| {
                     d.child(tabular_nums(
@@ -1336,6 +1430,12 @@ impl SettingsSheet {
                         this.open_group_id = None;
                         cx.notify();
                     }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" && !this.app_query.read(cx).is_composing() {
+                            cx.stop_propagation();
+                            this.close_app_picker(window, cx);
+                        }
+                    }))
                     .child(self.app_picker(group, &filtered, apps_loaded, &settings.app_groups, t, zoom, window, cx));
             }
             block = block.child(picker_block);
@@ -1344,8 +1444,9 @@ impl SettingsSheet {
                     |entry| {
                         let gid = gid.clone();
                         let app_id = entry.app_id.clone();
+                        let trigger_focus = trigger_focus.clone();
                         let key = gpui::ElementId::Name(format!("assigned-{}-{}", group.id, entry.app_id).into());
-                        let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
+                        let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_active), Timing::PRESS, window, cx);
                         let button = transition::press(div().id(key.clone()), &key, true, window, cx);
                         focus::button(button, true, t)
                             .tooltip(title_tooltip(format!("Remove {}", entry.name), t.mode))
@@ -1361,9 +1462,12 @@ impl SettingsSheet {
                             .font_weight(weight(500.))
                             .line_height(relative(1.45))
                             .text_color(hsla(paint.text))
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_app(&gid, &app_id, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&trigger_focus);
+                                this.remove_app(&gid, &app_id, cx)
+                            }))
                             .child(truncate(entry.name.clone()))
-                            .child(icon("x", 12., t.fg_quiet))
+                            .child(icon("x", 12., t.fg_tertiary))
                             .child(paint.tracker)
                     },
                 )));
@@ -1385,8 +1489,11 @@ impl SettingsSheet {
         let SmallButtonProps { title, glyph, disabled, danger } = props;
         // `.press`: color, background-color, opacity, and scale.
         let id: gpui::ElementId = id.into();
-        let (text, bg) = if danger { (t.danger, t.danger_soft) } else { (t.fg, t.surface_hover) };
-        // The hover classes have no `enabled:` guard, and `:hover` also matches a disabled button.
+        let (text, bg) = match (disabled, danger) {
+            (true, _) => (t.fg_quiet, TRANSPARENT),
+            (false, true) => (t.danger, t.danger_soft),
+            (false, false) => (t.fg, t.surface_active),
+        };
         let paint = transition::hover_paint(&id, (t.fg_quiet, text), (TRANSPARENT, bg), Timing::PRESS, window, cx);
         let opacity = transition::number(&id, "opacity", if disabled { 0.25 } else { 1.0 }, Timing::PRESS, window, cx);
         let button = transition::press(div().id(id.clone()), &id, !disabled, window, cx);
@@ -1434,11 +1541,13 @@ impl SettingsSheet {
                     let selected = assigned_ids.contains(&entry.app_id);
                     let disabled = !selected && full;
                     let (gid, app_id) = (gid.clone(), entry.app_id.clone());
-                    let icon_value = PaletteIcon::App { name: entry.name.clone(), icon: entry.icon.clone() };
+                    let icon_value = PaletteIcon::App { name: entry.name.clone().into(), icon: entry.icon.clone() };
                     // `transition-colors duration-100`.
                     let key = gpui::ElementId::Name(format!("picker-app-{}", entry.app_id).into());
                     let paint = if selected {
                         transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.accent_soft), Timing::tw(100), window, cx)
+                    } else if disabled {
+                        transition::hover_paint(&key, (t.fg_secondary, t.fg_secondary), (TRANSPARENT, TRANSPARENT), Timing::tw(100), window, cx)
                     } else {
                         transition::hover_paint(&key, (t.fg_secondary, t.fg), (TRANSPARENT, t.surface_hover), Timing::tw(100), window, cx)
                     };
@@ -1521,13 +1630,6 @@ impl SettingsSheet {
                             .min_w_0()
                             .text_size(r(11.5))
                             .line_height(relative(1.45))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "escape" && !this.app_query.read(cx).is_composing() {
-                                    cx.stop_propagation();
-                                    this.open_group_id = None;
-                                    cx.notify();
-                                }
-                            }))
                             .child(self.app_query.clone()),
                     )
                     .when(has_query, |d| {
@@ -1563,7 +1665,12 @@ impl SettingsSheet {
                             .pr(self.picker_wheel.borrow().gutter())
                             .child(div().px(r(5.)).pb(r(6.)).child(list)),
                     )
-                    .child(crate::gfx::wheel_scroll_layer(self.picker_scroll.clone(), self.picker_wheel.clone(), t.scroll)),
+                    // An absolute child without an inset would sit below the list.
+                    .child(div().absolute().inset_0().child(crate::gfx::wheel_scroll_layer(
+                        self.picker_scroll.clone(),
+                        self.picker_wheel.clone(),
+                        t.scroll,
+                    ))),
             )
             .child(
                 div()
@@ -1587,21 +1694,20 @@ impl SettingsSheet {
                         {
                         // `.press`: background-color and scale.
                         let key = gpui::ElementId::Name("app-picker-done".into());
-                        let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_hover), Timing::PRESS, window, cx);
+                        let paint = transition::hover_paint(&key, (t.fg, t.fg), (t.accent_soft, t.surface_active), Timing::PRESS, window, cx);
                         let button = transition::press(div().id(key.clone()), &key, true, window, cx);
                         focus::button(button, true, t)
+                            .flex()
+                            .items_center()
+                            .h(r(28.))
                             .rounded(r(7.))
                             .bg(hsla(paint.bg))
                             .px(r(10.))
-                            .py(r(4.))
                             .text_size(r(11.))
                             .font_weight(weight(600.))
                             .line_height(relative(1.45))
                             .text_color(hsla(paint.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_group_id = None;
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_app_picker(window, cx)))
                             .child("Done")
                             .child(paint.tracker)
                         },
@@ -1628,6 +1734,7 @@ impl Render for SettingsSheet {
         let (t, zoom) = theme(cx);
         let settings = app.settings.clone();
         let persistence_error = app.persistence_error.clone();
+        let history_empty = app.history.is_empty();
 
         // Settings sheet: 180 ms enter / 125 ms exit (exit faster than enter), 24 px travel.
         let reduced = reduced_motion();
@@ -1683,7 +1790,7 @@ impl Render for SettingsSheet {
                 value: &settings.width.to_string(),
                 options: prism_vocab::settings::WIDTHS
                     .iter()
-                    .zip(["S", "M", "L"])
+                    .zip(["Small", "Medium", "Large"])
                     .map(|(width, label)| SegmentOption { value: width.to_string().into(), label: label.into() })
                     .collect(),
                 disabled: false,
@@ -1721,15 +1828,7 @@ impl Render for SettingsSheet {
                     let _ = this.update(cx, |this, cx| this.apply_alignment(value.to_string(), cx));
                 },
             );
-            div().flex().flex_col().items_start().child(control).child(
-                div()
-                    .mt(r(6.))
-                    .max_w(r(250.))
-                    .text_size(r(11.))
-                    .line_height(relative(1.625))
-                    .text_color(hsla(t.fg_tertiary))
-                    .child("Right alignment requires the StartAllBack classic taskbar."),
-            )
+            div().child(control).child(settings_note("Right alignment requires the StartAllBack classic taskbar.", &t))
         };
         let scroll_volume = toggle("scroll-volume", ToggleProps { checked: settings.taskbar_scroll_volume, disabled: false, zoom }, &t, window, cx, {
             let app = app_entity.clone();
@@ -1739,6 +1838,16 @@ impl Render for SettingsSheet {
             let app = app_entity.clone();
             move |value, _, cx| app.update(cx, |app, cx| app.update_settings(cx, |s| s.always_on_top = value))
         });
+        let theme_detail = match settings.theme.as_str() {
+            "dark" => "Always dark",
+            "light" => "Always light",
+            _ => "Follows Windows light/dark mode",
+        };
+        let groups_detail = if settings.app_groups.len() >= APP_GROUP_LIMIT {
+            format!("All {APP_GROUP_LIMIT} collections are in use. Delete one to add another.")
+        } else {
+            "Group apps like Creative, Developer, or Games".to_owned()
+        };
         let custom_accent = settings.accent_color.as_ref().map(|_| t.accent);
         let mut accents = div().flex().items_center().gap(r(8.));
         for (index, accent) in Accent::ALL.iter().enumerate() {
@@ -1787,7 +1896,7 @@ impl Render for SettingsSheet {
         let backgrounds = backgrounds.child(self.custom_swatch(ColorTarget::Background, custom_background, &t, zoom, window, cx));
         let accent_block = self.color_block(
             ColorTarget::Accent,
-            settings_row("Accent color", Some("Colors highlights, focus, and the volume pill"), accents, &t),
+            settings_block("Accent color", Some("Colors highlights, focus, and the volume pill"), accents, &t),
             &t,
             zoom,
             window,
@@ -1795,80 +1904,91 @@ impl Render for SettingsSheet {
         );
         let background_block = self.color_block(
             ColorTarget::Background,
-            settings_row("Background", Some("Match the launcher to your desktop"), backgrounds, &t),
+            settings_block("Background", Some("Match the launcher to your desktop"), backgrounds, &t),
             &t,
             zoom,
             window,
             cx,
         );
-        // `.press` (150ms `--ease-out-soft`) for the buttons below.
-        let button_paint = |id: &'static str, text: (Rgba, Rgba), bg: (Rgba, Rgba), window: &mut Window, cx: &mut App| {
-            transition::hover_paint(&gpui::ElementId::Name(id.into()), text, bg, Timing::PRESS, window, cx)
-        };
-        let history_paint = button_paint("clear-history", (t.fg_secondary, t.fg), (t.surface, t.surface_hover), window, cx);
-        let close_paint = button_paint("close-settings", (t.fg_tertiary, t.fg_secondary), (TRANSPARENT, t.surface_hover), window, cx);
-        let reset_paint = if reset_confirming {
-            button_paint("reset-settings", (white(1.0), white(1.0)), (t.danger, t.danger), window, cx)
-        } else {
-            button_paint("reset-settings", (t.danger, white(1.0)), (t.danger_soft, t.danger), window, cx)
-        };
-        // `disabled:opacity-50` comes after `hover:opacity-90` in Tailwind's variant order.
-        let reset_opacity = if reset_busy { 0.5 } else if reset_confirming && reset_paint.hovered { 0.9 } else { 1.0 };
-        let reset_opacity = transition::number(&"reset-settings".into(), "opacity", reset_opacity, Timing::PRESS, window, cx);
-        let quit_paint = button_paint("quit-prism", (t.danger, t.danger), (t.danger_soft, t.danger_soft), window, cx);
-        let quit_opacity = transition::number(&"quit-prism".into(), "opacity", if quit_paint.hovered { 0.9 } else { 1.0 }, Timing::PRESS, window, cx);
-        // `.press:active:not(:disabled)`: the scale.
-        let pressable = |id: &'static str, enabled: bool, window: &mut Window, cx: &mut App| {
-            let key = gpui::ElementId::Name(id.into());
-            transition::press(div().id(key.clone()), &key, enabled, window, cx)
-        };
-        let history_button = pressable("clear-history", true, window, cx);
-        let close_button = pressable("close-settings", true, window, cx);
-        let reset_button = pressable("reset-settings", !reset_busy, window, cx);
-        let quit_button = pressable("quit-prism", true, window, cx);
-        // Build these two only while they are drawn: a hover state that outlives its overlay
+        // Build Retry and Cancel only while they are drawn: a hover state that outlives its overlay
         // keeps its last value, and the button would come back hovered.
-        let cancel = reset_confirming.then(|| {
-            let paint = button_paint("reset-cancel", (t.danger, t.danger), (TRANSPARENT, t.surface_hover), window, cx);
-            (pressable("reset-cancel", true, window, cx), paint)
-        });
         let retry = persistence_error.map(|error| {
             let busy = self.retry_save_busy;
-            let paint = button_paint("retry-save", (t.danger, t.danger), (t.surface, t.surface_hover), window, cx);
-            let opacity = transition::number(&"retry-save".into(), "opacity", if busy { 0.5 } else { 1.0 }, Timing::PRESS, window, cx);
-            (error, pressable("retry-save", !busy, window, cx), paint, opacity)
+            let props = SettingsButtonProps {
+                glyph: None,
+                label: if busy { "Saving..." } else { "Retry save" },
+                tone: ButtonTone::Danger,
+                disabled: busy,
+            };
+            (error, settings_button("retry-save", props, &t, cx.listener(|this, _, _, cx| this.retry_save(cx)), window, cx))
         });
+        let close_id = gpui::ElementId::Name("close-settings".into());
+        let close_paint =
+            transition::hover_paint(&close_id, (t.fg_tertiary, t.fg), (TRANSPARENT, t.surface_active), Timing::PRESS, window, cx);
+        let close_button = transition::press(div().id(close_id.clone()), &close_id, true, window, cx);
         let clear_history = {
             let app = app_entity.clone();
-            focus::button(history_button, true, &t)
-                .flex()
-                .items_center()
-                .gap(r(6.))
-                .rounded(r(10.))
-                .bg(hsla(history_paint.bg))
-                .px(r(12.))
-                .py(r(6.))
-                .text_size(r(12.))
-                .font_weight(weight(500.))
-                .line_height(relative(1.45))
-                .text_color(hsla(history_paint.text))
-                .on_click(move |_, _, cx| app.update(cx, |app, cx| app.clear_history(cx)))
-                .child(icon("history", 14., history_paint.text))
-                .child("Clear")
-                .child(history_paint.tracker)
+            let props =
+                SettingsButtonProps { glyph: Some("history"), label: "Clear", tone: ButtonTone::Neutral, disabled: history_empty };
+            let clear = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                app.update(cx, |app, cx| {
+                    app.clear_history(cx);
+                    app.show_toast("Recent items cleared", None, ToastKind::Success, cx);
+                })
+            };
+            settings_button("clear-history", props, &t, clear, window, cx)
         };
+        let quit = {
+            let props = SettingsButtonProps { glyph: Some("log-out"), label: "Quit", tone: ButtonTone::Neutral, disabled: false };
+            settings_button("quit-prism", props, &t, move |_, _, cx| app_entity.update(cx, |app, cx| app.quit(cx)), window, cx)
+        };
+        let reset = {
+            let props = SettingsButtonProps {
+                glyph: (!reset_confirming).then_some("rotate-ccw"),
+                label: if reset_confirming { "Reset now" } else { "Reset" },
+                tone: if reset_confirming { ButtonTone::DangerSolid } else { ButtonTone::Danger },
+                disabled: reset_busy,
+            };
+            let button = settings_button("reset-settings", props, &t, cx.listener(|this, _, _, cx| this.confirm_reset(cx)), window, cx);
+            let cancel = (reset_confirming && !reset_busy).then(|| {
+                let props = SettingsButtonProps { glyph: None, label: "Cancel", tone: ButtonTone::Neutral, disabled: false };
+                let cancel = cx.listener(|this, _, _, cx| {
+                    this.reset_confirming = false;
+                    cx.notify();
+                });
+                settings_button("reset-cancel", props, &t, cancel, window, cx)
+            });
+            div().flex().gap(r(6.)).children(cancel).child(button)
+        };
+        let reset_detail =
+            if reset_confirming { "This cannot be undone." } else { "Restore appearance, behavior, pins, and collections." };
         let keybind = self.keybind_picker(&settings, &t, window, cx);
         let zoom_control = self.view_zoom_control(&settings, &t, window, cx);
         let quick = self.quick_access_picker(&settings, &t, window, cx);
         let groups = self.app_groups_picker(&settings, &t, zoom, window, cx);
-        let version = self.version.clone();
+        let version_label = if self.version.is_empty() { "Version unknown".to_owned() } else { format!("Version {}", self.version) };
 
         let panel = div()
             .id("settings-panel")
             .track_focus(&self.focus)
+            // Enter and Space press the focused delete button again; every other key cancels.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if !matches!(key, "enter" | "space") && this.delete_confirming.take().is_some() {
+                    cx.notify();
+                    if key == "escape" {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
+                    if this.reset_confirming && !this.reset_busy {
+                        this.reset_confirming = false;
+                        cx.notify();
+                        return;
+                    }
                     this.app.update(cx, |app, cx| app.set_open_settings(false, cx));
                     return;
                 }
@@ -1936,6 +2056,9 @@ impl Render for SettingsSheet {
                     )
                     .child(
                         focus::button_with(close_button, &self.close_focus, true, &t)
+                            .tooltip(title_tooltip("Close", t.mode))
+                            // The X, not its hover box, sits on the column's right edge.
+                            .mr(r(-8.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1947,39 +2070,22 @@ impl Render for SettingsSheet {
                             .child(close_paint.tracker),
                     ),
             )
-            .when_some(retry, |d, (error, retry_button, retry_paint, retry_opacity)| {
-                let busy = self.retry_save_busy;
+            .when_some(retry, |d, (error, retry_button)| {
                 d.child(
                     div()
                         .mx(r(20.))
-                        .mb(r(12.))
+                        .my(r(12.))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(r(12.))
+                        .flex_col()
+                        .flex_none()
+                        .items_start()
+                        .gap(r(10.))
                         .rounded(r(10.))
                         .bg(hsla(t.danger_soft))
-                        .px(r(12.))
-                        .py(r(10.))
+                        .p(r(12.))
                         .text_color(hsla(t.danger))
-                        .child(div().min_w_0().text_size(r(11.5)).line_height(relative(1.625)).child(error))
-                        .child(
-                            focus::button(retry_button, true, &t)
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .min_h(r(44.))
-                                .rounded(r(8.))
-                                .bg(hsla(retry_paint.bg))
-                                .px(r(12.))
-                                .text_size(r(11.5))
-                                .font_weight(weight(600.))
-                                .line_height(relative(1.45))
-                                .opacity(retry_opacity)
-                                .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.retry_save(cx))))
-                                .child(if busy { "Saving..." } else { "Retry save" })
-                                .child(retry_paint.tracker),
-                        ),
+                        .child(div().w_full().text_size(r(11.5)).line_height(relative(1.5)).child(error))
+                        .child(retry_button),
                 )
             })
             .child(
@@ -1997,17 +2103,16 @@ impl Render for SettingsSheet {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .pr(self.wheel.borrow().gutter())
                     .line_height(px(crate::gfx::SCROLL_LINE_PX))
                     .child(div().line_height(relative(1.45)).px(r(20.)).pb(r(24.))
                     .child(section_title("Appearance", true, &t))
-                    .child(settings_row("Theme", Some("Follows Windows light/dark mode"), appearance, &t))
+                    .child(settings_block("Theme", Some(theme_detail), appearance, &t))
                     .child(accent_block)
                     .child(background_block)
-                    .child(settings_row("Window width", None, width, &t))
-                    .child(settings_row("View zoom", Some("Ctrl + Up/Down or Ctrl + wheel"), zoom_control, &t))
+                    .child(settings_block("Window width", None, width, &t))
+                    .child(settings_block("View zoom", Some("Ctrl + Up/Down or Ctrl + wheel"), zoom_control, &t))
                     .child(section_title("Taskbar", false, &t))
-                    .child(settings_row("Alignment", None, alignment, &t))
+                    .child(settings_block("Alignment", None, alignment, &t))
                     .child(settings_row(
                         "Scroll volume",
                         Some("Scroll over an app to change its volume, over the empty taskbar or tray for master"),
@@ -2016,142 +2121,16 @@ impl Render for SettingsSheet {
                     ))
                     .child(self.taskbar.clone())
                     .child(section_title("Behavior", false, &t))
-                    .child(settings_row("Global shortcut", Some("Open Prism from anywhere"), keybind, &t))
+                    .child(settings_block("Global shortcut", Some("Open Prism from anywhere"), keybind, &t))
                     .child(settings_row("Keep on top", Some("Prism floats above other windows"), keep_on_top, &t))
-                    .child(settings_row("Quick Access", Some("Choose up to 6 pinned folders"), quick, &t))
-                    .child(settings_row("App collections", Some("Group apps like Creative, Developer, or Games"), groups, &t))
+                    .child(settings_block("Quick Access", Some("Choose up to 6 pinned folders"), quick, &t))
+                    .child(settings_block("App collections", Some(&groups_detail), groups, &t))
                     .child(settings_row("Recent items", Some("Items are kept in order of use"), clear_history, &t))
                     .child(section_title("About", false, &t))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .py(r(12.))
-                            .child(
-                                div()
-                                    .child(
-                                        div()
-                                            .text_size(r(13.))
-                                            .font_weight(weight(500.))
-                                            .line_height(relative(1.45))
-                                            .text_color(hsla(t.fg))
-                                            .child("Prism"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(r(2.))
-                                            .text_size(r(11.5))
-                                            .line_height(relative(1.45))
-                                            .text_color(hsla(t.fg_tertiary))
-                                            .child(if version.is_empty() { "Version".to_owned() } else { format!("Version {version}") }),
-                                    ),
-                            )
-                            .child(
-                                focus::button(quit_button, true, &t)
-                                    .flex()
-                                    .items_center()
-                                    .gap(r(6.))
-                                    .min_h(r(44.))
-                                    .rounded(r(10.))
-                                    .bg(hsla(t.danger_soft))
-                                    .px(r(12.))
-                                    .text_size(r(12.))
-                                    .font_weight(weight(500.))
-                                    .line_height(relative(1.45))
-                                    .text_color(hsla(t.danger))
-                                    .opacity(quit_opacity)
-                                    .on_click(move |_, _, cx| app_entity.update(cx, |app, cx| app.quit(cx)))
-                                    .child(icon("log-out", 14., t.danger))
-                                    .child("Quit")
-                                    .child(quit_paint.tracker),
-                            ),
-                    )
+                    .child(settings_row("Prism", Some(&version_label), quit, &t))
                     .child(section_title("Reset", false, &t))
-                    .child(
-                        div()
-                            .py(r(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(r(12.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_size(r(13.))
-                                                    .font_weight(weight(500.))
-                                                    .line_height(relative(1.45))
-                                                    .text_color(hsla(t.fg))
-                                                    .child("Reset all settings"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .mt(r(2.))
-                                                    .text_size(r(11.5))
-                                                    .line_height(relative(1.625))
-                                                    .text_color(hsla(t.fg_tertiary))
-                                                    .child("Restore appearance, behavior, pins, and collections."),
-                                            ),
-                                    )
-                                    .child(
-                                        focus::button(reset_button, true, &t)
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap(r(6.))
-                                            .rounded(r(9.))
-                                            .px(r(12.))
-                                            .py(r(8.))
-                                            .text_size(r(12.))
-                                            .font_weight(weight(600.))
-                                            .line_height(relative(1.45))
-                                            .bg(hsla(reset_paint.bg))
-                                            .text_color(hsla(reset_paint.text))
-                                            .opacity(reset_opacity)
-                                            .when(!reset_busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.confirm_reset(cx))))
-                                            .child(icon("rotate-ccw", 14., reset_paint.text))
-                                            .child(if reset_confirming { "Reset now" } else { "Reset" })
-                                            .child(reset_paint.tracker),
-                                    ),
-                            )
-                            .when_some(cancel, |d, (cancel_button, cancel_paint)| {
-                                d.child(
-                                    div()
-                                        .mt(r(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(r(8.))
-                                        .rounded(r(8.))
-                                        .bg(hsla(t.danger_soft))
-                                        .px(r(10.))
-                                        .py(r(8.))
-                                        .text_size(r(11.))
-                                        .line_height(relative(1.45))
-                                        .text_color(hsla(t.danger))
-                                        .child("This cannot be undone.")
-                                        .child(
-                                            focus::button(cancel_button, true, &t)
-                                                .flex_none()
-                                                .rounded(r(6.))
-                                                .px(r(8.))
-                                                .py(r(4.))
-                                                .font_weight(weight(600.))
-                                                .bg(hsla(cancel_paint.bg))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.reset_confirming = false;
-                                                    cx.notify();
-                                                }))
-                                                .child("Cancel")
-                                                .child(cancel_paint.tracker),
-                                        ),
-                                )
-                            }),
-                    )),
+                    // The height of the two-line detail: the shorter question must not move the page.
+                    .child(settings_row("Reset all settings", Some(reset_detail), reset, &t).min_h(r(78.)))),
                     )
                     .child(crate::gfx::wheel_scroll_layer(self.scroll.clone(), self.wheel.clone(), t.scroll)),
             );

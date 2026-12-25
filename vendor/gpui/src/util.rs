@@ -100,16 +100,25 @@ pub fn post_inc<T: Copy + From<u8> + std::ops::AddAssign>(value: &mut T) -> T {
     prev
 }
 
-/// Runs `f` and logs its duration when trace logging is enabled.
+/// Runs `f` and prints its duration when `ZED_MEASUREMENTS` is set, as `gpui_util` does.
+/// `oploop/bench/uiframes.py` counts these lines.
 #[inline]
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
-    if log::log_enabled!(log::Level::Trace) {
-        let start = std::time::Instant::now();
-        let result = f();
-        log::trace!("{label}: {:?}", start.elapsed());
-        result
-    } else {
-        f()
+    let start = std::time::Instant::now();
+    let result = f();
+    measured(label, start);
+    result
+}
+
+/// The zero of the times that a bench compares between lines.
+pub static MEASURING_SINCE: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Prints the time since `start` when `ZED_MEASUREMENTS` is set.
+pub fn measured(label: &str, start: std::time::Instant) {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("ZED_MEASUREMENTS").is_some_and(|v| v == "1" || v == "true"));
+    if *ENABLED {
+        eprintln!("{label}: {:?}", start.elapsed());
     }
 }
 
@@ -139,12 +148,39 @@ pub mod arc_cow {
     use super::*;
 
     /// Borrowed or `Arc`-owned value.
-    #[derive(Eq, PartialEq, PartialOrd, Ord, Hash)]
     pub enum ArcCow<'a, T: ?Sized + 'a> {
         /// Borrowed reference.
         Borrowed(&'a T),
         /// Reference-counted owned value.
         Owned(Arc<T>),
+    }
+
+    // PRISM PATCH 68: these compare the value, as upstream does, and not whether
+    // it is borrowed or owned. `SharedString` is `Borrow<str>`, so a map needs it.
+    impl<T: ?Sized + PartialEq> PartialEq for ArcCow<'_, T> {
+        fn eq(&self, other: &Self) -> bool {
+            **self == **other
+        }
+    }
+
+    impl<T: ?Sized + Eq> Eq for ArcCow<'_, T> {}
+
+    impl<T: ?Sized + PartialOrd> PartialOrd for ArcCow<'_, T> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            (**self).partial_cmp(&**other)
+        }
+    }
+
+    impl<T: ?Sized + Ord> Ord for ArcCow<'_, T> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            (**self).cmp(&**other)
+        }
+    }
+
+    impl<T: ?Sized + std::hash::Hash> std::hash::Hash for ArcCow<'_, T> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            (**self).hash(state)
+        }
     }
 
     impl<T: ?Sized> Clone for ArcCow<'_, T> {

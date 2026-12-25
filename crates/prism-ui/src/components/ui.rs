@@ -9,6 +9,7 @@ use gpui::{
 use crate::gfx::{Tween, data_url_image, icon, r, zoomed};
 use crate::transition::{self, Timing};
 use crate::lib::emoji::{hue_for_name, name_to_monogram};
+use crate::lib::icon_images::icon_image;
 use crate::lib::types::PaletteIcon;
 use crate::theme::{Theme, hsla, motion, shadow, shadow_tile, white};
 
@@ -25,6 +26,23 @@ pub fn shadow_sm() -> Vec<BoxShadow> {
 /// A single line of text that truncates with an ellipsis.
 pub fn truncate(text: impl Into<SharedString>) -> gpui::Div {
     div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.into())
+}
+
+/// Measures one line of text at the current rem size, in CSS px.
+pub fn text_width(text: &str, size_px: f32, font_weight: f32, window: &mut Window) -> f32 {
+    let font_size = r(size_px).to_pixels(window.rem_size());
+    let mut style = window.text_style();
+    style.font_weight = weight(font_weight);
+    let run = TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().layout_line(text, font_size, &[run], None);
+    f32::from(line.width) * 16.0 / f32::from(window.rem_size())
 }
 
 /* ---------------- Native tooltip ---------------- */
@@ -82,32 +100,96 @@ impl gpui::Render for TitleTooltip {
 
 /* ---------------- Settings row ---------------- */
 
+fn settings_label(title: &str, detail: Option<&str>, t: &Theme) -> gpui::Div {
+    div()
+        .min_w_0()
+        .child(div().text_size(r(13.)).font_weight(weight(500.)).text_color(hsla(t.fg)).child(title.to_owned()))
+        .when_some(detail, |d, detail| {
+            d.child(div().mt(r(2.)).text_size(r(11.5)).text_color(hsla(t.fg_tertiary)).child(detail.to_owned()))
+        })
+}
+
+/// A setting with one toggle or one button: the control sits at the right of the label.
 pub fn settings_row(title: &str, detail: Option<&str>, control: impl IntoElement, t: &Theme) -> gpui::Div {
     div()
         .flex()
-        .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap_x(r(24.))
-        .gap_y(r(8.))
+        .gap(r(16.))
         .py(r(12.))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex_basis(r(160.))
-                .child(div().text_size(r(13.)).font_weight(weight(500.)).text_color(hsla(t.fg)).child(title.to_owned()))
-                .when_some(detail, |d, detail| {
-                    d.child(
-                        div()
-                            .mt(r(2.))
-                            .text_size(r(11.5))
-                            .text_color(hsla(t.fg_tertiary))
-                            .child(detail.to_owned()),
-                    )
-                }),
-        )
-        .child(div().min_w_0().max_w_full().flex_shrink_0().child(control))
+        .child(settings_label(title, detail, t).flex_1())
+        .child(div().flex_none().child(control))
+}
+
+/// A setting with several options: the control sits under the label, over the full column width.
+pub fn settings_block(title: &str, detail: Option<&str>, control: impl IntoElement, t: &Theme) -> gpui::Div {
+    // Block layout: a wrapped detail in a flex column shrinks a `w_full` control.
+    div().w_full().py(r(12.)).child(settings_label(title, detail, t)).child(div().w_full().mt(r(8.)).child(control))
+}
+
+/// A remark under a control.
+pub fn settings_note(text: &'static str, t: &Theme) -> gpui::Div {
+    div().mt(r(8.)).text_size(r(11.)).line_height(relative(1.5)).text_color(hsla(t.fg_tertiary)).child(text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonTone {
+    Neutral,
+    /// A destructive action at rest: red text on a red tint.
+    Danger,
+    /// A destructive action that waits for its second press.
+    DangerSolid,
+}
+
+/// Text on a `danger` fill. The dark theme's danger is a light tone, where white is about 2:1.
+pub fn danger_fg(t: &Theme) -> Rgba {
+    if t.is_light() { white(1.0) } else { crate::theme::oklch(0.2, 0.03, 20.0, 1.0) }
+}
+
+pub struct SettingsButtonProps {
+    pub glyph: Option<&'static str>,
+    pub label: &'static str,
+    pub tone: ButtonTone,
+    pub disabled: bool,
+}
+
+/// A 32px settings action (Clear, Quit, Reset, Retry).
+pub fn settings_button(
+    id: &'static str,
+    props: SettingsButtonProps,
+    t: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let SettingsButtonProps { glyph, label, tone, disabled } = props;
+    let id = ElementId::Name(id.into());
+    let (text, bg) = match tone {
+        ButtonTone::Neutral => ((t.fg_secondary, t.fg), (t.surface, t.surface_active)),
+        ButtonTone::Danger => ((t.danger, danger_fg(t)), (t.danger_soft, t.danger)),
+        ButtonTone::DangerSolid => ((danger_fg(t), danger_fg(t)), (t.danger, t.danger)),
+    };
+    let (text, bg) = if disabled { ((text.0, text.0), (bg.0, bg.0)) } else { (text, bg) };
+    let paint = transition::hover_paint(&id, text, bg, Timing::PRESS, window, cx);
+    let opacity = transition::number(&id, "opacity", if disabled { 0.45 } else { 1.0 }, Timing::PRESS, window, cx);
+    let button = transition::press(div().id(id.clone()), &id, !disabled, window, cx);
+    crate::components::focus::button(button, !disabled, t)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(r(6.))
+        .h(r(32.))
+        .rounded(r(9.))
+        .px(r(12.))
+        .text_size(r(12.))
+        .font_weight(weight(if tone == ButtonTone::Neutral { 500. } else { 600. }))
+        .line_height(relative(1.45))
+        .bg(hsla(paint.bg))
+        .text_color(hsla(paint.text))
+        .opacity(opacity)
+        .when(!disabled, |d| d.on_click(on_click))
+        .when_some(glyph, |d, glyph| d.child(icon(glyph, 14., paint.text)))
+        .child(label)
+        .child(paint.tracker)
 }
 
 /* ---------------- Kbd ---------------- */
@@ -175,16 +257,14 @@ pub fn row_icon(icon_value: &PaletteIcon, size: f32, t: &Theme, zoom: f32, windo
             }
             frame.into_any_element()
         }
-        PaletteIcon::App { name, icon: src } => match src.as_deref().and_then(|src| data_url_image(src, window, cx)) {
+        PaletteIcon::App { name, icon } => match icon.as_ref().and_then(|icon| icon_image(icon, window, cx)) {
             Some(image) => div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(r(radius))
-                .bg(hsla(t.surface))
                 .size(r(size))
-                .child(img(image).size(r((size - 8.).max(16.))).object_fit(ObjectFit::Contain))
+                .child(img(image).size(r((size * 0.875).max(16.))).object_fit(ObjectFit::Contain))
                 .into_any_element(),
             None => monogram(name, size, radius, t, zoom),
         },
@@ -246,11 +326,11 @@ pub fn lucide_file(display_name: &str) -> String {
 
 pub fn section_label(label: &str, t: &Theme) -> gpui::Div {
     div()
-        .text_size(r(10.5))
+        .text_size(r(12.))
         .font_weight(weight(600.))
         .line_height(relative(1.45))
-        .text_color(hsla(t.fg_quiet))
-        .child(label.to_uppercase())
+        .text_color(hsla(t.fg_tertiary))
+        .child(label.to_owned())
 }
 
 /* ---------------- Toggle ---------------- */
@@ -275,21 +355,20 @@ pub fn toggle(
     // The knob: `transition-transform duration-150 ease-out-soft`. The track: `transition-colors duration-200`.
     let progress = transition::number(&id, "knob", if checked { 1.0 } else { 0.0 }, Timing { ms: 150, ease: motion::ease_out_soft }, window, cx);
     let background = transition::color(&id, "track", if checked { t.accent } else { t.track }, Timing::tw(200), window, cx);
+    let opacity = transition::number(&id, "opacity", if disabled { 0.45 } else { 1.0 }, Timing::tw(150), window, cx);
     let on_change = std::rc::Rc::new(on_change);
     let key_change = on_change.clone();
-    let track = div()
-        .id(id.clone())
-        // A `<button role="switch">`: focusable, Enter and Space toggle it.
-        .when(!disabled, |d| {
-            crate::components::focus::button(d, true, t).on_click(move |_, window, cx| key_change(!checked, window, cx))
-        })
+    // A `<button role="switch">`: focusable, Enter and Space toggle it. A disabled one keeps
+    // the focus it has, so a short busy state does not drop it.
+    crate::components::focus::button(div().id(id.clone()), !disabled, t)
+        .when(!disabled, |d| d.on_click(move |_, window, cx| key_change(!checked, window, cx)))
         .relative()
         .flex_none()
         .h(r(24.))
         .w(r(40.))
         .rounded_full()
         .bg(hsla(background))
-        .when(disabled, |d| d.opacity(0.45))
+        .opacity(opacity)
         .child(
             div()
                 .absolute()
@@ -316,30 +395,11 @@ pub fn toggle(
                         on_change(!checked, window, cx)
                     })
                 }),
-        );
-    // The switch is an inline-block on the row's text baseline (14px Segoe UI,
-    // line-height 1.45): its line box adds the 5.3px font descent below it.
-    div().flex_none().h(r(24. + 5.296875)).child(track).into_any_element()
+        )
+        .into_any_element()
 }
 
 /* ---------------- Segmented ---------------- */
-
-/// Measures one line of text at the current rem size.
-pub fn text_width(text: &str, size_px: f32, font_weight: f32, window: &mut Window) -> f32 {
-    let font_size = r(size_px).to_pixels(window.rem_size());
-    let mut style = window.text_style();
-    style.font_weight = weight(font_weight);
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window.text_system().layout_line(text, font_size, &[run], None);
-    f32::from(line.width) * 16.0 / f32::from(window.rem_size())
-}
 
 pub struct SegmentOption {
     pub value: SharedString,
@@ -353,6 +413,7 @@ pub struct SegmentedProps<'a> {
     pub zoom: f32,
 }
 
+/// A segmented control over the full width of its container, with equal segments.
 pub fn segmented(
     id: impl Into<ElementId>,
     props: SegmentedProps<'_>,
@@ -364,18 +425,16 @@ pub fn segmented(
     let SegmentedProps { value, options, disabled, zoom } = props;
     let id: ElementId = id.into();
     let active_index = options.iter().position(|o| o.value.as_ref() == value).unwrap_or(0);
-    // `inline-grid` with equal `1fr` columns: every segment is as wide as the widest.
-    let segment = options
-        .iter()
-        .map(|o| text_width(&o.label, 12., 500., window) + 24.)
-        .fold(32.0f32, f32::max);
     let pill = window.use_keyed_state(ElementId::Name(format!("{id}-pill").into()), cx, |_, _| {
         Tween::at(active_index as f32)
     });
     if pill.read(cx).target() != active_index as f32 {
         pill.update(cx, |p, _| p.set(active_index as f32, crate::gfx::motion_ms(200), motion::ease_out_soft));
     }
+    let share = 1.0 / options.len().max(1) as f32;
     let position = pill.read(cx).animate(window);
+    // A busy state is often shorter than this fade: the control must not blink.
+    let dim = transition::number(&id, "disabled", if disabled { 1.0 } else { 0.0 }, Timing::tw(150), window, cx);
     let on_change = std::rc::Rc::new(on_change);
     // Roving focus: the active option is the tab stop; arrows, Home and End
     // select and focus a neighbor (`selectWithKeyboard`).
@@ -403,24 +462,23 @@ pub fn segmented(
             })
         })
         .relative()
-        .flex()
-        .flex_none()
+        .w_full()
         .rounded(r(10.))
         .bg(hsla(t.surface))
         .p(r(3.))
-        .when(disabled, |d| d.opacity(0.45))
+        .opacity(1.0 - 0.55 * dim)
         .child(inset_top_highlight(white(0.04), 10.))
-        .child(
+        .child(div().relative().flex().w_full().child(
             div()
                 .absolute()
-                .top(r(3.))
-                .bottom(r(3.))
-                .left(r(3. + segment * position))
-                .w(r(segment))
+                .top_0()
+                .bottom_0()
+                .left(relative(share * position))
+                .w(relative(share))
                 .rounded(r(7.))
-                .bg(hsla(if disabled { crate::theme::fade(t.seg_active, 35.0) } else { t.seg_active }))
-                .when(!disabled, |d| d.shadow(zoomed(vec![shadow(0., 1., 3., 0., t.shade(0.25))], zoom)))
-                .child(inset_top_highlight(white(if disabled { 0.03 } else { 0.08 }), 7.)),
+                .bg(hsla(crate::theme::fade(t.seg_active, 100.0 - 65.0 * dim)))
+                .shadow(zoomed(vec![shadow(0., 1., 3., 0., t.shade(0.25 * (1.0 - dim)))], zoom))
+                .child(inset_top_highlight(white(0.08 - 0.05 * dim), 7.)),
         )
         .children(options.into_iter().enumerate().map(|(index, option)| {
             let active = index == active_index;
@@ -439,16 +497,16 @@ pub fn segmented(
             };
             // `transition-colors duration-150`.
             let text = transition::color(&segment_id, "text", text, Timing::tw(150), window, cx);
-            div()
-                .id(segment_id)
-                .when(!disabled, |d| crate::components::focus::button_with(d, &handles[index], active, t))
+            // Disabled segments keep their handles: a short busy state does not drop the focus.
+            crate::components::focus::button_with(div().id(segment_id), &handles[index], active && !disabled, t)
                 .relative()
                 .flex()
+                .flex_1()
+                .min_w_0()
+                .h(r(28.))
+                .items_center()
                 .justify_center()
-                .w(r(segment))
                 .rounded(r(7.))
-                .px(r(12.))
-                .py(r(5.))
                 .text_size(r(12.))
                 .font_weight(weight(500.))
                 .line_height(relative(1.45))
@@ -456,7 +514,7 @@ pub fn segmented(
                 .when(!disabled, |d| d.on_click(move |_, window, cx| on_change(value.clone(), window, cx)))
                 .child(option.label)
                 .child(hover)
-        }))
+        })))
         .into_any_element()
 }
 

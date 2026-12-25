@@ -2,7 +2,6 @@
 //! item's image, and the icon of an Apps folder entry.
 
 use std::ffi::c_void;
-use std::io::Cursor;
 
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, SIZE};
@@ -13,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IShellFolder, IShellItem, IShellItemImageFactory, SIIGBF_ICONONLY};
 
+use crate::pixels::Bitmap;
 use crate::win32::{wide, wide_trim};
 
 /// Extracts an icon for a filesystem path (exe, ico, .lnk or .url) via
@@ -122,7 +122,7 @@ unsafe fn extract_legacy_apps_folder_icon(
 }
 
 /// Converts an HICON to PNG bytes: GetIconInfo gives the color bitmap,
-/// which bitmap_to_png renders (BGRA -> RGBA with alpha handling).
+/// which bitmap_to_png renders (with alpha handling).
 unsafe fn hicon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Gdi::HGDIOBJ;
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
@@ -147,7 +147,7 @@ unsafe fn hicon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> 
     png
 }
 
-/// Converts an HBITMAP to PNG bytes (BGRA -> RGBA via GetDIBits, with
+/// Converts an HBITMAP to PNG bytes (BGRA from GetDIBits, with
 /// premultiplied-alpha and no-alpha handling). Always consumes the bitmap.
 unsafe fn bitmap_to_png(bitmap: HBITMAP) -> Option<Vec<u8>> {
     let bitmap_handle = HGDIOBJ(bitmap.0);
@@ -199,24 +199,19 @@ unsafe fn bitmap_to_png(bitmap: HBITMAP) -> Option<Vec<u8>> {
     // GetDIBits yields BGRA; shell bitmaps arrive with premultiplied alpha.
     let has_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     if !has_alpha {
-        // GetDIBits writes BGRA. No alpha channel: swap to RGBA and force opaque.
+        // No alpha channel: force opaque.
         for px in pixels.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
             px[3] = 255;
         }
     } else {
         for px in pixels.as_chunks_mut::<4>().0 {
-            let (b, g, r, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
-            let scale = |c: u32| ((c * 255) / a.max(1)).min(255) as u8;
-            px[0] = scale(r);
-            px[1] = scale(g);
-            px[2] = scale(b);
+            let alpha = u32::from(px[3]).max(1);
+            for channel in &mut px[..3] {
+                *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
+            }
         }
     }
-    let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
-    let mut out = Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Bitmap::new(width as u32, height as u32, pixels)?.to_png()
 }
 
 pub(crate) fn png_data_url(bytes: &[u8]) -> String {

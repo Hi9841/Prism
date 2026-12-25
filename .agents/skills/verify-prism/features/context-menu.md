@@ -9,6 +9,8 @@ as administrator for scripts and executables). Escape or a click away closes it.
 - `menu-keys`: Shift+F10 or the Menu key opens the menu for the selected row, with Open focused.
 - `menu-close`: Escape closes the menu and keeps the query and the results.
 - `menu-admin`: Down then Enter on an app runs Run as administrator.
+- `menu-shortcuts`: Ctrl+Shift+Enter (administrator), Ctrl+Enter (location), Ctrl+Shift+C (path) and Alt+Enter
+  (Properties) work on the selected row, and the menu shows them.
 - `menu-items`: the items depend on the row type (app vs. `.pdf` file).
 
 ## How to get to it (user POV)
@@ -22,6 +24,8 @@ Preconditions: `doctor: ready`; fixture `base`.
 - **File menu by keys.** Run `run context-menu-keys --forbid open_path`. `menu-open.png` shows the
   menu next to `report.pdf` with Open, Open location, Copy as path, Properties. `menu-closed.png`
   shows the results without the menu.
+- **Shortcuts.** Run `run menu-shortcuts --expect open_path_location --expect 'plugin:clipboard-manager|write_text'
+  --expect show_path_properties --forbid open_path`.
 - **Run as administrator.** Run `run context-menu-admin --expect 'launch_app_as_admin:id=c:\windows\system32\notepad.exe|'
   --forbid launch_app`. `menu-app.png` shows the six app items; `menu-app-down.png` shows Run as
   administrator highlighted. The calls show `is_pinned_to_taskbar` (to label the pin item) before

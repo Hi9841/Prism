@@ -1,5 +1,8 @@
 //! Visible top-level windows for Phase 1 (EnumWindows). Kept in-process.
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Threading::{
@@ -12,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, SW_RESTORE,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+
+use super::score::{MatchClass, Query, WORD_MATCH};
 
 const SKIP_CLASSES: &[&str] = &[
     "Shell_TrayWnd",
@@ -30,6 +35,22 @@ pub struct OpenWindow {
     pub process_name: String,
 }
 
+/// How long the keys of one word share a list: it takes 0.1 ms and more for
+/// each open window, and the user who types opens none.
+const LIST_FRESH: Duration = Duration::from_secs(1);
+
+/// The open windows, at most `LIST_FRESH` old.
+pub fn recent() -> Arc<Vec<OpenWindow>> {
+    static LAST: Mutex<Option<(Instant, Arc<Vec<OpenWindow>>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, windows)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIST_FRESH) {
+        return windows.clone();
+    }
+    let windows = Arc::new(list());
+    *last = Some((Instant::now(), windows.clone()));
+    windows
+}
+
 pub fn list() -> Vec<OpenWindow> {
     let mut windows = Vec::new();
     unsafe {
@@ -41,33 +62,30 @@ pub fn list() -> Vec<OpenWindow> {
     windows
 }
 
-pub fn search(
-    query: &super::score::Query,
-    windows: &[OpenWindow],
+pub fn search<'a>(
+    query: &Query,
+    windows: &'a [OpenWindow],
     limit: usize,
-) -> Vec<(OpenWindow, i32)> {
-    let mut ranked: Vec<(OpenWindow, i32)> = windows
-        .iter()
-        .filter_map(|window| {
-            let title_score = query.score(&window.title);
-            let process_score = query
-                .score(&window.process_name)
-                .map(|score| (score - 40).max(0));
-            match (title_score, process_score) {
-                (Some(title), Some(process)) => Some(title.max(process)),
-                (Some(title), None) => Some(title),
-                (None, Some(process)) if process > 0 => Some(process),
-                _ => None,
-            }
-            .map(|score| (window.clone(), score))
-        })
-        .collect();
+) -> Vec<(&'a OpenWindow, i32)> {
+    let mut ranked: Vec<(&OpenWindow, i32)> =
+        windows.iter().filter_map(|window| Some((window, window_score(query, window)?))).collect();
     ranked.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| a.0.title.to_lowercase().cmp(&b.0.title.to_lowercase()))
     });
     ranked.truncate(limit);
     ranked
+}
+
+/// A window is the whole answer when the query names its app: the program, or
+/// the last part of the title ("mod.rs - prism - Visual Studio Code"). The rest
+/// of a title is free text, so only literal word starts count there, as in a
+/// keyword.
+fn window_score(query: &Query, window: &OpenWindow) -> Option<i32> {
+    let program = window.process_name.rsplit_once('.').map_or(window.process_name.as_str(), |(stem, _)| stem);
+    let app = window.title.rsplit(" - ").next().unwrap_or_default();
+    let named = |text: &str| query.score(text).filter(|score| MatchClass::of(*score) >= MatchClass::Start);
+    named(program).max(named(app)).max(query.keyword_score(&window.title).map(|score| score.max(WORD_MATCH)))
 }
 
 pub fn focus(hwnd_value: i64) -> Result<(), String> {

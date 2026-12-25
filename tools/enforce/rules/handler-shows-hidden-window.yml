@@ -1,0 +1,19 @@
+language: rust
+files: ["vendor/gpui/src/platform/windows/events.rs"]
+message: >-
+  Show a window from a message handler only inside `if IsWindowVisible(...)`. The palette is hidden most of the time: when
+  a monitor was unplugged, the display-change handler brought it up, empty.
+rule:
+  pattern: ShowWindow($WINDOW, $COMMAND)
+  not:
+    inside:
+      kind: if_expression
+      stopBy: end
+      has:
+        field: condition
+        regex: IsWindowVisible
+bad:
+  - "fn f(handle: HWND) { unsafe { let _ = ShowWindow(handle, SW_SHOWNORMAL); }; }"
+  - "fn f(handle: HWND) { if gone { unsafe { let _ = ShowWindow(handle, SW_RESTORE); } } }"
+good:
+  - "fn f(handle: HWND) { if unsafe { IsWindowVisible(handle) }.as_bool() { unsafe { let _ = ShowWindow(handle, SW_SHOWNORMAL); }; } }"

@@ -43,7 +43,8 @@ pub fn render_toast_stack(app: &Entity<AppState>, t: &Theme, zoom: f32, window: 
         .absolute()
         .left_0()
         .right_0()
-        .bottom(r(16.))
+        // Above the 44 px footer: a toast must not cover its hints and buttons.
+        .bottom(r(56.))
         // `max-w-[calc(100%-2rem)]` per toast.
         .px(r(16.))
         .flex()
@@ -81,8 +82,8 @@ pub fn render_toast_stack(app: &Entity<AppState>, t: &Theme, zoom: f32, window: 
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(r(44.))
-                    .rounded(r(10.))
+                    .size(r(32.))
+                    .rounded(r(8.))
                     .bg(hsla(dismiss.bg))
                     .on_click(move |_, _, cx| app.update(cx, |app, cx| app.dismiss_toast(id, cx)))
                     .child(icon("x", 14., dismiss.text))
@@ -106,7 +107,7 @@ pub fn render_toast_stack(app: &Entity<AppState>, t: &Theme, zoom: f32, window: 
                 .bg(hsla(Rgba { a: 1.0, ..t.toast }))
                 .py(r(6.))
                 .pl(r(12.))
-                .pr(r(if is_error { 4. } else { 16. }))
+                .pr(r(if is_error { 6. } else { 16. }))
                 .shadow(zoomed(shadow_raised(t), zoom))
                 .child(crate::components::ui::inset_top_highlight(white(0.05), 13.))
                 .child(
@@ -135,13 +136,15 @@ pub fn render_toast_stack(app: &Entity<AppState>, t: &Theme, zoom: f32, window: 
                         .when_some(toast.detail.clone(), |d, detail| {
                             d.child(
                                 gpui::div()
-                                    .ml(r(6.))
+                                    // A long path wraps inside the toast.
+                                    .min_w_0()
                                     .font_weight(weight(400.))
                                     .text_color(hsla(t.fg_tertiary))
                                     .child(detail),
                             )
                             .flex()
                             .flex_wrap()
+                            .gap_x(r(6.))
                         }),
                 )
                 .children(dismiss_button);

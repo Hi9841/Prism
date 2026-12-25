@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod palette_search_input;
 pub mod phase1;
 pub mod result_context_menu;

@@ -4,6 +4,7 @@ use gpui::{AnyElement, App, Entity, KeyDownEvent, ParentElement, Styled, Window,
 
 use crate::components::text_input::{InputStyle, TextInput};
 use crate::components::ui::{IconButtonProps, icon_button, kbd, weight};
+use crate::features::palette::result_context_menu::MenuChoice;
 use crate::gfx::{icon, r, zoomed};
 use crate::theme::{Theme, fade, hsla, shadow};
 
@@ -12,11 +13,16 @@ pub enum SearchKey {
     Move(i32),
     RunSelected,
     OpenSelectedMenu,
+    /// A context menu item's own shortcut.
+    Shortcut(MenuChoice),
     Dismiss,
     /// Ctrl+K: close the palette (`prism:close`).
     Close,
     ClearQuery,
 }
+
+/// The rows that Page Up and Page Down move by (a screen of the default window has ten).
+const PAGE_ROWS: i32 = 8;
 
 /// Maps a key press to a palette command (PaletteSearchInput.tsx:35-82).
 pub fn search_key(event: &KeyDownEvent, composing: bool) -> Option<SearchKey> {
@@ -25,12 +31,19 @@ pub fn search_key(event: &KeyDownEvent, composing: bool) -> Option<SearchKey> {
     }
     let k = &event.keystroke;
     let ctrl = k.modifiers.control;
+    if let Some(choice) = MenuChoice::for_keystroke(k) {
+        return (!event.is_held).then_some(SearchKey::Shortcut(choice));
+    }
     if k.key == "menu" || (k.key == "f10" && k.modifiers.shift) {
         return Some(SearchKey::OpenSelectedMenu);
     }
     Some(match k.key.as_str() {
         "down" => SearchKey::Move(1),
         "up" => SearchKey::Move(-1),
+        "pagedown" => SearchKey::Move(PAGE_ROWS),
+        "pageup" => SearchKey::Move(-PAGE_ROWS),
+        // A held Enter repeats: it must not run twice, or confirm a restart.
+        "enter" if event.is_held => return None,
         "enter" => SearchKey::RunSelected,
         "escape" => SearchKey::Dismiss,
         // `event.key` is "K" / "W" with Shift held, so the original ignores Ctrl+Shift+K/W.
@@ -49,6 +62,8 @@ pub struct SearchInputProps<'a> {
     pub input: &'a Entity<TextInput>,
     pub shortcut: String,
     pub settings_open: bool,
+    /// Text in the field: the clear button takes the place of the shortcut.
+    pub has_text: bool,
 }
 
 use super::{FRAME_INSET, RESULT_ICON_SIZE, RESULT_LABEL_GAP};
@@ -63,6 +78,7 @@ pub fn render_search_input(
     zoom: f32,
     window: &mut Window,
     cx: &mut App,
+    on_clear: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_settings: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let focused = props.input.read(cx).shows_focus(window);
@@ -74,7 +90,7 @@ pub fn render_search_input(
             .relative()
             .flex()
             .items_center()
-            .gap(r(10.))
+            .gap(r(6.))
             // Aligns the 16 px search icon center with the 32 px row icon center (x = 36 px)
             // and the search text with every row title (x = 64 px).
             .pl(r(SEARCH_ICON_INSET - 1. / zoom))
@@ -83,7 +99,7 @@ pub fn render_search_input(
             .rounded(r(14.))
             .bg(hsla(if focused { t.field_bg_focus } else { t.field_bg }))
             .border_1()
-            .border_color(hsla(if focused { fade(t.accent, 52.0) } else { t.field_line }))
+            .border_color(hsla(if focused { fade(t.accent, 46.0) } else { t.field_line }))
             .shadow(field_shadow)
             .child(crate::components::ui::inset_top_highlight(t.field_hi, 14.))
             // The focus tint (`.search-field:has(input:focus) > svg`) never applies in the
@@ -106,7 +122,19 @@ pub fn render_search_input(
                             .child(props.input.clone()),
                     ),
             )
-            .child(kbd(&props.shortcut, t))
+            .child(if props.has_text {
+                let clear = IconButtonProps {
+                    label: "Clear search",
+                    icon_name: "x",
+                    icon_size: 15.,
+                    active: false,
+                    disabled: false,
+                    focus: None,
+                };
+                icon_button("clear-search", clear, t, on_clear, window, cx).into_any_element()
+            } else {
+                kbd(&props.shortcut, t).into_any_element()
+            })
             .child(icon_button(
                 "settings-trigger",
                 IconButtonProps {

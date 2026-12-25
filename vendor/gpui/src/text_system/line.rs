@@ -55,6 +55,7 @@ impl ShapedLine {
             descent: layout.descent,
             runs: layout.runs.clone(),
             len,
+            bidi_clusters: layout.bidi_clusters.clone(),
         });
         self
     }
@@ -375,6 +376,8 @@ fn paint_line(
                 };
 
                 let content_mask = window.content_mask();
+                // PRISM PATCH 48: the marks of right-to-left text have a height of their own.
+                let baseline_offset = baseline_offset + point(px(0.), glyph.position.y);
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
                     if glyph.is_emoji {
                         window.paint_emoji(

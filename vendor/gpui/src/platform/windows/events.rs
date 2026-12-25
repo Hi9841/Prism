@@ -23,9 +23,8 @@ pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
 pub(crate) const WM_GPUI_CLOSE_ONE_WINDOW: u32 = WM_USER + 2;
 pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_USER + 3;
 pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
-pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
-pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+pub(crate) const WM_GPUI_FRAME: u32 = WM_USER + 7;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
@@ -38,6 +37,14 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // PRISM PATCH 46: `SetWindowPos` with `SWP_SHOWWINDOW` shows a window
+        // without `WM_SHOWWINDOW`.
+        if msg == WM_WINDOWPOSCHANGED {
+            let position = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            if position.flags.contains(SWP_SHOWWINDOW) {
+                window_shown();
+            }
+        }
         let handled = match msg {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
@@ -46,7 +53,7 @@ impl WindowsWindowInner {
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
-            WM_TIMER => self.handle_timer_msg(handle, wparam),
+            WM_TIMER => self.handle_timer_msg(wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
@@ -104,10 +111,8 @@ impl WindowsWindowInner {
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
-            WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_SHOWWINDOW => self.handle_window_visibility_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
-            WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => None,
         };
         if let Some(n) = handled {
@@ -204,7 +209,7 @@ impl WindowsWindowInner {
         let mut lock = self.state.borrow_mut();
         lock.logical_size = new_logical_size;
         if should_resize_renderer {
-            lock.renderer.resize(device_size).log_err();
+            lock.renderer.resize(device_size);
         }
         if let Some(mut callback) = lock.callbacks.resize.take() {
             drop(lock);
@@ -238,19 +243,24 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+    fn handle_timer_msg(&self, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             for runnable in self.main_receiver.drain() {
                 runnable.run();
             }
-            self.handle_paint_msg(handle)
+            self.draw_window()
         } else {
             None
         }
     }
 
+    /// PRISM PATCH 44: frames come from the vsync thread. Windows still sends one
+    /// `WM_PAINT` when it shows the window, and `BeginPaint` (`DefWindowProcW`
+    /// calls it) would make this a window that GDI paints: it stays black, and
+    /// no later `UpdateLayeredWindowIndirect` changes that.
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
-        self.draw_window(handle, false)
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        Some(0)
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
@@ -831,6 +841,9 @@ impl WindowsWindowInner {
         // Because WM_DPICHANGED, WM_MOVE, WM_SIZE will come first, window reposition and resize
         // are handled there.
         // So we only care about if monitor is disconnected.
+        // PRISM PATCH 44: and the layered window gets all of its pixels again.
+        self.state.borrow_mut().renderer.repaint_all();
+        request_frame();
         let previous_monitor = self.state.borrow().display;
         if WindowsDisplay::is_connected(previous_monitor.handle) {
             // we are fine, other display changed
@@ -839,9 +852,13 @@ impl WindowsWindowInner {
         // display disconnected
         // in this case, the OS will move our window to another monitor, and minimize it.
         // we deminimize the window and query the monitor after moving
-        unsafe {
-            let _ = ShowWindow(handle, SW_SHOWNORMAL);
-        };
+        // PRISM PATCH 44: a hidden window stays hidden (the palette came up, empty,
+        // when a monitor was unplugged).
+        if unsafe { IsWindowVisible(handle) }.as_bool() {
+            unsafe {
+                let _ = ShowWindow(handle, SW_SHOWNORMAL);
+            };
+        }
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         // all monitors disconnected
         if new_monitor.is_invalid() {
@@ -1177,30 +1194,26 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_window_visibility_changed(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+    fn handle_window_visibility_changed(&self, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == 1 {
-            self.draw_window(handle, false);
+            window_shown();
+            self.draw_window();
+        } else {
+            self.state.borrow_mut().renderer.window_hidden();
         }
         None
     }
 
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let mut lock = self.state.borrow_mut();
-        let devices = lparam.0 as *const DirectXDevices;
-        let devices = unsafe { &*devices };
-        // PRISM PATCH 34: 1 tells the vsync thread to send the devices again.
-        Some(if lock.renderer.handle_device_lost(&devices) { 0 } else { 1 })
-    }
-
-    #[inline]
-    fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+    pub(crate) fn draw_window(&self) -> Option<isize> {
         let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        frame_begins();
         request_frame(RequestFrameOptions {
-            require_presentation: false,
-            force_render,
+            // An unchanged scene costs the renderer only the comparison, and it
+            // shows again what Windows did not take the last time.
+            require_presentation: true,
+            force_render: false,
         });
         self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
         Some(0)
     }
 

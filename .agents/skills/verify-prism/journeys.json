@@ -482,7 +482,7 @@
         },
         {
           "click": [
-            604,
+            612,
             34
           ]
         },
@@ -515,8 +515,8 @@
         },
         {
           "click": [
-            355,
-            168
+            372,
+            171
           ]
         },
         {
@@ -548,8 +548,8 @@
         },
         {
           "click": [
-            481,
-            168
+            568,
+            171
           ]
         },
         {
@@ -582,7 +582,7 @@
         {
           "click": [
             397,
-            266
+            269
           ]
         },
         {
@@ -590,6 +590,261 @@
         },
         {
           "capture": "accent-changed"
+        }
+      ]
+    },
+    {
+      "name": "settings-width",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": [
+            568,
+            443
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "capture": "width-large"
+        }
+      ]
+    },
+    {
+      "name": "settings-delete-cancel",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-focus"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-ask"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-cancelled"
+        }
+      ]
+    },
+    {
+      "name": "settings-delete-collection",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "delete-ask"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "deleted"
+        },
+        {
+          "key": "escape"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "sheet-closed"
+        }
+      ]
+    },
+    {
+      "name": "settings-clear-recent",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "clear-focus"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "cleared"
+        }
+      ]
+    },
+    {
+      "name": "settings-reset",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            593,
+            44
+          ]
+        },
+        {
+          "wait": 900
+        },
+        {
+          "key": "shift-tab"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "reset-ask"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "capture": "reset-done"
         }
       ]
     },
@@ -687,7 +942,7 @@
       ]
     },
     {
-      "name": "gpu-loss-recovery",
+      "name": "focus-after-row-click",
       "fixture": "base",
       "steps": [
         {
@@ -697,13 +952,49 @@
           "wait": 600
         },
         {
-          "capture": "before-loss"
+          "type": "12*8"
         },
         {
-          "wait": 4500
+          "wait": 400
         },
         {
-          "capture": "after-recovery"
+          "click": [
+            200,
+            137
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "type": "+1"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-click"
+        }
+      ]
+    },
+    {
+      "name": "focus-after-header-click",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            320,
+            99
+          ]
+        },
+        {
+          "wait": 300
         },
         {
           "type": "note"
@@ -712,7 +1003,685 @@
           "wait": 500
         },
         {
-          "capture": "typed-after-recovery"
+          "capture": "typed-after-click"
+        }
+      ]
+    },
+    {
+      "name": "row-gap-click",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            200,
+            159
+          ]
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "restart-needs-two-presses",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "restart"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "armed"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "up"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "restart-confirmed",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "restart"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "file-row-drag",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "capture": "before-drag"
+        },
+        {
+          "down": [
+            200,
+            137
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "move": [
+            215,
+            160
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "move": [
+            240,
+            200
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "up": [
+            240,
+            200
+          ]
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "menu-shortcuts",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "key": "ctrl-enter"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "key": "alt-enter"
+        },
+        {
+          "wait": 400
+        }
+      ]
+    },
+    {
+      "name": "clear-button",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            555,
+            44
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "type": "note"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "typed-after-clear"
+        }
+      ]
+    },
+    {
+      "name": "page-keys",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "key": "pagedown"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "page-down"
+        },
+        {
+          "key": "pageup"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "page-up"
+        }
+      ]
+    },
+    {
+      "name": "update-check",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": [
+            489,
+            598
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "up-to-date"
+        }
+      ]
+    },
+    {
+      "name": "late-files-keep-selection",
+      "fixture": "late-files",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "hosts"
+        },
+        {
+          "wait": 350
+        },
+        {
+          "key": "down"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "before-files"
+        },
+        {
+          "wait": 1400
+        },
+        {
+          "capture": "after-files"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "file-gone-row",
+      "fixture": "base",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "ledger"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "without-the-gone-file"
+        },
+        {
+          "key": "enter"
+        },
+        {
+          "wait": 300
+        }
+      ]
+    },
+    {
+      "name": "file-old-reply",
+      "fixture": "late-files",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "ho"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "type": "sts"
+        },
+        {
+          "wait": 650
+        },
+        {
+          "capture": "after-the-old-reply"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "after-the-new-reply"
+        }
+      ]
+    },
+    {
+      "name": "key-during-slow-frames",
+      "fixture": "empty",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 900
+        },
+        {
+          "late_key": "down",
+          "after": 200
+        },
+        {
+          "wait": 600
+        },
+        {
+          "late_key": "down",
+          "after": 200
+        },
+        {
+          "modal_loop": 600
+        },
+        {
+          "wait": 200
+        },
+        {
+          "capture": "after-keys"
+        }
+      ]
+    },
+    {
+      "name": "rtl-names",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home"
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "hebrew"
+        },
+        {
+          "key": "ctrl-backspace"
+        },
+        {
+          "type": "تقرير"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "arabic"
+        }
+      ]
+    },
+    {
+      "name": "rtl-names-150",
+      "fixture": "rtl",
+      "dpi": 144,
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "capture": "home"
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "hebrew"
+        },
+        {
+          "key": "ctrl-backspace"
+        },
+        {
+          "type": "تقرير"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "arabic"
+        }
+      ]
+    },
+    {
+      "name": "rtl-field",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "report דוח (1) סופי"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "typed"
+        },
+        {
+          "key": "ctrl-shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "word-selected"
+        },
+        {
+          "key": "end"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "selected-in-hebrew"
+        },
+        {
+          "key": "home"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "key": "shift-right"
+        },
+        {
+          "wait": 150
+        },
+        {
+          "capture": "selected-both-ways"
+        },
+        {
+          "key": "ctrl-a"
+        },
+        {
+          "key": "backspace"
+        },
+        {
+          "type": "שלום"
+        },
+        {
+          "key": "right"
+        },
+        {
+          "type": "ב"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "typed-one-letter-in"
+        },
+        {
+          "click": [
+            90,
+            45
+          ]
+        },
+        {
+          "wait": 100
+        },
+        {
+          "type": "1"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "capture": "typed-at-click"
+        }
+      ]
+    },
+    {
+      "name": "rtl-toast",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "דוח"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "down"
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "capture": "copied"
+        }
+      ]
+    },
+    {
+      "name": "toast-long-path",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "quarterly"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "key": "ctrl-shift-c"
+        },
+        {
+          "wait": 500
+        },
+        {
+          "capture": "copied"
+        }
+      ]
+    },
+    {
+      "name": "thai-marks",
+      "fixture": "rtl",
+      "steps": [
+        {
+          "open": true
+        },
+        {
+          "wait": 600
+        },
+        {
+          "type": "thai"
+        },
+        {
+          "wait": 700
+        },
+        {
+          "capture": "rows"
         }
       ]
     }

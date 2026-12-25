@@ -1,221 +1,90 @@
-//! Zero-copy memory-mapped snapshot file (`file-index.bin`, format v6).
-//!
-//! Layout (all numbers little-endian; every section payload starts on an
-//! 8-byte boundary so `u16` and `u32` arrays map directly from the file with
-//! zero heap copy):
+//! The file of a file index: the arrays of each volume, mapped as they are
+//! (format v7). All numbers are little-endian.
 //!
 //! ```text
-//! header (16 bytes): magic ("PRISMIDX") | version (u32 = 6) | reserved (u32 = 0)
-//! section: volume count (u32, <= 256)
-//! per volume, 16 aligned sections:
-//!   meta,
-//!   len_offsets ([u32; 257]),
-//!   names_text, names_ends, names_masks, names_heads,
-//!   variants_text, variants_ends, variants_lower,
-//!   parent, display, flags, seq, next,
-//!   record_keys (sorted ascending), record_vals
-//! section: trailer ("PRISM-END")
+//! header (40 bytes): magic "PRISMIDX" | version (u32 = 7) | 0 (u32) | id (u64)
+//!                    | table offset (u64) | table length (u32) | table crc32 (u32)
+//! sections: the arrays, each one at a multiple of 8
+//! table: volume count (u32), then per volume: its meta data, counts, widths and
+//!        small tables, then offset (u64), length (u64) and crc32 (u32) of each section
 //! ```
 //!
-//! Each section starts at an 8-byte aligned offset:
-//! `length (u64)` | `payload ([u8; length])` | `crc32 (u32)` | `zero pad (0..7 bytes)`.
+//! A load checks the header, the table and the length of every section: a few
+//! KB. The payload is checked later, in the background (`verify_file`), so all
+//! reads of it stay in bounds whatever it holds.
 //!
-//! Saves stream directly to a unique temp file through a 1 MiB `BufWriter`,
-//! sync to disk, and atomically replace `path` so saving never allocates a full
-//! copy of the index in RAM.
+//! `v6` reads the format of Prism 1.1.0. Older files are built again.
 
 #[cfg(not(target_endian = "little"))]
-compile_error!("file-index snapshot v6 requires a little-endian target");
+compile_error!("the file index needs a little-endian target");
 
-use std::cmp::Ordering;
+mod v6;
+
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use crc32fast::Hasher as Crc;
 use memmap2::Mmap;
 
 use super::store::{
-    Base, Buf, Segment, TextBuf, VolumeBackend, VolumeMeta, LEN_BUCKETS, NONE, VARIANT_TAG,
+    Base, Buf, ExactNames, NamePool, Packed, RankBits, RecordMap, Small, Symbols, VolumeBackend, VolumeMeta,
+    LEN_BUCKETS, MAX_KINDS, SYMBOL_BYTES,
 };
 
 const MAGIC: &[u8; 8] = b"PRISMIDX";
-const VERSION: u32 = 6;
-const HEADER_LEN: usize = 16;
-const TRAILER: &[u8] = b"PRISM-END";
+const VERSION: u32 = 7;
+const HEADER_BYTES: usize = 40;
 const MAX_VOLUMES: u32 = 256;
-/// Elements converted per write batch.
-const CHUNK: usize = 1 << 14;
-/// Streaming file buffer size (1 MiB).
-const WRITE_BUF_BYTES: usize = 1 << 20;
+const WRITE_BUFFER_BYTES: usize = 1 << 18;
+const READ_BUFFER_BYTES: usize = 1 << 18;
 
-fn pad_for(offset: u64) -> usize {
-    ((8 - (offset % 8)) % 8) as usize
+/// The arrays of a base, in file order.
+fn sections(base: &Base) -> [&[u8]; 18] {
+    [
+        base.names.blocks.as_bytes(),
+        base.names.data.as_bytes(),
+        base.names.long_lens.as_bytes(),
+        base.filter.as_bytes(),
+        base.exact.cased.words.as_bytes(),
+        base.exact.capitals.as_bytes(),
+        base.exact.odd_names.as_bytes(),
+        base.exact.odd_offsets.as_bytes(),
+        base.exact.odd_data.as_bytes(),
+        base.starts.words.as_bytes(),
+        base.first_entries.as_bytes(),
+        base.parents.bytes.as_bytes(),
+        base.kinds.bytes.as_bytes(),
+        base.seqs.packed.bytes.as_bytes(),
+        base.seqs.large_at.as_bytes(),
+        base.seqs.large.as_bytes(),
+        base.records.pages.as_bytes(),
+        base.records.entries.bytes.as_bytes(),
+    ]
 }
 
-struct StreamOut {
-    writer: BufWriter<File>,
-    pos: u64,
-    scratch: Vec<u8>,
+/// The arrays of a mapped base still have the checksums of the file.
+pub(super) fn is_intact(base: &Base) -> bool {
+    base.crcs.is_empty() || sections(base).iter().zip(&base.crcs).all(|(section, &crc)| crc32fast::hash(section) == crc)
 }
 
-impl StreamOut {
-    fn create(path: &Path) -> Result<Self, String> {
-        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(folder).map_err(|e| format!("create snapshot folder: {e}"))?;
-        }
-        let file = File::create(path).map_err(|e| format!("create snapshot file: {e}"))?;
-        Ok(Self {
-            writer: BufWriter::with_capacity(WRITE_BUF_BYTES, file),
-            pos: 0,
-            scratch: Vec::with_capacity(CHUNK * 4),
-        })
-    }
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
 
-    fn raw(&mut self, data: &[u8]) -> Result<(), String> {
-        self.writer
-            .write_all(data)
-            .map_err(|e| format!("write snapshot: {e}"))?;
-        self.pos += data.len() as u64;
-        Ok(())
-    }
-
-    fn section(
-        &mut self,
-        length: u64,
-        fill: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        debug_assert_eq!(self.pos % 8, 0);
-        self.raw(&length.to_le_bytes())?;
-        let mut crc = Crc::new();
-        let mut written = 0u64;
-        {
-            let writer = &mut self.writer;
-            let pos = &mut self.pos;
-            let mut put = |data: &[u8]| -> Result<(), String> {
-                crc.update(data);
-                written += data.len() as u64;
-                writer
-                    .write_all(data)
-                    .map_err(|e| format!("write snapshot: {e}"))?;
-                *pos += data.len() as u64;
-                Ok(())
-            };
-            fill(&mut put)?;
-        }
-        if written != length {
-            return Err("a section has the wrong length".into());
-        }
-        self.raw(&crc.finalize().to_le_bytes())?;
-        let pad = pad_for(self.pos);
-        if pad > 0 {
-            static ZEROS: [u8; 7] = [0; 7];
-            self.raw(&ZEROS[..pad])?;
-        }
-        Ok(())
-    }
-
-    fn bytes_section(&mut self, data: &[u8]) -> Result<(), String> {
-        self.section(data.len() as u64, |put| put(data))
-    }
-
-    fn two_bytes_section(&mut self, a: &[u8], b: &[u8]) -> Result<(), String> {
-        self.section((a.len() + b.len()) as u64, |put| {
-            put(a)?;
-            if !b.is_empty() {
-                put(b)?;
-            }
-            Ok(())
-        })
-    }
-
-    fn u32_iter_section(
-        &mut self,
-        count: usize,
-        mut iter: impl Iterator<Item = u32>,
-    ) -> Result<(), String> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.section(count as u64 * 4, |put| {
-            let mut remaining = count;
-            while remaining > 0 {
-                let take = remaining.min(CHUNK);
-                scratch.clear();
-                for _ in 0..take {
-                    let value = iter.next().ok_or_else(|| "short u32 iterator".to_string())?;
-                    scratch.extend_from_slice(&value.to_le_bytes());
-                }
-                put(&scratch)?;
-                remaining -= take;
-            }
-            Ok(())
-        });
-        self.scratch = scratch;
-        result
-    }
-
-    fn u16_iter_section(
-        &mut self,
-        count: usize,
-        mut iter: impl Iterator<Item = u16>,
-    ) -> Result<(), String> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.section(count as u64 * 2, |put| {
-            let mut remaining = count;
-            while remaining > 0 {
-                let take = remaining.min(CHUNK);
-                scratch.clear();
-                for _ in 0..take {
-                    let value = iter.next().ok_or_else(|| "short u16 iterator".to_string())?;
-                    scratch.extend_from_slice(&value.to_le_bytes());
-                }
-                put(&scratch)?;
-                remaining -= take;
-            }
-            Ok(())
-        });
-        self.scratch = scratch;
-        result
-    }
-
-    fn u32_slice_section(&mut self, data: &[u32]) -> Result<(), String> {
-        // SAFETY: little-endian target verified at compile time; &[u32] reinterpreted as bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
-        };
-        self.bytes_section(bytes)
-    }
-
-    fn u16_slice_section(&mut self, data: &[u16]) -> Result<(), String> {
-        // SAFETY: little-endian target verified at compile time; &[u16] reinterpreted as bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
-        };
-        self.bytes_section(bytes)
-    }
-
-    fn finish(mut self) -> Result<u64, String> {
-        self.writer
-            .flush()
-            .map_err(|e| format!("flush snapshot: {e}"))?;
-        let file = self
-            .writer
-            .into_inner()
-            .map_err(|e| format!("flush snapshot: {e}"))?;
-        file.sync_all().map_err(|e| format!("sync snapshot: {e}"))?;
-        Ok(self.pos)
-    }
+fn put_u32(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&(value as u32).to_le_bytes());
 }
 
 fn put_text(out: &mut Vec<u8>, text: &str) {
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    put_u32(out, text.len());
     out.extend_from_slice(text.as_bytes());
 }
 
-fn meta_bytes(meta: &VolumeMeta) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_text(&mut out, &meta.volume_id);
-    put_text(&mut out, &meta.mount_path);
+fn put_meta(out: &mut Vec<u8>, meta: &VolumeMeta) {
+    put_text(out, &meta.volume_id);
+    put_text(out, &meta.mount_path);
     out.extend_from_slice(&meta.root_record.to_le_bytes());
     out.push(match meta.backend {
         VolumeBackend::Journal => 0,
@@ -224,513 +93,301 @@ fn meta_bytes(meta: &VolumeMeta) -> Vec<u8> {
     out.extend_from_slice(&meta.journal_id.to_le_bytes());
     out.extend_from_slice(&meta.next_usn.to_le_bytes());
     out.extend_from_slice(&meta.exclusions.to_le_bytes());
-    out
 }
 
-/// Streams `segments` directly to `path` and syncs it to disk. Returns the
-/// file size in bytes.
-pub(super) fn write_stream(path: &Path, segments: &[&Segment]) -> Result<u64, String> {
-    let mut out = StreamOut::create(path)?;
-    out.raw(MAGIC)?;
-    out.raw(&VERSION.to_le_bytes())?;
-    out.raw(&0u32.to_le_bytes())?;
-    out.bytes_section(&(segments.len() as u32).to_le_bytes())?;
-    for segment in segments {
-        write_segment(&mut out, segment)?;
+fn put_counts(out: &mut Vec<u8>, base: &Base) {
+    for number in [
+        base.names.count,
+        base.names.trained_on as usize,
+        base.parents.len(),
+        base.parents.width() as usize,
+        base.kinds.width() as usize,
+        base.seqs.packed.width() as usize,
+        base.records.entries.len(),
+        base.records.entries.width() as usize,
+        base.flags.len(),
+    ] {
+        put_u32(out, number);
     }
-    out.bytes_section(TRAILER)?;
-    out.finish()
+    out.extend(base.flags.iter().flat_map(|flags| flags.to_le_bytes()));
+    out.extend(base.names.len_offsets.iter().flat_map(|first| first.to_le_bytes()));
+    out.extend(base.exact.cased_before.iter().flat_map(|count| count.to_le_bytes()));
+    out.extend(base.names.symbols.to_bytes());
 }
 
-fn write_segment(out: &mut StreamOut, segment: &Segment) -> Result<(), String> {
-    out.bytes_section(&meta_bytes(&segment.meta))?;
-    if segment.delta_is_empty() {
-        let base = segment.base_ref();
-        out.u32_slice_section(&base.len_offsets)?;
-        out.bytes_section(base.names_text.as_bytes())?;
-        out.u32_slice_section(base.names_ends.as_slice())?;
-        out.u32_slice_section(base.names_masks.as_slice())?;
-        out.u32_slice_section(base.names_heads.as_slice())?;
-        out.bytes_section(base.variants_text.as_bytes())?;
-        out.u32_slice_section(base.variants_ends.as_slice())?;
-        out.u32_slice_section(base.variants_lower.as_slice())?;
-        out.u32_slice_section(base.parent.as_slice())?;
-        out.u32_slice_section(base.display.as_slice())?;
-        out.u16_slice_section(base.flags.as_slice())?;
-        out.u16_slice_section(base.seq.as_slice())?;
-        out.u32_slice_section(base.next.as_slice())?;
-        out.u32_slice_section(base.record_keys.as_slice())?;
-        out.u32_slice_section(base.record_vals.as_slice())?;
-        return Ok(());
+/// Writes the volumes to a new file at `path` and flushes it to the disk.
+/// Returns its length.
+pub(super) fn write(path: &Path, id: u64, volumes: &[(&VolumeMeta, &Base)]) -> Result<u64, String> {
+    let failed = |error: std::io::Error| format!("write the snapshot: {error}");
+    let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create(path).map_err(failed)?);
+    out.write_all(&[0; HEADER_BYTES]).map_err(failed)?;
+    let mut position = HEADER_BYTES as u64;
+    let mut table = Vec::new();
+    put_u32(&mut table, volumes.len());
+    for (meta, base) in volumes {
+        put_meta(&mut table, meta);
+        put_counts(&mut table, base);
+        for section in sections(base) {
+            table.extend_from_slice(&position.to_le_bytes());
+            table.extend_from_slice(&(section.len() as u64).to_le_bytes());
+            table.extend_from_slice(&crc32fast::hash(section).to_le_bytes());
+            let pad = section.len().next_multiple_of(8) - section.len();
+            out.write_all(section).map_err(failed)?;
+            out.write_all(&[0; 8][..pad]).map_err(failed)?;
+            position += (section.len() + pad) as u64;
+        }
     }
+    out.write_all(&table).map_err(failed)?;
 
-    let base = segment.base_ref();
-    let delta = segment.delta_ref();
-    let base_names = base.names_ends.len();
-    let delta_names = delta.names_ends.len();
-    let name_count = segment.name_count();
-    let variant_count = segment.variant_count();
-    let entry_count = segment.entries();
-
-    if delta_names == 0 {
-        // No new lowercase names were added in delta: base ordering and
-        // `len_offsets` stay exact; stream directly without remapping.
-        out.u32_slice_section(&base.len_offsets)?;
-        out.bytes_section(base.names_text.as_bytes())?;
-        out.u32_slice_section(base.names_ends.as_slice())?;
-        out.u32_slice_section(base.names_masks.as_slice())?;
-        out.u32_iter_section(base_names, (0..base_names).map(|n| segment.name_head(n)))?;
-
-        out.two_bytes_section(base.variants_text.as_bytes(), delta.variants_text.as_bytes())?;
-        let base_var_bytes = base.variants_text.len() as u32;
-        out.u32_iter_section(
-            variant_count,
-            base.variants_ends
-                .as_slice()
-                .iter()
-                .copied()
-                .chain(delta.variants_ends.iter().map(|&end| base_var_bytes + end)),
-        )?;
-        out.u32_iter_section(
-            variant_count,
-            base.variants_lower
-                .as_slice()
-                .iter()
-                .copied()
-                .chain(delta.variants_lower.iter().copied()),
-        )?;
-
-        out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.parent_of(e)))?;
-        out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.display_of(e)))?;
-        out.u16_iter_section(entry_count, (0..entry_count).map(|e| segment.flags_of(e)))?;
-        out.u16_iter_section(entry_count, (0..entry_count).map(|e| segment.seq_of(e)))?;
-        out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.next_of(e)))?;
-    } else {
-        // Linear 2-way merge of sorted `base` names and newly added `delta`
-        // names so the saved v6 snapshot preserves the `(len, lex)` invariant.
-        let mut delta_order: Vec<u32> = (0..delta_names as u32).collect();
-        delta_order.sort_unstable_by(|&a, &b| {
-            let sa = delta.name_str(a as usize);
-            let sb = delta.name_str(b as usize);
-            sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb))
-        });
-
-        let mut order: Vec<u32> = Vec::with_capacity(name_count);
-        let mut old_to_new: Vec<u32> = vec![0; name_count];
-        let mut counts = [0u32; LEN_BUCKETS];
-        let mut total_text_bytes = 0u64;
-        let (mut bi, mut di) = (0usize, 0usize);
-        while bi < base_names && di < delta_names {
-            let b_str = base.name_str(bi);
-            let d_local = delta_order[di] as usize;
-            let d_str = delta.name_str(d_local);
-            let take_base = match b_str.len().cmp(&d_str.len()).then_with(|| b_str.cmp(d_str)) {
-                Ordering::Less | Ordering::Equal => true,
-                Ordering::Greater => false,
-            };
-            let (old_id, len) = if take_base {
-                bi += 1;
-                ((bi - 1) as u32, b_str.len())
-            } else {
-                di += 1;
-                ((base_names + d_local) as u32, d_str.len())
-            };
-            let new_id = order.len() as u32;
-            order.push(old_id);
-            old_to_new[old_id as usize] = new_id;
-            counts[len.min(256)] += 1;
-            total_text_bytes += len as u64;
-        }
-        while bi < base_names {
-            let len = base.name_len(bi);
-            let old_id = bi as u32;
-            let new_id = order.len() as u32;
-            order.push(old_id);
-            old_to_new[old_id as usize] = new_id;
-            counts[len.min(256)] += 1;
-            total_text_bytes += len as u64;
-            bi += 1;
-        }
-        while di < delta_names {
-            let d_local = delta_order[di] as usize;
-            let len = delta.name_len(d_local);
-            let old_id = (base_names + d_local) as u32;
-            let new_id = order.len() as u32;
-            order.push(old_id);
-            old_to_new[old_id as usize] = new_id;
-            counts[len.min(256)] += 1;
-            total_text_bytes += len as u64;
-            di += 1;
-        }
-
-        let mut len_offsets = [0u32; LEN_BUCKETS];
-        let mut acc = 0u32;
-        for l in 0..LEN_BUCKETS {
-            len_offsets[l] = acc;
-            acc += counts[l];
-        }
-        out.u32_slice_section(&len_offsets)?;
-
-        out.section(total_text_bytes, |put| {
-            let mut batch = Vec::with_capacity(CHUNK * 4);
-            for &old_id in &order {
-                let bytes = segment.name_str(old_id as usize).as_bytes();
-                if batch.len() + bytes.len() > CHUNK * 4 && !batch.is_empty() {
-                    put(&batch)?;
-                    batch.clear();
-                }
-                batch.extend_from_slice(bytes);
-            }
-            if !batch.is_empty() {
-                put(&batch)?;
-            }
-            Ok(())
-        })?;
-
-        let mut running_end = 0u32;
-        out.u32_iter_section(
-            name_count,
-            order.iter().map(|&old_id| {
-                running_end += segment.name_str(old_id as usize).len() as u32;
-                running_end
-            }),
-        )?;
-        out.u32_iter_section(
-            name_count,
-            order.iter().map(|&old_id| segment.name_mask(old_id as usize)),
-        )?;
-        out.u32_iter_section(
-            name_count,
-            order.iter().map(|&old_id| segment.name_head(old_id as usize)),
-        )?;
-
-        out.two_bytes_section(base.variants_text.as_bytes(), delta.variants_text.as_bytes())?;
-        let base_var_bytes = base.variants_text.len() as u32;
-        out.u32_iter_section(
-            variant_count,
-            base.variants_ends
-                .as_slice()
-                .iter()
-                .copied()
-                .chain(delta.variants_ends.iter().map(|&end| base_var_bytes + end)),
-        )?;
-        out.u32_iter_section(
-            variant_count,
-            base.variants_lower
-                .as_slice()
-                .iter()
-                .copied()
-                .chain(delta.variants_lower.iter().copied())
-                .map(|old_lower| old_to_new.get(old_lower as usize).copied().unwrap_or(0)),
-        )?;
-
-        out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.parent_of(e)))?;
-        out.u32_iter_section(
-            entry_count,
-            (0..entry_count).map(|e| {
-                let d = segment.display_of(e);
-                if d != NONE && d & VARIANT_TAG == 0 {
-                    old_to_new.get(d as usize).copied().unwrap_or(d)
-                } else {
-                    d
-                }
-            }),
-        )?;
-        out.u16_iter_section(entry_count, (0..entry_count).map(|e| segment.flags_of(e)))?;
-        out.u16_iter_section(entry_count, (0..entry_count).map(|e| segment.seq_of(e)))?;
-        out.u32_iter_section(entry_count, (0..entry_count).map(|e| segment.next_of(e)))?;
-    }
-
-    let (keys, vals) = segment.merged_records();
-    out.u32_slice_section(&keys)?;
-    out.u32_slice_section(&vals)?;
-    Ok(())
+    let mut header = Vec::with_capacity(HEADER_BYTES);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&VERSION.to_le_bytes());
+    header.extend_from_slice(&[0; 4]);
+    header.extend_from_slice(&id.to_le_bytes());
+    header.extend_from_slice(&position.to_le_bytes());
+    put_u32(&mut header, table.len());
+    header.extend_from_slice(&crc32fast::hash(&table).to_le_bytes());
+    out.seek(SeekFrom::Start(0)).map_err(failed)?;
+    out.write_all(&header).map_err(failed)?;
+    out.into_inner().map_err(|error| failed(error.into_error()))?.sync_all().map_err(failed)?;
+    Ok(position + table.len() as u64)
 }
 
-/// Writes one raw `Base` + `VolumeMeta` atomically to `path` (corruption tests).
-#[cfg(test)]
-pub(super) fn write_base(path: &Path, meta: &VolumeMeta, base: &Base) -> Result<u64, String> {
-    let mut out = StreamOut::create(path)?;
-    out.raw(MAGIC)?;
-    out.raw(&VERSION.to_le_bytes())?;
-    out.raw(&0u32.to_le_bytes())?;
-    out.bytes_section(&1u32.to_le_bytes())?;
-    out.bytes_section(&meta_bytes(meta))?;
-    out.u32_slice_section(&base.len_offsets)?;
-    out.bytes_section(base.names_text.as_bytes())?;
-    out.u32_slice_section(base.names_ends.as_slice())?;
-    out.u32_slice_section(base.names_masks.as_slice())?;
-    out.u32_slice_section(base.names_heads.as_slice())?;
-    out.bytes_section(base.variants_text.as_bytes())?;
-    out.u32_slice_section(base.variants_ends.as_slice())?;
-    out.u32_slice_section(base.variants_lower.as_slice())?;
-    out.u32_slice_section(base.parent.as_slice())?;
-    out.u32_slice_section(base.display.as_slice())?;
-    out.u16_slice_section(base.flags.as_slice())?;
-    out.u16_slice_section(base.seq.as_slice())?;
-    out.u32_slice_section(base.next.as_slice())?;
-    out.u32_slice_section(base.record_keys.as_slice())?;
-    out.u32_slice_section(base.record_vals.as_slice())?;
-    out.bytes_section(TRAILER)?;
-    out.finish()
-}
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadMode {
-    /// Full CRC32 + UTF-8 + structural verification.
-    Verify,
-    /// Header, volume count, metadata, `len_offsets`, section bounds/alignment,
-    /// and trailer only (zero payload page faults; checked UTF-8 on every read).
-    Fast,
-}
-
-struct MmapIn {
-    mmap: Arc<Mmap>,
-    pos: usize,
-    mode: ReadMode,
-}
-
-impl MmapIn {
-    fn open(path: &Path, mode: ReadMode) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        if len < HEADER_LEN as u64 {
-            return Err("the file is truncated".into());
-        }
-        // SAFETY: Prism-owned snapshot file replaced atomically via unique temp file.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap snapshot: {e}"))?;
-        Ok(Self {
-            mmap: Arc::new(mmap),
-            pos: 0,
-            mode,
-        })
-    }
-
-    fn take(&mut self, count: usize) -> Result<&[u8], String> {
-        let end = self.pos.checked_add(count).ok_or("the file is truncated")?;
-        if end > self.mmap.len() {
-            return Err("the file is truncated".into());
-        }
-        let slice = &self.mmap[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    /// Reads the next aligned section header, verifies CRC32 and zero padding
-    /// in `ReadMode::Verify`, and advances past payload, checksum, and pad.
-    fn next_section(&mut self) -> Result<(usize, usize), String> {
-        if !self.pos.is_multiple_of(8) {
-            return Err("unaligned section".into());
-        }
-        let len_bytes = self.take(8)?;
-        let length_u64 = u64::from_le_bytes(len_bytes.try_into().unwrap());
-        let length =
-            usize::try_from(length_u64).map_err(|_| "a section is longer than the file")?;
-        let payload_offset = self.pos;
-        let crc_pos = payload_offset
-            .checked_add(length)
-            .ok_or("a section is longer than the file")?;
-        let payload_end = crc_pos
-            .checked_add(4)
-            .ok_or("a section is longer than the file")?;
-        if payload_end > self.mmap.len() {
-            return Err("a section is longer than the file".into());
-        }
-        self.pos = payload_end;
-        let verify = self.mode == ReadMode::Verify;
-        let pad = pad_for(self.pos as u64);
-        if pad > 0 {
-            let pad_bytes = self.take(pad)?;
-            if verify && pad_bytes.iter().any(|&b| b != 0) {
-                return Err("corrupt section padding".into());
-            }
-        }
-        if verify {
-            let payload = &self.mmap[payload_offset..crc_pos];
-            let stored = u32::from_le_bytes(self.mmap[crc_pos..payload_end].try_into().unwrap());
-            let mut crc = Crc::new();
-            crc.update(payload);
-            if crc.finalize() != stored {
-                return Err("a checksum does not match".into());
-            }
-        }
-        Ok((payload_offset, length))
-    }
-
-    fn bytes_slice(&mut self) -> Result<&[u8], String> {
-        let (offset, len) = self.next_section()?;
-        Ok(&self.mmap[offset..offset + len])
-    }
-
-    fn len_offsets(&mut self) -> Result<[u32; LEN_BUCKETS], String> {
-        let slice = self.bytes_slice()?;
-        if slice.len() != LEN_BUCKETS * 4 {
-            return Err("the length offset table has a wrong length".into());
-        }
-        let mut out = [0u32; LEN_BUCKETS];
-        let (chunks, _) = slice.as_chunks::<4>();
-        for (dst, &chunk) in out.iter_mut().zip(chunks) {
-            *dst = u32::from_le_bytes(chunk);
-        }
-        Ok(out)
-    }
-
-    fn text_buf(&mut self) -> Result<TextBuf, String> {
-        let (offset, len) = self.next_section()?;
-        let buf = Buf::<u8>::mapped(Arc::clone(&self.mmap), offset, len)?;
-        let text = TextBuf::from_buf(buf);
-        if self.mode == ReadMode::Verify {
-            text.validate_utf8()?;
-        }
-        Ok(text)
-    }
-
-    fn u32_buf(&mut self) -> Result<Buf<u32>, String> {
-        let (offset, len) = self.next_section()?;
-        if !len.is_multiple_of(4) {
-            return Err("a number section has a wrong length".into());
-        }
-        Buf::<u32>::mapped(Arc::clone(&self.mmap), offset, len / 4)
-    }
-
-    fn u16_buf(&mut self) -> Result<Buf<u16>, String> {
-        let (offset, len) = self.next_section()?;
-        if !len.is_multiple_of(2) {
-            return Err("a number section has a wrong length".into());
-        }
-        Buf::<u16>::mapped(Arc::clone(&self.mmap), offset, len / 2)
-    }
-}
-
-/// A cursor over the bytes of a meta section.
+/// A cursor over bytes that were checked with their crc32.
 struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
-        if count > self.0.len() {
-            return Err("the volume header is short".into());
-        }
-        let (head, tail) = self.0.split_at(count);
+        let (head, tail) = self.0.split_at_checked(count).ok_or("a table is too short")?;
         self.0 = tail;
         Ok(head)
     }
 
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?.try_into().map_err(|_| "a table is too short".to_string())
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
     fn u64(&mut self) -> Result<u64, String> {
-        let bytes = self.take(8)?;
-        Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| "short")?))
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn size(&mut self) -> Result<usize, String> {
+        Ok(self.u32()? as usize)
+    }
+
+    fn offsets(&mut self) -> Result<[u32; LEN_BUCKETS], String> {
+        let mut out = [0; LEN_BUCKETS];
+        for slot in &mut out {
+            *slot = self.u32()?;
+        }
+        Ok(out)
     }
 
     fn text(&mut self) -> Result<String, String> {
-        let length = self.take(4)?;
-        let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
-        String::from_utf8(self.take(length)?.to_vec())
-            .map_err(|_| "the volume header is not UTF-8".to_string())
+        let length = self.size()?;
+        String::from_utf8(self.take(length)?.to_vec()).map_err(|_| "a text is not UTF-8".to_string())
+    }
+
+    fn meta(&mut self) -> Result<VolumeMeta, String> {
+        Ok(VolumeMeta {
+            volume_id: self.text()?,
+            mount_path: self.text()?,
+            root_record: self.u64()?,
+            backend: match self.array()? {
+                [0] => VolumeBackend::Journal,
+                [1] => VolumeBackend::Walk,
+                _ => return Err("an unknown volume backend".into()),
+            },
+            journal_id: self.u64()?,
+            next_usn: self.u64()? as i64,
+            exclusions: self.u64()?,
+        })
     }
 }
 
-fn parse_meta(bytes: &[u8]) -> Result<VolumeMeta, String> {
-    let mut cursor = Cursor(bytes);
-    let volume_id = cursor.text()?;
-    let mount_path = cursor.text()?;
-    let root_record = cursor.u64()?;
-    let backend = match cursor.take(1)?[0] {
-        0 => VolumeBackend::Journal,
-        1 => VolumeBackend::Walk,
-        _ => return Err("an unknown volume backend".into()),
-    };
-    let journal_id = cursor.u64()?;
-    let next_usn = cursor.u64()? as i64;
-    let exclusions = cursor.u64()?;
-    if !cursor.0.is_empty() {
-        return Err("the volume header has a tail".into());
+/// A snapshot file: its id and its volumes.
+pub(super) struct Snapshot {
+    /// 0 for a converted file: no change log can belong to it.
+    pub(super) id: u64,
+    pub(super) volumes: Vec<(VolumeMeta, Base)>,
+}
+
+fn map(file: &File) -> Result<Arc<Mmap>, String> {
+    // SAFETY: Prism never changes a snapshot file after it is published: a
+    // save writes a new one.
+    let mmap = unsafe { Mmap::map(file) }.map_err(|error| format!("map the snapshot: {error}"))?;
+    Ok(Arc::new(mmap))
+}
+
+fn open(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|error| error.to_string())
+}
+
+/// The crc32 of a part of a file, read without the map: a bad sector is an
+/// error here. Through the map it ends the process.
+fn crc_of(file: &File, mut offset: u64, mut length: u64) -> Result<u32, String> {
+    let mut buffer = vec![0; READ_BUFFER_BYTES.min(length as usize)];
+    let mut crc = crc32fast::Hasher::new();
+    while length > 0 {
+        let wanted = buffer.len().min(length as usize);
+        let read = file.seek_read(&mut buffer[..wanted], offset).map_err(|error| format!("read the snapshot: {error}"))?;
+        if read == 0 {
+            return Err("the file is truncated".into());
+        }
+        crc.update(&buffer[..read]);
+        (offset, length) = (offset + read as u64, length - read as u64);
     }
-    Ok(VolumeMeta {
-        volume_id,
-        mount_path,
-        root_record,
-        backend,
-        journal_id,
-        next_usn,
-        exclusions,
-    })
+    Ok(crc.finalize())
 }
 
-/// Reads and fully verifies a memory-mapped v6 snapshot into zero-copy segments.
-pub(super) fn read(path: &Path) -> Result<Vec<Segment>, String> {
-    read_inner(path, ReadMode::Verify)
+fn version_of(mmap: &Mmap) -> Result<u32, String> {
+    let mut header = Cursor(mmap);
+    if header.take(8).ok() != Some(MAGIC) {
+        return Err("not a file index".into());
+    }
+    header.u32()
 }
 
-/// Maps a v6 snapshot without faulting payload pages or running full-file CRC;
-/// verifies header, version, volume count, metadata, `len_offsets`, section
-/// bounds/alignment, and trailer in sub-millisecond time. Call `verify_file`
-/// asynchronously to scrub the full file.
-pub(super) fn read_fast(path: &Path) -> Result<Vec<Segment>, String> {
-    read_inner(path, ReadMode::Fast)
+/// Maps a snapshot. It checks the table only (see the module text). A v6 file
+/// is checked and converted: its arrays are then private memory.
+pub(super) fn read(path: &Path) -> Result<Snapshot, String> {
+    let file = open(path)?;
+    let mmap = map(&file)?;
+    match version_of(&mmap)? {
+        VERSION => read_v7(&mmap, None),
+        6 => {
+            // The conversion reads all of it through the map.
+            crc_of(&file, 0, mmap.len() as u64)?;
+            v6::convert(&mmap)
+        }
+        _ => Err("an unknown file index version".into()),
+    }
 }
 
-/// Full background integrity scrub of `path` using a temporary `Mmap` that is
-/// unmapped immediately on return (keeping the live process working set small).
+/// Reads the whole file and checks it, with a mapping of its own.
 pub(super) fn verify_file(path: &Path) -> Result<(), String> {
-    let _segments = read_inner(path, ReadMode::Verify)?;
+    let file = open(path)?;
+    let mmap = map(&file)?;
+    if version_of(&mmap)? == 6 {
+        // `read` checked it when it converted it.
+        return Ok(());
+    }
+    for (meta, base) in read_v7(&mmap, Some(&file))?.volumes {
+        base.verify(meta.root_record)?;
+    }
     Ok(())
 }
 
-fn read_inner(path: &Path, mode: ReadMode) -> Result<Vec<Segment>, String> {
-    let mut input = MmapIn::open(path, mode)?;
-    if input.take(8)? != MAGIC {
-        return Err("not a file index".into());
+/// The sections of one volume, in file order.
+struct Sections<'a, 't> {
+    table: &'a mut Cursor<'t>,
+    mmap: &'a Arc<Mmap>,
+    /// The sections end here.
+    end: usize,
+    /// The file, to check the checksums.
+    check: Option<&'a File>,
+    crcs: Vec<u32>,
+}
+
+impl Sections<'_, '_> {
+    fn next<T: super::store::Plain>(&mut self) -> Result<Buf<T>, String> {
+        let (offset, length, crc) = (self.table.u64()?, self.table.u64()?, self.table.u32()?);
+        let offset = usize::try_from(offset).map_err(|_| "a section is outside the file")?;
+        let length = usize::try_from(length).map_err(|_| "a section is outside the file")?;
+        let end = offset.checked_add(length).filter(|&end| end <= self.end);
+        let end = end.ok_or("a section is outside the file")?;
+        if let Some(file) = self.check {
+            if crc_of(file, offset as u64, (end - offset) as u64)? != crc {
+                return Err("a checksum does not match".into());
+            }
+        }
+        self.crcs.push(crc);
+        Buf::mapped(self.mmap, offset, length)
     }
-    let version = u32::from_le_bytes(input.take(4)?.try_into().unwrap());
-    if version != VERSION {
-        return Err("an unknown file index version".into());
+}
+
+fn read_v7(mmap: &Arc<Mmap>, check: Option<&File>) -> Result<Snapshot, String> {
+    let mut header = Cursor(mmap.get(12..HEADER_BYTES).ok_or("the file is truncated")?);
+    let (reserved, id, offset) = (header.u32()?, header.u64()?, header.u64()?);
+    let (length, crc) = (header.size()?, header.u32()?);
+    let offset = usize::try_from(offset).map_err(|_| "the file is truncated")?;
+    if reserved != 0 || offset.checked_add(length) != Some(mmap.len()) {
+        return Err("the file is truncated".into());
     }
-    let reserved = u32::from_le_bytes(input.take(4)?.try_into().unwrap());
-    if reserved != 0 {
-        return Err("invalid file index header".into());
+    let table = mmap.get(offset..).ok_or("the file is truncated")?;
+    if crc32fast::hash(table) != crc {
+        return Err("the table has a wrong checksum".into());
     }
-    let header = input.bytes_slice()?;
-    let count = u32::from_le_bytes(
-        header
-            .try_into()
-            .map_err(|_| "the header has a wrong length".to_string())?,
-    );
+    let mut table = Cursor(table);
+    let count = table.u32()?;
     if count > MAX_VOLUMES {
-        return Err("too many volumes in file index".into());
+        return Err("too many volumes in the file index".into());
     }
-
-    let mut raw_segments: Vec<(VolumeMeta, Base)> = Vec::with_capacity(count as usize);
+    let mut volumes = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let meta = parse_meta(input.bytes_slice()?)?;
-        let base = Base {
-            len_offsets: input.len_offsets()?,
-            names_text: input.text_buf()?,
-            names_ends: input.u32_buf()?,
-            names_masks: input.u32_buf()?,
-            names_heads: input.u32_buf()?,
-            variants_text: input.text_buf()?,
-            variants_ends: input.u32_buf()?,
-            variants_lower: input.u32_buf()?,
-            parent: input.u32_buf()?,
-            display: input.u32_buf()?,
-            flags: input.u16_buf()?,
-            seq: input.u16_buf()?,
-            next: input.u32_buf()?,
-            record_keys: input.u32_buf()?,
-            record_vals: input.u32_buf()?,
-        };
-        raw_segments.push((meta, base));
+        let meta = table.meta()?;
+        let base = read_base(&mut table, mmap, offset, check)?;
+        base.check()?;
+        volumes.push((meta, base));
     }
-    if input.bytes_slice()? != TRAILER {
-        return Err("the trailer is wrong".into());
+    if !table.0.is_empty() {
+        return Err("the table is too long".into());
     }
-    if input.pos != input.mmap.len() {
-        return Err("the file has bytes after the trailer".into());
-    }
+    Ok(Snapshot { id, volumes })
+}
 
-    let verify = mode == ReadMode::Verify;
-    let mut segments = Vec::with_capacity(raw_segments.len());
-    for (meta, base) in raw_segments {
-        segments.push(Segment::from_base(0, meta, base, verify)?);
+fn read_base(table: &mut Cursor<'_>, mmap: &Arc<Mmap>, end: usize, check: Option<&File>) -> Result<Base, String> {
+    let (names, trained_on) = (table.size()?, table.u32()?);
+    let (entries, parent_width) = (table.size()?, table.u32()?);
+    let (kind_width, seq_width) = (table.u32()?, table.u32()?);
+    let (records, record_width) = (table.size()?, table.u32()?);
+    let kinds = table.size()?;
+    if kinds > MAX_KINDS {
+        return Err("the flag table is wrong".into());
     }
-    Ok(segments)
+    let flags = table.take(2 * kinds)?.as_chunks::<2>().0.iter().map(|&flags| u16::from_le_bytes(flags)).collect();
+    let (len_offsets, cased_before) = (table.offsets()?, table.offsets()?);
+    let symbols = Symbols::from_bytes(table.take(SYMBOL_BYTES)?).ok_or("the symbol table is wrong")?;
+    let mut sections = Sections { table, mmap, end, check, crcs: Vec::new() };
+    // The order of `sections()`: the fields of a struct are read in the order
+    // that they are written here.
+    Ok(Base {
+        names: NamePool {
+            len_offsets,
+            count: names,
+            symbols,
+            trained_on,
+            blocks: sections.next()?,
+            data: sections.next()?,
+            long_lens: sections.next()?,
+        },
+        filter: sections.next()?,
+        exact: {
+            let cased = RankBits::new(sections.next()?, names)?;
+            let capitals = sections.next()?;
+            ExactNames::new(cased, capitals, cased_before, sections.next()?, sections.next()?, sections.next()?)?
+        },
+        starts: RankBits::new(sections.next()?, entries)?,
+        first_entries: sections.next()?,
+        parents: Packed::new(sections.next()?, parent_width, entries)?,
+        kinds: Packed::new(sections.next()?, kind_width, entries)?,
+        flags,
+        seqs: {
+            let packed = Packed::new(sections.next()?, seq_width, entries)?;
+            Small::new(packed, sections.next()?, sections.next()?)?
+        },
+        records: {
+            let pages = sections.next()?;
+            RecordMap::new(pages, Packed::new(sections.next()?, record_width, records)?)?
+        },
+        crcs: sections.crcs,
+    })
 }

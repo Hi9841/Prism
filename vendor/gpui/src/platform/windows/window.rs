@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -48,7 +48,7 @@ pub struct WindowsWindowState {
     pub system_key_handled: bool,
     pub hovered: bool,
 
-    pub renderer: DirectXRenderer,
+    pub renderer: SoftwareRenderer,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
@@ -63,7 +63,8 @@ pub struct WindowsWindowState {
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     pub(super) this: Weak<Self>,
-    drop_target_helper: IDropTargetHelper,
+    /// PRISM PATCH 45: see `drop_target_helper`.
+    drop_target_helper: OnceCell<Option<IDropTargetHelper>>,
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
@@ -79,13 +80,11 @@ pub(crate) struct WindowsWindowInner {
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        directx_devices: &DirectXDevices,
         window_params: &CREATESTRUCTW,
         current_cursor: Option<HCURSOR>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
-        disable_direct_composition: bool,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -105,8 +104,7 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
-            .context("Creating DirectX renderer")?;
+        let renderer = SoftwareRenderer::new(hwnd);
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -209,19 +207,17 @@ impl WindowsWindowInner {
     fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsWindowState::new(
             hwnd,
-            &context.directx_devices,
             cs,
             context.current_cursor,
             context.display,
             context.min_size,
             context.appearance,
-            context.disable_direct_composition,
         )?);
 
         Ok(Rc::new_cyclic(|this| Self {
             hwnd,
             this: this.clone(),
-            drop_target_helper: context.drop_target_helper.clone(),
+            drop_target_helper: OnceCell::new(),
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
@@ -233,6 +229,19 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
         }))
+    }
+
+    /// PRISM PATCH 45: draws the shell's drag image while something is dragged
+    /// over the window. The first drag makes it, not the start: it loads the
+    /// shell's DLLs (10 ms).
+    fn drop_target_helper(&self) -> Option<&IDropTargetHelper> {
+        self.drop_target_helper
+            .get_or_init(|| {
+                unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+                    .context("Error creating drop target helper.")
+                    .log_err()
+            })
+            .as_ref()
     }
 
     fn toggle_fullscreen(&self) {
@@ -349,13 +358,10 @@ struct WindowCreateContext {
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
     windows_version: WindowsVersion,
-    drop_target_helper: IDropTargetHelper,
     validation_number: usize,
     main_receiver: flume::Receiver<Runnable>,
     platform_window_handle: HWND,
     appearance: WindowAppearance,
-    disable_direct_composition: bool,
-    directx_devices: DirectXDevices,
 }
 
 impl WindowsWindow {
@@ -369,12 +375,9 @@ impl WindowsWindow {
             executor,
             current_cursor,
             windows_version,
-            drop_target_helper,
             validation_number,
             main_receiver,
             platform_window_handle,
-            disable_direct_composition,
-            directx_devices,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -391,7 +394,7 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        let (dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
             (WS_EX_TOOLWINDOW, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -406,9 +409,9 @@ impl WindowsWindow {
 
             (WS_EX_APPWINDOW, dwstyle)
         };
-        if !disable_direct_composition {
-            dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
-        }
+        // PRISM PATCH 44: the renderer gives the window its pixels with
+        // `UpdateLayeredWindowIndirect`. Windows then draws no frame around them.
+        let dwexstyle = dwexstyle | WS_EX_LAYERED;
 
         let hinstance = get_module_handle();
         let display = if let Some(display_id) = params.display_id {
@@ -428,13 +431,10 @@ impl WindowsWindow {
             executor,
             current_cursor,
             windows_version,
-            drop_target_helper,
             validation_number,
             main_receiver,
             platform_window_handle,
             appearance,
-            disable_direct_composition,
-            directx_devices,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -759,14 +759,8 @@ impl PlatformWindow for WindowsWindow {
         let hwnd = self.0.hwnd;
 
         match background_appearance {
-            WindowBackgroundAppearance::Opaque => {
-                // ACCENT_DISABLED
-                set_window_composition_attribute(hwnd, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                // Use ACCENT_ENABLE_TRANSPARENTGRADIENT for transparent background
-                set_window_composition_attribute(hwnd, None, 2);
-            }
+            // PRISM PATCH 44: the pixels of a layered window carry their alpha.
+            WindowBackgroundAppearance::Opaque | WindowBackgroundAppearance::Transparent => {}
             WindowBackgroundAppearance::Blurred => {
                 // Enable acrylic blur
                 // ACCENT_ENABLE_ACRYLICBLURBEHIND
@@ -854,7 +848,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.0.state.borrow().renderer.gpu_specs().log_err()
+        None
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
@@ -938,10 +932,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
-            self.0
-                .drop_target_helper
-                .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper
+                    .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
         }
         Ok(())
     }
@@ -955,10 +950,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .DragOver(&cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.DragOver(&cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -978,7 +972,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         unsafe {
-            self.0.drop_target_helper.DragLeave().log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.DragLeave().log_err();
+            }
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -997,10 +993,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .Drop(idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper() {
+                helper.Drop(idata_obj, &cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -1165,7 +1160,6 @@ fn register_window_class(icon_handle: HICON) {
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
-            hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
             ..Default::default()
         };
         unsafe { RegisterClassW(&wc) };

@@ -106,20 +106,32 @@ impl EntityMap {
     /// Move an entity to the stack.
     #[track_caller]
     pub fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
-        self.assert_valid_context(pointer);
-        let mut accessed_entities = self.accessed_entities.borrow_mut();
-        accessed_entities.insert(pointer.entity_id);
-
-        let entity = Some(
-            self.entities
-                .remove(pointer.entity_id)
-                .unwrap_or_else(|| double_lease_panic::<T>("update")),
-        );
         Lease {
-            entity,
+            entity: Some(self.take(pointer, type_name::<T>)),
             id: pointer.entity_id,
             entity_type: PhantomData,
         }
+    }
+
+    /// Takes an entity out of the map while an update runs. `put_back` ends the update. The entity has the type of
+    /// `pointer.entity_type`.
+    pub fn take(&mut self, pointer: &AnyEntity, name: fn() -> &'static str) -> Box<dyn Any> {
+        self.assert_valid_context(pointer);
+        let mut accessed_entities = self.accessed_entities.borrow_mut();
+        accessed_entities.insert(pointer.entity_id);
+        let entity = self
+            .entities
+            .remove(pointer.entity_id)
+            .unwrap_or_else(|| double_lease_panic("update", name));
+        assert!(
+            (*entity).type_id() == pointer.entity_type,
+            "invalid entity type"
+        );
+        entity
+    }
+
+    pub fn put_back(&mut self, id: EntityId, entity: Box<dyn Any>) {
+        self.entities.insert(id, entity);
     }
 
     /// Returns an entity after moving it to the stack.
@@ -135,7 +147,7 @@ impl EntityMap {
         self.entities
             .get(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
-            .unwrap_or_else(|| double_lease_panic::<T>("read"))
+            .unwrap_or_else(|| double_lease_panic("read", type_name::<T>))
     }
 
     fn assert_valid_context(&self, entity: &AnyEntity) {
@@ -178,11 +190,17 @@ impl EntityMap {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn entity_released() -> anyhow::Error {
+    anyhow::anyhow!("entity released")
+}
+
 #[track_caller]
-fn double_lease_panic<T>(operation: &str) -> ! {
+fn double_lease_panic(operation: &str, name: fn() -> &'static str) -> ! {
     panic!(
         "cannot {operation} {} while it is already being updated",
-        std::any::type_name::<T>()
+        name()
     )
 }
 
@@ -276,17 +294,58 @@ impl AnyEntity {
     }
 }
 
+// The reference counts of entities change at hundreds of places in a view. These functions panic only when GPUI itself
+// has a bug. Such a panic does not unwind out of them (`extern "C"`, it ends the process), so their callers need no
+// cleanup code for it.
+
+#[inline(never)]
+extern "C" fn retain_entity(entity: &AnyEntity) {
+    if let Some(entity_map) = entity.entity_map.upgrade() {
+        let entity_map = entity_map.read();
+        let count = entity_map
+            .counts
+            .get(entity.entity_id)
+            .expect("detected over-release of a entity");
+        let prev_count = count.fetch_add(1, SeqCst);
+        assert_ne!(prev_count, 0, "Detected over-release of a entity.");
+    }
+}
+
+#[inline(never)]
+extern "C" fn release_entity(entity: &AnyEntity) {
+    if let Some(entity_map) = entity.entity_map.upgrade() {
+        let entity_map = entity_map.upgradable_read();
+        let count = entity_map
+            .counts
+            .get(entity.entity_id)
+            .expect("detected over-release of a handle.");
+        let prev_count = count.fetch_sub(1, SeqCst);
+        assert_ne!(prev_count, 0, "Detected over-release of a entity.");
+        if prev_count == 1 {
+            // We were the last reference to this entity, so we can remove it.
+            let mut entity_map = RwLockUpgradableReadGuard::upgrade(entity_map);
+            entity_map.dropped_entity_ids.push(entity.entity_id);
+        }
+    }
+}
+
+/// Counts one more reference, unless the entity is gone.
+#[inline(never)]
+extern "C" fn try_retain_entity(entity: &AnyWeakEntity) -> bool {
+    let Some(ref_counts) = entity.entity_ref_counts.upgrade() else {
+        return false;
+    };
+    let ref_counts = ref_counts.read();
+    ref_counts
+        .counts
+        .get(entity.entity_id)
+        // A count of 0: the entity is in `dropped_entity_ids`.
+        .is_some_and(|ref_count| atomic_incr_if_not_zero(ref_count) != 0)
+}
+
 impl Clone for AnyEntity {
     fn clone(&self) -> Self {
-        if let Some(entity_map) = self.entity_map.upgrade() {
-            let entity_map = entity_map.read();
-            let count = entity_map
-                .counts
-                .get(self.entity_id)
-                .expect("detected over-release of a entity");
-            let prev_count = count.fetch_add(1, SeqCst);
-            assert_ne!(prev_count, 0, "Detected over-release of a entity.");
-        }
+        retain_entity(self);
 
         Self {
             entity_id: self.entity_id,
@@ -306,20 +365,7 @@ impl Clone for AnyEntity {
 
 impl Drop for AnyEntity {
     fn drop(&mut self) {
-        if let Some(entity_map) = self.entity_map.upgrade() {
-            let entity_map = entity_map.upgradable_read();
-            let count = entity_map
-                .counts
-                .get(self.entity_id)
-                .expect("detected over-release of a handle.");
-            let prev_count = count.fetch_sub(1, SeqCst);
-            assert_ne!(prev_count, 0, "Detected over-release of a entity.");
-            if prev_count == 1 {
-                // We were the last reference to this entity, so we can remove it.
-                let mut entity_map = RwLockUpgradableReadGuard::upgrade(entity_map);
-                entity_map.dropped_entity_ids.push(self.entity_id);
-            }
-        }
+        release_entity(self);
 
         #[cfg(any(test, feature = "leak-detection"))]
         if let Some(entity_map) = self.entity_map.upgrade() {
@@ -536,17 +582,7 @@ impl AnyWeakEntity {
 
     /// Upgrade this weak entity reference to a strong reference.
     pub fn upgrade(&self) -> Option<AnyEntity> {
-        let ref_counts = &self.entity_ref_counts.upgrade()?;
-        let ref_counts = ref_counts.read();
-        let ref_count = ref_counts.counts.get(self.entity_id)?;
-
-        if atomic_incr_if_not_zero(ref_count) == 0 {
-            // entity_id is in dropped_entity_ids
-            return None;
-        }
-        drop(ref_counts);
-
-        Some(AnyEntity {
+        try_retain_entity(self).then(|| AnyEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
             entity_map: self.entity_ref_counts.clone(),
@@ -697,11 +733,7 @@ impl<T: 'static> WeakEntity<T> {
         C: AppContext,
         Result<C::Result<R>>: crate::Flatten<R>,
     {
-        crate::Flatten::flatten(
-            self.upgrade()
-                .context("entity released")
-                .map(|this| cx.update_entity(&this, update)),
-        )
+        crate::Flatten::flatten(cx.update_weak_entity(self, update))
     }
 
     /// Updates the entity referenced by this handle with the given function if

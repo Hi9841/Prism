@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use gpui::{
-    AnyElement, App, AssetSource, Bounds, BoxShadow, Element, ElementId, GlobalElementId, Hsla, Image, ImageFormat,
-    InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Rems, Rgba, SharedString, Styled, Svg,
+    AnyElement, App, AssetSource, Bounds, BoxShadow, Element, ElementId, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, RenderImage, Rems, Rgba, SharedString, Styled, Svg,
     Transformation, Window,
-    point, rems, svg,
+    div, point, rems, svg,
 };
 
 use crate::theme::hsla;
@@ -150,7 +150,7 @@ static DATA_IMAGES: LazyLock<Mutex<ImageCache>> = LazyLock::new(Mutex::default);
 const DATA_IMAGE_CACHE_LIMIT: usize = 512;
 
 /// The pixels of a data URL image, ready to paint in this frame.
-pub fn data_url_image(url: &str, window: &mut Window, cx: &App) -> Option<Arc<RenderImage>> {
+pub fn data_url_image(url: &str, window: &mut Window, _cx: &App) -> Option<Arc<RenderImage>> {
     let key = ImageKey::of(url);
     {
         let mut cache = DATA_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,7 +161,7 @@ pub fn data_url_image(url: &str, window: &mut Window, cx: &App) -> Option<Arc<Re
             return entry.image.clone();
         }
     }
-    let image = decode_data_url(url).and_then(|image| image.to_image_data(cx.svg_renderer()).ok());
+    let image = decode_data_url(url);
     let mut cache = DATA_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     cache.tick = cache.tick.wrapping_add(1);
     let tick = cache.tick;
@@ -176,30 +176,18 @@ pub fn data_url_image(url: &str, window: &mut Window, cx: &App) -> Option<Arc<Re
     image
 }
 
-fn decode_data_url(url: &str) -> Option<Image> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, data) = rest.split_once(',')?;
-    let mime = meta.split(';').next().unwrap_or("");
-    let bytes = if meta.ends_with(";base64") {
-        base64::engine::general_purpose::STANDARD.decode(data).ok()?
-    } else {
-        data.as_bytes().to_vec()
-    };
-    let format = match mime {
-        "image/png" => ImageFormat::Png,
-        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-        "image/gif" => ImageFormat::Gif,
-        "image/webp" => ImageFormat::Webp,
-        "image/bmp" => ImageFormat::Bmp,
-        "image/svg+xml" => ImageFormat::Svg,
-        _ => ImageFormat::Png,
-    };
-    Some(Image::from_bytes(format, bytes))
+fn decode_data_url(url: &str) -> Option<Arc<RenderImage>> {
+    let (meta, data) = url.strip_prefix("data:")?.split_once(',')?;
+    if !meta.ends_with(";base64") {
+        return None;
+    }
+    file_image(&base64::engine::general_purpose::STANDARD.decode(data).ok()?)
 }
 
-/// PNG bytes as an image (custom Start icon previews).
-pub fn png_image(bytes: Vec<u8>) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, bytes))
+/// The pixels of an image file (the backend makes PNG files only).
+pub fn file_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let image = prism_core::pixels::decode(bytes)?;
+    RenderImage::new(image.width, image.height, image.bgra).map(Arc::new)
 }
 
 /// An interruptible CSS-style transition of one number.
@@ -324,6 +312,22 @@ pub fn alpha(color: Rgba, a: f32) -> Hsla {
 
 pub fn into_any(element: impl IntoElement) -> AnyElement {
     element.into_any_element()
+}
+
+/// Rows of `columns` cells with equal widths, `gap` apart (CSS `repeat(columns, minmax(0, 1fr))`).
+pub fn columns(columns: usize, gap: Rems, cells: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    let cell = || div().flex_1().min_w_0();
+    let mut rows = div().flex().flex_col().w_full().gap(gap);
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        let mut row = div().flex().flex_none().gap(gap);
+        for _ in 0..columns {
+            // The empty cells of the last row keep its widths.
+            row = row.child(cell().children(cells.next()));
+        }
+        rows = rows.child(row);
+    }
+    rows
 }
 
 /// CSS `transform: scale(factor)` with a `transform-origin` given as fractions
@@ -612,7 +616,11 @@ pub fn wheel_scroll_layer(
             });
         },
     )
+    // Anchored: with no inset, an absolute child starts where the flow left off,
+    // and the scrollbar landed below the list.
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
 }
 
@@ -644,4 +652,77 @@ pub fn sheet_panel_shadow(shadows: Vec<BoxShadow>, radii: gpui::Corners<gpui::Pi
     )
     .absolute()
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::render_stroke_icon;
+
+    fn icon(width: f32, commands: &[(u8, &[f32])]) -> Vec<u8> {
+        let number = |value: f32| ((value * 1024.) as i16).to_le_bytes();
+        let mut bytes = number(width).to_vec();
+        for (command, points) in commands {
+            bytes.push(*command);
+            bytes.extend(points.iter().flat_map(|value| number(*value)));
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_straight_stroke_covers_its_area() {
+        // 2 units wide from (4, 12) to (20, 12), at 24 px: rows 11 and 12 are full, the round ends reach x = 3 and 21.
+        let mask = render_stroke_icon(&icon(2., &[(0, &[4., 12.]), (1, &[20., 12.])]), 24).unwrap();
+        let at = |x: usize, y: usize| mask[y * 24 + x];
+        assert_eq!((at(12, 10), at(12, 11), at(12, 12), at(12, 13)), (0, 255, 255, 0));
+        // A pixel beside a round end can get a trace: the coverage takes the edge as straight.
+        assert!(at(2, 11) <= 2 && at(3, 11) > 100 && at(20, 12) > 100 && at(21, 12) <= 2);
+        // The area is the rectangle plus one circle of radius 1.
+        let area = mask.iter().map(|&alpha| alpha as f32 / 255.).sum::<f32>();
+        assert!((area - (32. + std::f32::consts::PI)).abs() < 0.2, "{area}");
+    }
+
+    #[test]
+    fn a_curve_has_no_seams_and_scales() {
+        let ring: &[(u8, &[f32])] = &[
+            (0, &[21., 12.]),
+            (2, &[21., 16.97, 16.97, 21., 12., 21.]),
+            (2, &[7.03, 21., 3., 16.97, 3., 12.]),
+            (2, &[3., 7.03, 7.03, 3., 12., 3.]),
+            (2, &[16.97, 3., 21., 7.03, 21., 12.]),
+        ];
+        for edge in [24, 32, 48, 200] {
+            let mask = render_stroke_icon(&icon(2., ring), edge).unwrap();
+            let scale = edge as f32 / 24.;
+            let area = mask.iter().map(|&alpha| alpha as f32 / 255.).sum::<f32>() / (scale * scale);
+            let ring_area = std::f32::consts::PI * (100. - 64.);
+            assert!((area - ring_area).abs() < ring_area * 0.01, "{edge} px: {area} for {ring_area}");
+        }
+    }
+
+    #[test]
+    fn a_thin_stroke_is_not_too_dark() {
+        // Half a pixel wide along the middle of row 12.
+        let mask = render_stroke_icon(&icon(0.5, &[(0, &[4., 12.5]), (1, &[20., 12.5])]), 24).unwrap();
+        assert!((mask[12 * 24 + 12] as i32 - 128).abs() <= 1);
+        assert_eq!(mask[11 * 24 + 12], 0);
+    }
+
+    #[test]
+    fn every_icon_draws_at_every_size() {
+        for (name, icon) in table::ASSETS {
+            for edge in [1, 13, 24, 32, 75, 160] {
+                let mask = render_stroke_icon(icon, edge).unwrap_or_else(|| panic!("{name} at {edge} px"));
+                assert_eq!(mask.len(), edge * edge);
+                assert!(edge < 13 || mask.iter().any(|&alpha| alpha > 200), "{name} at {edge} px is empty");
+            }
+        }
+    }
+
+    #[test]
+    fn broken_icons_are_refused() {
+        assert_eq!(render_stroke_icon(&[], 24), None);
+        assert_eq!(render_stroke_icon(&icon(2., &[(1, &[4.])]), 24), None);
+        assert_eq!(render_stroke_icon(b"<svg xmlns=", 24), None);
+    }
 }

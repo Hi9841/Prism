@@ -48,7 +48,16 @@
   ],
   "existingPaths": ["C:\\Users\\demo\\Documents\\report.pdf"],
   "thumbnails": {},
+  "goneFiles": ["C:\\Users\\demo\\Documents\\ledger-old.xlsx"],
   "files": {
+    "ledger": {
+      "items": [
+        {"name": "ledger-old.xlsx", "path": "C:\\Users\\demo\\Documents\\ledger-old.xlsx", "parent": "C:\\Users\\demo\\Documents", "isDirectory": false},
+        {"name": "ledger-2026.xlsx", "path": "C:\\Users\\demo\\Documents\\ledger-2026.xlsx", "parent": "C:\\Users\\demo\\Documents", "isDirectory": false},
+        {"name": "ledger-notes.txt", "path": "C:\\Users\\demo\\Documents\\ledger-notes.txt", "parent": "C:\\Users\\demo\\Documents", "isDirectory": false}
+      ],
+      "pathBrowse": false
+    },
     "report": {
       "items": [
         {"name": "report.pdf", "path": "C:\\Users\\demo\\Documents\\report.pdf", "parent": "C:\\Users\\demo\\Documents", "isDirectory": false},
@@ -76,6 +85,13 @@
       "actions": [
         {"id": "action::settings.display", "kind": "action", "title": "Display", "subtitle": "Windows Settings", "score": 900, "actionId": "settings.display", "uri": "ms-settings:display", "iconKey": "display"},
         {"id": "action::settings.nightlight", "kind": "action", "title": "Night light", "subtitle": "Windows Settings", "score": 800, "actionId": "settings.nightlight", "uri": "ms-settings:nightlight", "iconKey": "nightlight"}
+      ]
+    },
+    "restart": {
+      "windows": [], "apps": [],
+      "actions": [
+        {"id": "action::power.restart", "kind": "action", "title": "Restart", "subtitle": "Power", "score": 900, "actionId": "power.restart", "iconKey": "restart"},
+        {"id": "action::power.shutdown", "kind": "action", "title": "Shut down", "subtitle": "Power", "score": 700, "actionId": "power.shutdown", "iconKey": "shutdown"}
       ]
     },
     "lock": {

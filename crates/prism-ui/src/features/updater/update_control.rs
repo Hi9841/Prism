@@ -53,6 +53,8 @@ pub struct UpdateControl {
     install_generation: u64,
     last_check_at: Option<Instant>,
     force_check_pending: bool,
+    /// The user asked for the running check: its result shows as a toast.
+    manual_check: bool,
     current_version: String,
     _interval: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -67,6 +69,7 @@ impl UpdateControl {
             }
         });
         let interval = cx.spawn(async move |this, cx| {
+            // enforce-ignore timer-loop: one look an hour for an update, also while hidden
             loop {
                 Timer::after(Duration::from_millis(CHECK_INTERVAL_MS)).await;
                 if this.update(cx, |this, cx| this.check_for_update(false, false, cx)).is_err() {
@@ -83,6 +86,7 @@ impl UpdateControl {
             install_generation: 0,
             last_check_at: None,
             force_check_pending: false,
+            manual_check: false,
             current_version: bridge::get_app_version(cx),
             _interval: interval,
             _subscriptions: vec![sub],
@@ -96,7 +100,10 @@ impl UpdateControl {
             return;
         }
         if self.check_in_flight.is_some() {
-            if force || manual {
+            if manual {
+                self.manual_check = true;
+                cx.notify();
+            } else if force {
                 self.force_check_pending = true;
             }
             return;
@@ -106,6 +113,10 @@ impl UpdateControl {
             return;
         }
         self.last_check_at = Some(now);
+        self.manual_check = manual;
+        if manual {
+            cx.notify();
+        }
         let generation = self.install_generation;
         let version = self.current_version.clone();
         self.check_in_flight = Some(cx.spawn(async move |this, cx| {
@@ -113,11 +124,18 @@ impl UpdateControl {
                 .background_spawn(async move { updater::check(NETWORK_TIMEOUT, force || manual, &version) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let manual = std::mem::take(&mut this.manual_check);
                 if generation == this.install_generation {
                     match result {
                         Ok(None) => {
                             this.update = None;
                             this.view = ViewState::Hidden;
+                            if manual {
+                                let version = format!("Version {}", this.current_version);
+                                this.app.update(cx, |app, cx| {
+                                    app.show_toast("Prism is up to date", Some(version), ToastKind::Success, cx)
+                                });
+                            }
                         }
                         Ok(Some(update)) => {
                             this.view = ViewState::Available { version: update.version.clone() };
@@ -190,6 +208,7 @@ impl UpdateControl {
                 let poll_version = version.clone();
                 let poll_progress = progress.clone();
                 let poll = this.update(cx, |_, cx| {
+                    // enforce-ignore timer-loop: the end of the download drops this task
                     cx.spawn(async move |this, cx| loop {
                         Timer::after(Duration::from_millis(100)).await;
                         let (downloaded, total) = *poll_progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,6 +261,13 @@ impl UpdateControl {
     }
 }
 
+impl UpdateControl {
+    /// The control shows a labeled button, not only its icon.
+    pub fn is_labeled(&self) -> bool {
+        self.view != ViewState::Hidden
+    }
+}
+
 /// One icon in the cross-fading stack (`.icon-swap`, 300 ms).
 fn swap_icon(
     id: &str,
@@ -279,6 +305,16 @@ impl Render for UpdateControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (t, _zoom) = theme(cx);
         if self.view == ViewState::Hidden {
+            if self.manual_check {
+                return div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(r(32.))
+                    .child(crate::gfx::spinning_icon("loader-circle", 14., t.fg_tertiary))
+                    .into_any_element();
+            }
             let this = cx.entity().downgrade();
             return icon_button(
                 "update-check",
@@ -335,7 +371,7 @@ impl Render for UpdateControl {
         } else if busy {
             (t.surface, t.fg_secondary, t.surface, t.fg_secondary)
         } else {
-            (t.accent_soft, t.accent, t.surface_active, t.fg)
+            (t.accent_soft, t.accent_text, t.surface_active, t.fg)
         };
         // `.press`: color, background-color, opacity, and scale; the icons follow the text color.
         let key = gpui::ElementId::Name("update-install".into());

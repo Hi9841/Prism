@@ -1,0 +1,289 @@
+{
+  "version": "1.0.16",
+  "systemTheme": "dark",
+  "state": {
+    "version": 3,
+    "settings": {
+      "accent": "iris",
+      "width": 640,
+      "viewZoom": 100,
+      "shortcut": "Win",
+      "alwaysOnTop": true,
+      "taskbarAlignment": "center",
+      "taskbarScrollVolume": true,
+      "theme": "dark",
+      "quickAccess": [
+        "home",
+        "desktop",
+        "downloads",
+        "documents",
+        "pictures",
+        "music"
+      ],
+      "quickAccessCollapsed": false,
+      "pinnedApps": [
+        "c:\\windows\\system32\\notepad.exe|",
+        "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+      ],
+      "appGroups": [
+        {
+          "id": "group-tools",
+          "name": "Tools",
+          "appIds": [
+            "c:\\windows\\system32\\taskmgr.exe|",
+            "c:\\windows\\system32\\charmap.exe|"
+          ],
+          "collapsed": false
+        }
+      ],
+      "sectionOrder": [
+        "pinned",
+        "recent",
+        "quick",
+        "apps"
+      ]
+    },
+    "history": [
+      {
+        "id": "app::c:\\windows\\system32\\cmd.exe|",
+        "title": "Command Prompt",
+        "ts": 1793376941895
+      },
+      {
+        "id": "file::f::C:\\Users\\demo\\Documents\\report.pdf",
+        "title": "report.pdf",
+        "ts": 1793372899916
+      }
+    ]
+  },
+  "apps": [
+    {
+      "name": "Notepad",
+      "normalizedName": "notepad",
+      "appId": "c:\\windows\\system32\\notepad.exe|",
+      "path": "C:\\Windows\\System32\\notepad.exe",
+      "location": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Accessories\\Notepad.lnk",
+      "source": "startMenu"
+    },
+    {
+      "name": "Spotify",
+      "normalizedName": "spotify",
+      "appId": "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+      "aumid": "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+      "source": "appsFolder"
+    },
+    {
+      "name": "Paint",
+      "normalizedName": "paint",
+      "appId": "Microsoft.Paint_8wekyb3d8bbwe!App",
+      "aumid": "Microsoft.Paint_8wekyb3d8bbwe!App",
+      "source": "appsFolder"
+    },
+    {
+      "name": "Calculator",
+      "normalizedName": "calculator",
+      "appId": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+      "aumid": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+      "source": "appsFolder"
+    },
+    {
+      "name": "Task Manager",
+      "normalizedName": "taskmanager",
+      "appId": "c:\\windows\\system32\\taskmgr.exe|",
+      "path": "C:\\Windows\\System32\\Taskmgr.exe",
+      "source": "startMenu"
+    },
+    {
+      "name": "Character Map",
+      "normalizedName": "charactermap",
+      "appId": "c:\\windows\\system32\\charmap.exe|",
+      "path": "C:\\Windows\\System32\\charmap.exe",
+      "source": "startMenu"
+    },
+    {
+      "name": "Command Prompt",
+      "normalizedName": "commandprompt",
+      "appId": "c:\\windows\\system32\\cmd.exe|",
+      "path": "C:\\Windows\\System32\\cmd.exe",
+      "source": "startMenu",
+      "keywords": [
+        "cmd"
+      ]
+    },
+    {
+      "name": "Windows PowerShell",
+      "normalizedName": "windowspowershell",
+      "appId": "c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe|",
+      "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "source": "startMenu"
+    },
+    {
+      "name": "Visual Studio Code",
+      "normalizedName": "visualstudiocode",
+      "appId": "c:\\users\\demo\\appdata\\local\\programs\\microsoft vs code\\code.exe|",
+      "path": "C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+      "source": "startMenu",
+      "keywords": [
+        "code"
+      ]
+    },
+    {
+      "name": "Contoso Extremely Long Application Name For Overflow Checks Enterprise Edition 2026",
+      "normalizedName": "contosoextremelylongapplicationnameforoverflowchecksenterpriseedition2026",
+      "appId": "c:\\program files\\contoso\\contoso.exe|",
+      "path": "C:\\Program Files\\Contoso\\contoso.exe",
+      "source": "startMenu"
+    }
+  ],
+  "quickAccess": [
+    {
+      "name": "Home",
+      "path": "C:\\Users\\demo",
+      "kind": "home"
+    },
+    {
+      "name": "Desktop",
+      "path": "C:\\Users\\demo\\Desktop",
+      "kind": "desktop"
+    },
+    {
+      "name": "Downloads",
+      "path": "C:\\Users\\demo\\Downloads",
+      "kind": "downloads"
+    },
+    {
+      "name": "Documents",
+      "path": "C:\\Users\\demo\\Documents",
+      "kind": "documents"
+    },
+    {
+      "name": "Pictures",
+      "path": "C:\\Users\\demo\\Pictures",
+      "kind": "pictures"
+    },
+    {
+      "name": "Music",
+      "path": "C:\\Users\\demo\\Music",
+      "kind": "music"
+    },
+    {
+      "name": "Videos",
+      "path": "C:\\Users\\demo\\Videos",
+      "kind": "videos"
+    }
+  ],
+  "existingPaths": [
+    "C:\\Users\\demo\\Documents\\report.pdf"
+  ],
+  "thumbnails": {},
+  "files": {
+    "ho": {
+      "items": [
+        {"name": "only-for-ho.txt", "path": "C:\\Users\\demo\\only-for-ho.txt", "parent": "C:\\Users\\demo", "isDirectory": false}
+      ],
+      "pathBrowse": false
+    },
+    "hosts": {
+      "items": [
+        {
+          "name": "hosts",
+          "path": "C:\\Windows\\System32\\drivers\\etc\\hosts",
+          "parent": "C:\\Windows\\System32\\drivers\\etc",
+          "isDirectory": false
+        },
+        {
+          "name": "hosts-old",
+          "path": "C:\\Users\\demo\\hosts-old",
+          "parent": "C:\\Users\\demo",
+          "isDirectory": false
+        }
+      ],
+      "pathBrowse": false
+    }
+  },
+  "fileStatus": {
+    "ready": true,
+    "indexing": false,
+    "volumes": [
+      {
+        "drive": "C:\\",
+        "state": "ready",
+        "indexedCount": 120000
+      }
+    ],
+    "totalIndexed": 120000
+  },
+  "phase1": {
+    "hosts": {
+      "windows": [],
+      "apps": [],
+      "actions": [
+        {
+          "id": "action::settings.hotspot",
+          "kind": "action",
+          "title": "Mobile hotspot settings",
+          "subtitle": "Windows Settings",
+          "score": 490,
+          "actionId": "settings.hotspot",
+          "uri": "ms-settings:hotspot",
+          "iconKey": "network"
+        },
+        {
+          "id": "action::settings.ghosts",
+          "kind": "action",
+          "title": "Show host names",
+          "subtitle": "Windows Settings",
+          "score": 490,
+          "actionId": "settings.ghosts",
+          "uri": "ms-settings:ghosts",
+          "iconKey": "network"
+        },
+        {
+          "id": "action::settings.shosts",
+          "kind": "action",
+          "title": "Shared hosts list",
+          "subtitle": "Windows Settings",
+          "score": 490,
+          "actionId": "settings.shosts",
+          "uri": "ms-settings:shosts",
+          "iconKey": "network"
+        }
+      ]
+    }
+  },
+  "powerPlans": {
+    "power": [
+      {
+        "guid": "381b4222-f694-41f0-9685-ff5bb260df2e",
+        "name": "Balanced",
+        "active": true,
+        "score": 900,
+        "pickerIntent": true
+      },
+      {
+        "guid": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+        "name": "High performance",
+        "active": false,
+        "score": 800,
+        "pickerIntent": true
+      },
+      {
+        "guid": "a1841308-3541-4fab-bc81-f71556f20b4a",
+        "name": "Power saver",
+        "active": false,
+        "score": 700,
+        "pickerIntent": true
+      }
+    ]
+  },
+  "taskbar": {
+    "thickness": "default",
+    "autoHide": false,
+    "combineButtons": "always",
+    "startIcon": "system",
+    "selectedCustomIcon": null,
+    "customStartIcons": []
+  },
+  "pinnedToTaskbar": [],
+  "fileDelayMs": 900
+}

@@ -78,13 +78,16 @@ uv run $H run app-search-escape --forbid launch_app
 
 Journeys are in `.agents/skills/verify-prism/journeys.json`, one object per scenario:
 `{"name", "fixture", "steps"}`. `fixture` names a file in `fixtures/` (`base`: populated data;
-`empty`: no apps, no history, file index still indexing). Add a scenario for a new proof; keep the
+`empty`: no apps, no history, file index still indexing; `rtl`: `base` with Hebrew and Arabic names). Add a scenario for a new proof; keep the
 existing ones stable, the feature map names them.
 
-`gpu-loss-recovery` proves GPUI patch 34 only with its test hook set:
-`PRISM_TEST_GPU_LOSS=2500,1 uv run $H run gpu-loss-recovery` (device lost 2.5 s after start, first
-renderer recovery fails). `typed-after-recovery.png` must show the typed query and its result, and
-`output.log` must show `attempt fails` then `attempt runs`.
+A scenario can have `"dpi": 144`: the window then gets the display scale (96 = 100%, 144 = 150%) as Windows sends
+it. Click points stay physical pixels.
+
+`key-during-slow-frames` proves GPUI patch 47 only with its test hook, in a debug build:
+`PRISM_TEST_SLOW_FRAMES=20 uv run $H run key-during-slow-frames` (each frame takes 20 ms longer than it needs, so the
+next one is always due). `output.log` must show two lines `late key 'down' waited` of less than 200 ms. Without the
+patch the key waits for as long as the spinner turns, the app cannot quit, and the run ends with a timeout.
 
 Steps (all from `parity.rs`):
 
@@ -95,15 +98,18 @@ Steps (all from `parity.rs`):
 | `{"key": "spec"}` | One GPUI key stroke with its release: `enter`, `escape`, `down`, `up`, `tab`, `shift-tab`, `menu`, `shift-f10`, `ctrl-backspace`, `ctrl-=`, `ctrl-0`, `end`. |
 | `{"click": [x, y]}`, `"button": "right"` | Left or right click at client pixels. |
 | `{"move": [x, y]}`, `{"down": [x, y]}`, `{"up": [x, y]}` | Hover and drags. |
-| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. |
+| `{"wheel": [x, y, deltaY]}`, `"ctrl": true` | Wheel; 100 = one notch down. `"times": 90, "every": 15` repeats it as a touchpad does. |
 | `{"wait": ms}` | Lets timers and animations finish. |
+| `{"late_key": "down", "after": 200}` | Presses a key from a `WM_TIMER`, which waits behind all posted messages, as the real keyboard does. Prints how long it waited. |
+| `{"modal_loop": 800}` | Runs a message loop of its own for this long, as a dialog or a drag does. |
+| `{"dpi": 144}` | The display gets another scale while the window is open (96 = 100%). |
 | `{"capture": "name"}` | Waits 120 ms, writes `name.png`. |
 | `{"info": true}` | Prints window, client and GPUI bounds to `output.log` (use it when clicks miss). |
 
 Prefer keys over clicks: keys do not depend on layout. Clicks are client pixels of the 640 x 620
 window that the `base` fixture sets (`width: 640`, `viewZoom: 100`). Known click points: settings
-gear `[593, 44]`; in the settings sheet: theme Light `[481, 168]`, System `[355, 168]`, third
-accent (mint) `[397, 266]`, close X `[604, 34]`; footer power button `[604, 598]`.
+gear `[593, 44]`; in the settings sheet: theme Light `[568, 171]`, System `[372, 171]`, third
+accent (mint) `[397, 269]`, close X `[612, 34]`; footer power button `[604, 598]`.
 A click point that misses changes nothing, and the run still passes: always check the capture or
 `--expect` the call.
 

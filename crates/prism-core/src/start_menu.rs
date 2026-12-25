@@ -36,7 +36,9 @@ const SETTINGS_MESSAGE: &str = "SIBSettings";
 const WATCHDOG_ARGUMENT: &str = "--prism-start-restore-watchdog";
 const RESTORE_ARGUMENT: &str = "--prism-restore-start-menu";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WATCHDOG_POLL_MS: u32 = 500;
+/// The watchdog waits for Prism to end, and looks this often whether Prism has
+/// restored the setting itself, which only ends the watchdog earlier.
+const WATCHDOG_POLL_MS: u32 = 60_000;
 const WATCHDOG_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 static OVERRIDE_ACTIVE: AtomicBool = AtomicBool::new(false);

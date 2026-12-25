@@ -24,6 +24,7 @@ pub fn rgba(hex: u32) -> Rgba {
 }
 
 /// Swap from RGBA with premultiplied alpha to BGRA
+#[cfg(target_os = "macos")]
 pub(crate) fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     color.swap(0, 2);
     if color[3] > 0 {
@@ -798,7 +799,7 @@ pub fn linear_gradient(
 /// the gradient ray, from the center (0.0) to the ellipse (1.0). Before the
 /// first stop the color is `from`; after the last stop it is `to`. Colors
 /// interpolate with premultiplied alpha, as in CSS, so `transparent_black()`
-/// fades the other color without a dark band. Only the DirectX (Windows)
+/// fades the other color without a dark band. Only the Windows
 /// renderer draws it.
 ///
 /// ```

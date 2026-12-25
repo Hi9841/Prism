@@ -261,7 +261,7 @@ impl Render for PowerMenu {
                             let separator = (index == 1).then(|| menu::separator(&t).into_any_element());
                             let row = menu::item(
                                 ("power-action", index),
-                                menu::MenuItemProps { glyph, label, tone, highlighted, disabled: busy },
+                                menu::MenuItemProps { glyph, label, shortcut: None, tone, highlighted, disabled: busy },
                                 &t,
                                 window,
                                 cx,

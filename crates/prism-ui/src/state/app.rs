@@ -488,6 +488,7 @@ mod provider {
                 let duration = 240.0;
                 let mut last_dispatched = from as i64;
                 let mut last_dispatch: Option<Instant> = None;
+                // enforce-ignore timer-loop: it ends after `duration`
                 loop {
                     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                     let progress = (elapsed / duration).min(1.0);

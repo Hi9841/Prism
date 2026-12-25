@@ -1,7 +1,7 @@
 //! The contract between Prism and the bridge DLL inside Explorer: the window
 //! message, its codes, the observer window class, and the files both sides
-//! read. Std only: the DLL has no dependencies. The DLL and `prism-core` (`crate::shell_protocol`) compile this one
-//! file, so a change here reaches both sides.
+//! read. The DLL and `prism-core` (`crate::shell_protocol`) compile this one file, so a change here reaches both
+//! sides. The DLL has no standard library (`cfg(prism_shell_hook)`): it makes the same paths from the same names.
 
 /// The registered window message that carries every code below (`wParam`).
 pub const BRIDGE_MESSAGE_NAME: &str = "Prism.ShellBridge.v1";
@@ -46,11 +46,13 @@ pub const EVENT_TASKBAR_POINTER: usize = 27;
 pub const DATA_DIR_NAME: &str = "app.prism.launcher";
 
 /// `%APPDATA%\app.prism.launcher`, when `%APPDATA%` is set.
+#[cfg(not(prism_shell_hook))]
 pub fn data_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| std::path::PathBuf::from(base).join(DATA_DIR_NAME))
 }
 
-/// The custom Start icon file that Prism writes and the DLL draws.
+/// The custom Start icon file that Prism writes and the DLL draws (`icon_file` there).
+#[cfg(not(prism_shell_hook))]
 pub fn icon_file_path() -> Option<std::path::PathBuf> {
     data_dir().map(|dir| dir.join(START_ICON_FILE))
 }
@@ -59,14 +61,17 @@ pub const START_ICON_FILE: &str = "taskbar-start-icon.rgba";
 pub const ICON_MAGIC: &[u8] = b"PRISICON1";
 /// The path to pin or unpin, written before `CONTROL_TASKBAR_PIN` / `_UNPIN`.
 pub const PIN_TARGET_FILE: &str = "taskbar-pin-target.txt";
+/// The folder of the pin request file in `%TEMP%`.
+pub const PIN_TEMP_DIR_NAME: &str = "Prism";
 
 /// Where Prism writes the pin target and the DLL reads it:
 /// `%LOCALAPPDATA%\app.prism.launcher` (else the same folder under
-/// `%APPDATA%`), else `%TEMP%\Prism`.
+/// `%APPDATA%`), else `%TEMP%\Prism`. The DLL has the same order in `pin_target_file`.
+#[cfg(not(prism_shell_hook))]
 pub fn pin_target_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"));
     match base {
         Some(base) => Some(std::path::PathBuf::from(base).join(DATA_DIR_NAME).join(PIN_TARGET_FILE)),
-        None => std::env::var_os("TEMP").map(|temp| std::path::PathBuf::from(temp).join("Prism").join(PIN_TARGET_FILE)),
+        None => std::env::var_os("TEMP").map(|temp| std::path::PathBuf::from(temp).join(PIN_TEMP_DIR_NAME).join(PIN_TARGET_FILE)),
     }
 }

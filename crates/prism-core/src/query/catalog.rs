@@ -62,7 +62,7 @@ const fn action(
     }
 }
 
-const ACTIONS: &[TypedAction] = &[
+pub const ACTIONS: &[TypedAction] = &[
     settings(
         "settings.nightlight",
         "Night Light",
@@ -156,7 +156,7 @@ const ACTIONS: &[TypedAction] = &[
         "Bluetooth",
         "ms-settings:bluetooth",
         "bluetooth",
-        &["bluetooth settings", "pair device", "wireless devices"],
+        &["bluetooth settings", "pair device", "wireless devices", "bt"],
     ),
     settings(
         "settings.network-status",
@@ -645,20 +645,6 @@ const ACTIONS: &[TypedAction] = &[
 
 pub fn get(id: &str) -> Option<&'static TypedAction> {
     ACTIONS.iter().find(|action| action.id == id)
-}
-
-pub fn search(query: &super::score::Query, limit: usize) -> Vec<(&'static TypedAction, i32)> {
-    let mut ranked: Vec<(&'static TypedAction, i32)> = ACTIONS
-        .iter()
-        .filter_map(|action| {
-            query
-                .score_with_keywords(action.title, action.keywords)
-                .map(|score| (action, score))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.title.cmp(b.0.title)));
-    ranked.truncate(limit);
-    ranked
 }
 
 pub fn execute(action: &TypedAction) -> Result<(), String> {

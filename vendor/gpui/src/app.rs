@@ -21,6 +21,7 @@ use itertools::Itertools;
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
+use crate::util::{ResultExt, debug_panic};
 pub use async_context::*;
 use collections::{FxHashMap, FxHashSet, HashMap, VecDeque};
 pub use context::*;
@@ -30,7 +31,6 @@ use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
-use crate::util::{ResultExt, debug_panic};
 
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementRegistry;
@@ -773,6 +773,83 @@ impl App {
         self.pending_updates += 1;
     }
 
+    // An update has three parts: `start_*`, the caller's closure, and `finish_*`. The app has the closures once for each
+    // caller, and there are hundreds, so all else is in these functions. The `start_*` functions panic only when an
+    // entity is already in an update, a bug that ends the process: they do not unwind (`extern "C"`), so the callers
+    // need no cleanup code for them.
+
+    #[inline(never)]
+    #[allow(improper_ctypes_definitions)]
+    extern "C" fn start_entity_update(
+        &mut self,
+        handle: &AnyEntity,
+        name: fn() -> &'static str,
+    ) -> Box<dyn Any> {
+        self.start_update();
+        self.entities.take(handle, name)
+    }
+
+    #[inline(never)]
+    fn finish_entity_update(&mut self, id: EntityId, entity: Box<dyn Any>) {
+        self.entities.put_back(id, entity);
+        self.finish_update();
+    }
+
+    #[inline(never)]
+    #[allow(improper_ctypes_definitions)]
+    extern "C" fn start_weak_entity_update(
+        &mut self,
+        handle: &AnyWeakEntity,
+        name: fn() -> &'static str,
+    ) -> Option<WeakEntityUpdate> {
+        let handle = handle.upgrade()?;
+        let entity = self.start_entity_update(&handle, name);
+        Some(WeakEntityUpdate { entity, handle })
+    }
+
+    #[inline(never)]
+    fn finish_weak_entity_update(&mut self, update: WeakEntityUpdate) {
+        let WeakEntityUpdate { entity, handle } = update;
+        self.finish_entity_update(handle.entity_id(), entity);
+        // The entity lives at least until its observers ran.
+        drop(handle);
+    }
+
+    /// Takes a window off the map while an update runs, and gives its root view.
+    fn start_window_update(&mut self, id: WindowId) -> Option<(Box<Window>, AnyView)> {
+        self.start_update();
+        let Some(window) = self.windows.get_mut(id).and_then(Option::take) else {
+            self.finish_update();
+            return None;
+        };
+        let root_view = window.root.clone().unwrap();
+        self.window_update_stack.push(window.handle.id);
+        Some((window, root_view))
+    }
+
+    /// Whether the map still has a place for the window.
+    fn finish_window_update(&mut self, id: WindowId, window: Box<Window>) -> bool {
+        self.window_update_stack.pop();
+        let mut known = true;
+        if window.removed {
+            self.window_handles.remove(&id);
+            self.windows.remove(id);
+
+            self.window_closed_observers
+                .clone()
+                .retain(&(), |callback| {
+                    callback(self);
+                    true
+                });
+        } else if let Some(place) = self.windows.get_mut(id) {
+            place.replace(window);
+        } else {
+            known = false;
+        }
+        self.finish_update();
+        known
+    }
+
     pub(crate) fn finish_update(&mut self) {
         if !self.flushing_effects && self.pending_updates == 1 {
             self.flushing_effects = true;
@@ -1371,30 +1448,11 @@ impl App {
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
     {
-        self.update(|cx| {
-            let mut window = cx.windows.get_mut(id)?.take()?;
-
-            let root_view = window.root.clone().unwrap();
-
-            cx.window_update_stack.push(window.handle.id);
-            let result = update(root_view, &mut window, cx);
-            cx.window_update_stack.pop();
-
-            if window.removed {
-                cx.window_handles.remove(&id);
-                cx.windows.remove(id);
-
-                cx.window_closed_observers.clone().retain(&(), |callback| {
-                    callback(cx);
-                    true
-                });
-            } else {
-                cx.windows.get_mut(id)?.replace(window);
-            }
-
-            Some(result)
-        })
-        .context("window not found")
+        let (mut window, root_view) = self.start_window_update(id).context("window not found")?;
+        let result = update(root_view, &mut window, self);
+        self.finish_window_update(id, window)
+            .then_some(result)
+            .context("window not found")
     }
 
     /// Creates an `AsyncApp`, which can be cloned and has a static lifetime
@@ -2159,15 +2217,32 @@ impl AppContext for App {
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R {
-        self.update(|cx| {
-            let mut entity = cx.entities.lease(handle);
-            let result = update(
-                &mut entity,
-                &mut Context::new_context(cx, handle.downgrade()),
-            );
-            cx.entities.end_lease(entity);
-            result
-        })
+        let mut entity = self.start_entity_update(handle, std::any::type_name::<T>);
+        let result = update(
+            // SAFETY: `start_entity_update` checked that the entity has the type of its handle, which is `T`.
+            unsafe { downcast_entity(&mut entity) },
+            &mut Context::new_context(self, handle.downgrade()),
+        );
+        self.finish_entity_update(handle.entity_id(), entity);
+        result
+    }
+
+    fn update_weak_entity<T: 'static, R>(
+        &mut self,
+        handle: &WeakEntity<T>,
+        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
+    ) -> Result<R> {
+        let Some(mut state) = self.start_weak_entity_update(handle, std::any::type_name::<T>)
+        else {
+            return Err(entity_released());
+        };
+        let result = update(
+            // SAFETY: as in `update_entity`.
+            unsafe { downcast_entity(&mut state.entity) },
+            &mut Context::new_context(self, handle.clone()),
+        );
+        self.finish_weak_entity_update(state);
+        Ok(result)
     }
 
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
@@ -2272,6 +2347,18 @@ impl std::fmt::Debug for Effect {
             Effect::EntityCreated { entity, .. } => write!(f, "EntityCreated({:?})", entity),
         }
     }
+}
+
+/// The state of an update that began with a weak handle.
+struct WeakEntityUpdate {
+    entity: Box<dyn Any>,
+    handle: AnyEntity,
+}
+
+/// SAFETY: `entity` must be a `T`.
+unsafe fn downcast_entity<T: 'static>(entity: &mut Box<dyn Any>) -> &mut T {
+    debug_assert!((**entity).is::<T>());
+    unsafe { &mut *(&mut **entity as *mut dyn Any as *mut T) }
 }
 
 /// Wraps a global variable value during `update_global` while the value has been moved to the stack.

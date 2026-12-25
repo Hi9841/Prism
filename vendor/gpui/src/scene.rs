@@ -714,7 +714,7 @@ impl Default for TransformationMatrix {
 #[repr(C)]
 pub(crate) struct MonochromeSprite {
     pub order: DrawOrder,
-    /// PRISM PATCH 23: 1 marks a glyph (the DirectX shader applies Skia's mask gamma),
+    /// PRISM PATCH 23: 1 marks a glyph (the Windows renderer applies Skia's mask gamma),
     /// 0 an icon. The field also aligns the struct to 8 bytes.
     pub pad: u32,
     pub bounds: Bounds<ScaledPixels>,

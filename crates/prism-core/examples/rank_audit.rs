@@ -1,9 +1,10 @@
 //! Ranking audit on this PC: finds result lists where a keyword-only match
 //! ranks above (or pushes out) an entry whose own title matches better.
 //!
-//! `cargo run --release --example rank_audit -- <out folder>`
+//! `cargo run --release --example rank_audit -- <out folder> [apps.json copy]`
 //!
-//! Scans apps into `<out>/apps.json` (a fresh cache), builds the settings and
+//! Reads the apps of the copy, or scans them into `<out>/apps.json` (a fresh
+//! cache), builds the settings and
 //! tools indexes, runs `query::phase1` for queries made from every title, and
 //! writes `<out>/findings.tsv` and `<out>/keywords.tsv`.
 
@@ -11,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use prism_core::apps::AppEntry;
 use prism_core::query::score::Query;
-use prism_core::query::{self, IntentStore, LaunchStore, Phase1Hit};
+use prism_core::query::{self, AppList, IntentStore, LaunchStore, Phase1Hit};
 
 struct Entry {
     title: String,
@@ -43,9 +45,19 @@ fn winning_keyword(query: &Query, entry: &Entry) -> Option<(String, i32)> {
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("out folder"));
     std::fs::create_dir_all(&out).unwrap();
-    let cache = out.join("apps.json");
-    let _ = std::fs::remove_file(&cache);
-    let apps = prism_core::apps::scan(&cache).expect("scan").apps;
+    let apps: Vec<AppEntry> = match std::env::args().nth(2) {
+        Some(copy) => {
+            let text = std::fs::read_to_string(copy).expect("apps.json copy");
+            let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            serde_json::from_value(value["apps"].take()).expect("apps")
+        }
+        None => {
+            let cache = out.join("apps.json");
+            let _ = std::fs::remove_file(&cache);
+            prism_core::apps::scan(&cache).expect("scan").apps
+        }
+    };
+    let apps = AppList::new(apps);
     prism_core::settings_index::warm();
     prism_core::windows_tools::warm();
     let settings = prism_core::settings_index::cached().expect("settings");
@@ -54,22 +66,22 @@ fn main() {
 
     // id -> entry, for both sections.
     let mut by_id: HashMap<String, Entry> = HashMap::new();
-    for app in &apps {
+    for app in apps.iter() {
         by_id.insert(
             format!("app::{}", app.app_id),
             Entry { title: app.name.clone(), keywords: app.keywords.clone() },
         );
     }
     for s in settings.iter() {
-        by_id.insert(format!("action::{}", s.id), Entry { title: s.title.clone(), keywords: s.keywords.clone() });
+        by_id.insert(format!("action::{}", s.id()), Entry { title: s.title().into(), keywords: s.keywords().lines().map(String::from).collect() });
     }
     for t in tools.iter() {
-        by_id.insert(format!("action::{}", t.id), Entry { title: t.title.clone(), keywords: t.keywords.clone() });
+        by_id.insert(format!("action::{}", t.id()), Entry { title: t.title().into(), keywords: t.keywords().lines().map(String::from).collect() });
     }
 
     // Keyword report: keywords shared by entries with different titles.
     let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for app in &apps {
+    for app in apps.iter() {
         for k in &app.keywords {
             shared.entry(k.to_lowercase()).or_default().insert(app.name.clone());
         }
@@ -86,8 +98,8 @@ fn main() {
     // Queries: every title, each word (3+ chars), and prefixes of each word.
     let mut queries = BTreeSet::new();
     let titles = apps.iter().map(|a| a.name.clone())
-        .chain(tools.iter().map(|t| t.title.clone()))
-        .chain(settings.iter().map(|s| s.title.clone()));
+        .chain(tools.iter().map(|t| t.title().to_string()))
+        .chain(settings.iter().map(|s| s.title().to_string()));
     for title in titles {
         let lower = title.to_lowercase();
         queries.insert(lower.clone());
@@ -145,7 +157,7 @@ fn main() {
             }
             // Entries pushed out of the list while a keyword-only hit stays.
             if section == "apps" && hits.len() == 6 {
-                for app in &apps {
+                for app in apps.iter() {
                     let id = format!("app::{}", app.app_id);
                     if shown.contains(id.as_str()) || hits.iter().any(|h| h.title == app.name) {
                         continue;

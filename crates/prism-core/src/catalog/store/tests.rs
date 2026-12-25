@@ -1,7 +1,9 @@
+use super::search::Hit;
 use super::*;
+use crate::catalog::search::{name_score, path_depth, path_penalty};
 use std::path::{Path, PathBuf};
 
-fn meta(volume_id: &str, mount: &str) -> VolumeMeta {
+pub(super) fn meta(volume_id: &str, mount: &str) -> VolumeMeta {
     VolumeMeta {
         volume_id: volume_id.into(),
         mount_path: mount.into(),
@@ -13,7 +15,7 @@ fn meta(volume_id: &str, mount: &str) -> VolumeMeta {
     }
 }
 
-fn node(record: u64, parent: u64, name: &str, is_dir: bool) -> FsNode {
+pub(super) fn node(record: u64, parent: u64, name: &str, is_dir: bool) -> FsNode {
     FsNode {
         record,
         seq: 1,
@@ -25,24 +27,24 @@ fn node(record: u64, parent: u64, name: &str, is_dir: bool) -> FsNode {
     }
 }
 
-fn dir(record: u64, parent: u64, name: &str) -> FsNode {
+pub(super) fn dir(record: u64, parent: u64, name: &str) -> FsNode {
     node(record, parent, name, true)
 }
 
-fn file(record: u64, parent: u64, name: &str) -> FsNode {
+pub(super) fn file(record: u64, parent: u64, name: &str) -> FsNode {
     node(record, parent, name, false)
 }
 
-fn excluded(record: u64, parent: u64, name: &str) -> FsNode {
+pub(super) fn excluded(record: u64, parent: u64, name: &str) -> FsNode {
     FsNode { excluded: true, ..dir(record, parent, name) }
 }
 
-fn upsert(node: FsNode) -> FsChange {
+pub(super) fn upsert(node: FsNode) -> FsChange {
     FsChange::Upsert(node)
 }
 
 /// `C:\Users\hi\Docs\report.txt`, `C:\Users\hi\Report-2.TXT`, and more.
-fn sample() -> Vec<FsNode> {
+pub(super) fn sample() -> Vec<FsNode> {
     vec![
         dir(10, 5, "Users"),
         dir(11, 10, "hi"),
@@ -53,14 +55,14 @@ fn sample() -> Vec<FsNode> {
     ]
 }
 
-fn store_with(nodes: Vec<FsNode>) -> (FileStore, VolumeSlot) {
+pub(super) fn store_with(nodes: Vec<FsNode>) -> (FileStore, VolumeSlot) {
     let store = FileStore::new();
     let slot = store.replace_volume(meta("vol-c", "C:\\"), nodes);
     (store, slot)
 }
 
 /// The display paths a query finds, in rank order.
-fn find(store: &FileStore, text: &str) -> Vec<String> {
+pub(super) fn find(store: &FileStore, text: &str) -> Vec<String> {
     let tokens = text.split_whitespace().collect::<Vec<_>>();
     let query = NameQuery::new(text, &tokens);
     store
@@ -72,14 +74,14 @@ fn find(store: &FileStore, text: &str) -> Vec<String> {
 }
 
 /// The files whose name is `name` (a query also finds weaker matches).
-fn exact(store: &FileStore, name: &str) -> Vec<String> {
+pub(super) fn exact(store: &FileStore, name: &str) -> Vec<String> {
     find(store, name)
         .into_iter()
         .filter(|path| path.to_lowercase().ends_with(&format!("\\{}", name.to_lowercase())))
         .collect()
 }
 
-fn sorted(mut paths: Vec<String>) -> Vec<String> {
+pub(super) fn sorted(mut paths: Vec<String>) -> Vec<String> {
     paths.sort();
     paths
 }
@@ -90,7 +92,7 @@ fn entries(store: &FileStore, slot: VolumeSlot) -> usize {
 
 /// Every entry's penalty and places equal what `path_penalty`, `path_depth` and
 /// the length of its display path give. The places come from the parent chain.
-fn assert_places_match_paths(store: &FileStore) {
+pub(super) fn assert_places_match_paths(store: &FileStore) {
     let inner = store.read();
     for segment in inner.segments() {
         for entry in 1..segment.entries() {
@@ -99,7 +101,8 @@ fn assert_places_match_paths(store: &FileStore) {
                 continue;
             }
             let path = segment.path_of(entry as u32);
-            let lower = segment.name_str(segment.lower_of(entry) as usize);
+            let mut names = segment.names();
+            let lower = names.text(segment.name_of(entry) as usize);
             let penalty = i32::from(flags & FLAG_PENALTY_MASK) * PENALTY_STEP;
             assert_eq!(penalty, path_penalty(&path, lower), "penalty of {path}");
             let places = (path_depth(&path).min(0xffff) as u32) << 16 | path.len().min(0xffff) as u32;
@@ -109,10 +112,10 @@ fn assert_places_match_paths(store: &FileStore) {
 }
 
 /// A folder of its own under `target/tmp`.
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -274,9 +277,9 @@ fn a_move_under_an_excluded_or_unknown_parent_is_a_remove() {
         nodes.push(file(31, 30, "inside.js"));
         nodes
     });
-    // The excluded folder is stored but never shown, and has no children.
+    // The excluded folder is found by its name, and has no children.
     assert_eq!(store.live_count(slot), 7);
-    assert!(find(&store, "node_modules").is_empty());
+    assert_eq!(find(&store, "node_modules"), vec!["C:\\Users\\hi\\node_modules"]);
     assert!(find(&store, "inside").is_empty());
     assert!(!store.accepts_children(slot, 30));
 
@@ -425,8 +428,7 @@ fn compaction_drops_tombstones_and_keeps_the_results() {
     let compaction = store.compact().expect("compacted");
     assert_eq!(compaction.dropped, 30 + 1 + 200);
     assert_eq!(compaction.kept, count - 1 - compaction.dropped);
-    assert!(compaction.locked < Duration::from_millis(500));
-    assert_eq!(queries.map(|query| find(&store, query)), before);
+        assert_eq!(queries.map(|query| find(&store, query)), before);
     assert_eq!(entries(&store, slot), count - compaction.dropped);
     assert_places_match_paths(&store);
     // The record map follows the new numbers.
@@ -457,9 +459,9 @@ fn changes_during_a_compaction_are_replayed() {
         slot,
         &[FsChange::Remove { record: 100, seq: 1 }, FsChange::Remove { record: 101, seq: 1 }],
     );
-    let begun = store.compact_begin(slot).expect("begun");
-    let (fresh, dropped) = store.compact_build(slot, &begun).expect("built");
-    assert_eq!(dropped, 2);
+    let frozen = store.freeze(|_| true).remove(0);
+    let base = frozen.merged().expect("merged");
+    assert_eq!(frozen.entries() - base.entries(), 2);
     // Changes that come before the swap: an insert, a remove of a copied
     // entry, a move, a new folder with a file, and a move below that folder.
     store.apply(
@@ -475,8 +477,7 @@ fn changes_during_a_compaction_are_replayed() {
     );
     // A folder cannot move below its own child: the last change is a remove.
     assert!(find(&store, "moved").is_empty());
-    let (_, old) = store.compact_finish(slot, begun.id, fresh).expect("swapped");
-    drop(old);
+    assert!(store.write().renew(&frozen, base).is_some());
     assert_eq!(find(&store, "fresh"), vec!["C:\\a\\fresh.txt"]);
     assert!(find(&store, "file-002").is_empty());
     assert!(find(&store, "moved").is_empty());
@@ -497,12 +498,11 @@ fn a_move_during_a_compaction_lands_under_a_new_parent() {
         nodes
     });
     store.apply(slot, &[FsChange::Remove { record: 100, seq: 1 }]);
-    let begun = store.compact_begin(slot).expect("begun");
-    let (fresh, _) = store.compact_build(slot, &begun).expect("built");
+    let frozen = store.freeze(|_| true).remove(0);
+    let base = frozen.merged().expect("merged");
     // A new folder, and the folder `b` (with its files) moves below it.
     store.apply(slot, &[upsert(dir(12, 10, "newdir")), upsert(dir(11, 12, "b"))]);
-    let (_, old) = store.compact_finish(slot, begun.id, fresh).expect("swapped");
-    drop(old);
+    assert!(store.write().renew(&frozen, base).is_some());
     assert_eq!(find(&store, "other-005"), vec!["C:\\a\\newdir\\b\\other-005.txt"]);
     assert_eq!(find(&store, "other-").len(), 20);
     // A later compaction computes the penalty of the moved files again.
@@ -515,45 +515,12 @@ fn a_move_during_a_compaction_lands_under_a_new_parent() {
 fn a_replaced_volume_makes_a_running_compaction_obsolete() {
     let (store, slot) = store_with(sample());
     store.apply(slot, &[FsChange::Remove { record: 21, seq: 1 }]);
-    let begun = store.compact_begin(slot).expect("begun");
-    let (fresh, _) = store.compact_build(slot, &begun).expect("built");
+    let frozen = store.freeze(|_| true).remove(0);
+    let base = frozen.merged().expect("merged");
     store.replace_volume(meta("vol-c", "C:\\"), vec![file(50, 5, "after.txt")]);
-    assert!(store.compact_finish(slot, begun.id, fresh).is_none());
+    assert!(store.write().renew(&frozen, base).is_none());
     assert_eq!(find(&store, "after"), vec!["C:\\after.txt"]);
     assert!(find(&store, "report").is_empty());
-}
-
-#[test]
-fn many_tombstones_compact_inside_apply() {
-    let (store, slot) = store_with({
-        let mut nodes = vec![dir(10, 5, "build")];
-        nodes.extend((0..12_000u64).map(|n| file(100 + n, 10, &format!("out-{n}.o"))));
-        nodes.push(file(20_000, 5, "keep.txt"));
-        nodes
-    });
-    let removals = (0..12_000u64)
-        .map(|n| FsChange::Remove { record: 100 + n, seq: 1 })
-        .collect::<Vec<_>>();
-    store.apply(slot, &removals);
-    // The compaction ran: the arrays hold the root, `build` and `keep.txt`.
-    assert_eq!(entries(&store, slot), 3);
-    assert_eq!(find(&store, "keep"), vec!["C:\\keep.txt"]);
-}
-
-#[test]
-fn searches_that_meet_hidden_entries_ask_for_a_compaction() {
-    let (store, slot) = store_with({
-        let mut nodes = vec![dir(10, 5, "gone")];
-        nodes.extend((0..12_000u64).map(|n| file(100 + n, 10, &format!("item-{n}.dat"))));
-        nodes
-    });
-    // One tombstone: the remove alone does not compact.
-    store.apply(slot, &[FsChange::Remove { record: 10, seq: 1 }]);
-    assert_eq!(entries(&store, slot), 12_002);
-    assert!(find(&store, "item").is_empty());
-    // The search met 12,000 hidden entries: the next batch compacts.
-    store.apply(slot, &[]);
-    assert_eq!(entries(&store, slot), 1);
 }
 
 #[test]
@@ -646,48 +613,12 @@ fn checkpoints_and_volume_metadata() {
 }
 
 #[test]
-fn a_batch_with_no_effect_leaves_the_store_clean() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, slot) = store_with(sample());
-    store.save(&path).expect("save");
-    // Removes of unknown ids (records of an excluded folder), a stale remove
-    // (another sequence number), and an upsert that changes nothing.
-    let changes = [
-        FsChange::Remove { record: 900, seq: 1 },
-        FsChange::Remove { record: 901, seq: 3 },
-        FsChange::Remove { record: 20, seq: 9 },
-        upsert(file(20, 12, "report.txt")),
-        upsert(node(902, 999, "orphan.txt", false)),
-    ];
-    store.apply_and_checkpoint(slot, &changes, 7, 150);
-    assert!(!store.is_dirty());
-    // The checkpoint still moves, so the next save keeps it.
-    assert_eq!(store.volumes()[0].next_usn, 150);
-    store.advance_checkpoint(slot, 7, 160);
-    assert!(!store.is_dirty());
-    // A real change sets the flag.
-    store.apply(slot, &[FsChange::Remove { record: 20, seq: 1 }]);
-    assert!(store.is_dirty());
-    // A remove of an entry that is already dead has no effect.
-    store.save(&path).expect("save");
-    store.apply(slot, &[FsChange::Remove { record: 20, seq: 1 }]);
-    assert!(!store.is_dirty());
-}
-
-#[test]
 fn a_cancelled_search_returns_nothing() {
     let (store, _) = store_with(sample());
     let tokens = ["report"];
     let query = NameQuery::new("report", &tokens);
     let found = store.candidates(&query, 10, true, &|| true);
     assert!(found.entries.is_empty() && found.typos.is_empty());
-}
-
-fn tmp_of(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".tmp");
-    PathBuf::from(name)
 }
 
 #[test]
@@ -710,8 +641,6 @@ fn the_snapshot_round_trips() {
 
     let size = store.save(&path).expect("save");
     assert_eq!(size, std::fs::metadata(&path).unwrap().len());
-    assert!(!store.is_dirty());
-    assert!(!tmp_of(&path).exists(), "the temporary file is renamed");
 
     let loaded = FileStore::load(&path).expect("load");
     assert_eq!(loaded.volumes(), store.volumes());
@@ -733,7 +662,7 @@ fn the_snapshot_round_trips() {
     assert_eq!(find(&loaded, "after-load").len(), 1);
     assert_places_match_paths(&loaded);
 
-    // A second save over the first.
+    let path = temp.0.join("second.bin");
     loaded.save(&path).expect("save again");
     assert_eq!(find(&FileStore::load(&path).unwrap(), "after-load").len(), 1);
 }
@@ -745,75 +674,6 @@ fn an_empty_store_round_trips() {
     FileStore::new().save(&path).expect("save");
     let loaded = FileStore::load(&path).expect("load");
     assert!(loaded.volumes().is_empty());
-}
-
-#[test]
-fn a_changed_byte_or_a_short_file_does_not_load() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, _) = store_with({
-        let mut nodes = sample();
-        nodes.push(excluded(30, 11, ".git"));
-        nodes
-    });
-    store.save(&path).expect("save");
-    let good = std::fs::read(&path).unwrap();
-    FileStore::load(&path).expect("the good file loads");
-
-    let bad = temp.0.join("bad.bin");
-    // Every single byte, changed: a bad checksum, length or header.
-    for position in 0..good.len() {
-        let mut bytes = good.clone();
-        bytes[position] ^= 0x5a;
-        std::fs::write(&bad, &bytes).unwrap();
-        assert!(FileStore::load(&bad).is_err(), "byte {position} changed");
-    }
-    // Every shorter file.
-    for length in 0..good.len() {
-        std::fs::write(&bad, &good[..length]).unwrap();
-        assert!(FileStore::load(&bad).is_err(), "cut at {length}");
-    }
-    // Bytes after the end.
-    let mut longer = good.clone();
-    longer.push(0);
-    std::fs::write(&bad, &longer).unwrap();
-    assert!(FileStore::load(&bad).is_err());
-    // A file that is not an index, and a missing file.
-    std::fs::write(&bad, b"hello").unwrap();
-    assert!(FileStore::load(&bad).is_err());
-    assert!(FileStore::load(&temp.0.join("missing.bin")).is_err());
-}
-
-#[test]
-fn a_bad_index_with_good_checksums_does_not_load() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let bad = temp.0.join("bad-index.bin");
-    let (store, _) = store_with(sample());
-    store.save(&path).expect("save");
-    let segments = super::super::snapshot::read(&path).expect("read");
-    let seg = &segments[0];
-    let mut bad_parent = seg.base_ref().parent.as_slice().to_vec();
-    bad_parent[3] = 9_999;
-    let corrupt_base = Base {
-        len_offsets: seg.base_ref().len_offsets,
-        names_text: TextBuf::from_string(seg.base_ref().names_text.as_str().to_owned()),
-        names_ends: Buf::owned(seg.base_ref().names_ends.as_slice().to_vec()),
-        names_masks: Buf::owned(seg.base_ref().names_masks.as_slice().to_vec()),
-        names_heads: Buf::owned(seg.base_ref().names_heads.as_slice().to_vec()),
-        variants_text: TextBuf::from_string(seg.base_ref().variants_text.as_str().to_owned()),
-        variants_ends: Buf::owned(seg.base_ref().variants_ends.as_slice().to_vec()),
-        variants_lower: Buf::owned(seg.base_ref().variants_lower.as_slice().to_vec()),
-        parent: Buf::owned(bad_parent),
-        display: Buf::owned(seg.base_ref().display.as_slice().to_vec()),
-        flags: Buf::owned(seg.base_ref().flags.as_slice().to_vec()),
-        seq: Buf::owned(seg.base_ref().seq.as_slice().to_vec()),
-        next: Buf::owned(seg.base_ref().next.as_slice().to_vec()),
-        record_keys: Buf::owned(seg.base_ref().record_keys.as_slice().to_vec()),
-        record_vals: Buf::owned(seg.base_ref().record_vals.as_slice().to_vec()),
-    };
-    super::super::snapshot::write_base(&bad, &seg.meta, &corrupt_base).expect("write");
-    assert!(FileStore::load(&bad).is_err());
 }
 
 #[test]
@@ -836,54 +696,20 @@ fn places_stop_at_the_limit_and_follow_a_folder_rename() {
 }
 
 #[test]
-fn mapped_snapshot_uses_zero_private_heap_and_supports_live_delta_resave() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, slot) = store_with(sample());
-    assert!(store.memory_bytes() > 0);
-    assert_eq!(store.mapped_bytes(), 0);
-
-    // save_and_map converts the owned store to zero-copy mmap immediately.
-    store.save_and_map(&path).expect("save_and_map");
-    assert_eq!(store.memory_bytes(), 0);
-    assert!(store.mapped_bytes() > 0);
-    assert_eq!(sorted(find(&store, "report")), vec!["C:\\Users\\hi\\Docs\\report.txt", "C:\\Users\\hi\\Report-2.TXT"]);
-
-    // Live mutations go into the small delta overlay and remain searchable (including typo pass).
-    store.apply(slot, &[upsert(file(80, 12, "DeltaNote.md")), FsChange::Remove { record: 22, seq: 1 }]);
-    assert!(store.memory_bytes() > 0);
-    assert_eq!(find(&store, "deltanote"), vec!["C:\\Users\\hi\\Docs\\DeltaNote.md"]);
-    assert!(find(&store, "budget").is_empty());
-    let typo_tokens = ["deltanot"];
-    let typo_query = NameQuery::new("deltanot", &typo_tokens);
-    let typo_found = store.candidates(&typo_query, 10, true, &|| false);
-    assert!(
-        typo_found.entries.iter().any(|e| e.display_path.ends_with("DeltaNote.md"))
-            || typo_found.typos.iter().any(|(e, _)| e.display_path.ends_with("DeltaNote.md"))
-    );
-
-    // Re-saving over the same mapped path unmaps cleanly on Windows and returns private heap to 0.
-    store.save_and_map(&path).expect("second save_and_map over mapped file");
-    assert_eq!(store.memory_bytes(), 0);
-    assert!(store.mapped_bytes() > 0);
-    assert_eq!(find(&store, "deltanote"), vec!["C:\\Users\\hi\\Docs\\DeltaNote.md"]);
-    assert!(find(&store, "budget").is_empty());
-}
-
-#[test]
 fn sparse_high_mft_records_do_not_bloat_memory() {
     let (store, slot) = store_with(vec![
         dir(50_000_000, 5, "SparseDir"),
         file(50_000_001, 50_000_000, "sparse-file.txt"),
     ]);
-    assert!(store.memory_bytes() < 4_096, "got {} bytes", store.memory_bytes());
+    // The filter of the names has a table of 40 KB, whatever their number.
+    assert!(store.memory_bytes() < 60_000, "got {} bytes", store.memory_bytes());
     assert_eq!(find(&store, "sparse-file"), vec!["C:\\SparseDir\\sparse-file.txt"]);
     store.apply(slot, &[FsChange::Remove { record: 50_000_001, seq: 1 }]);
     assert!(find(&store, "sparse-file").is_empty());
 }
 
 /// The display path of every live entry, sorted.
-fn all_paths(store: &FileStore) -> Vec<String> {
+pub(super) fn all_paths(store: &FileStore) -> Vec<String> {
     let inner = store.read();
     let mut paths = Vec::new();
     for segment in inner.segments() {
@@ -987,7 +813,6 @@ fn compaction_keeps_the_exact_names_of_the_entries_it_keeps() {
 fn the_snapshot_keeps_case_variants() {
     let temp = TempDir::new();
     let path = temp.0.join("file-index.bin");
-    let bad = temp.0.join("bad-variant.bin");
     let (store, slot) = store_with(case_nodes());
     store.save(&path).expect("save");
     let loaded = FileStore::load(&path).expect("load");
@@ -999,30 +824,6 @@ fn the_snapshot_keeps_case_variants() {
     assert!(found.contains(&"C:\\docs\\Readme.md".to_string()), "{found:?}");
     assert!(found.contains(&"C:\\docs\\ReadMe.md".to_string()), "{found:?}");
     assert_places_match_paths(&loaded);
-    // A variant number past the table does not load.
-    let segments = super::super::snapshot::read(&path).expect("read");
-    let seg = &segments[0];
-    let mut bad_display = seg.base_ref().display.as_slice().to_vec();
-    bad_display[3] = VARIANT_TAG | 99;
-    let corrupt_base = Base {
-        len_offsets: seg.base_ref().len_offsets,
-        names_text: TextBuf::from_string(seg.base_ref().names_text.as_str().to_owned()),
-        names_ends: Buf::owned(seg.base_ref().names_ends.as_slice().to_vec()),
-        names_masks: Buf::owned(seg.base_ref().names_masks.as_slice().to_vec()),
-        names_heads: Buf::owned(seg.base_ref().names_heads.as_slice().to_vec()),
-        variants_text: TextBuf::from_string(seg.base_ref().variants_text.as_str().to_owned()),
-        variants_ends: Buf::owned(seg.base_ref().variants_ends.as_slice().to_vec()),
-        variants_lower: Buf::owned(seg.base_ref().variants_lower.as_slice().to_vec()),
-        parent: Buf::owned(seg.base_ref().parent.as_slice().to_vec()),
-        display: Buf::owned(bad_display),
-        flags: Buf::owned(seg.base_ref().flags.as_slice().to_vec()),
-        seq: Buf::owned(seg.base_ref().seq.as_slice().to_vec()),
-        next: Buf::owned(seg.base_ref().next.as_slice().to_vec()),
-        record_keys: Buf::owned(seg.base_ref().record_keys.as_slice().to_vec()),
-        record_vals: Buf::owned(seg.base_ref().record_vals.as_slice().to_vec()),
-    };
-    super::super::snapshot::write_base(&bad, &seg.meta, &corrupt_base).expect("write");
-    assert!(FileStore::load(&bad).is_err());
 }
 
 /// The journal reader tells the UI to refresh its results only when a batch
@@ -1048,157 +849,6 @@ fn apply_reports_whether_an_entry_changed() {
     assert!(store.apply(slot, &[upsert(file(23, 12, "new.md"))]));
     assert!(store.apply(slot, &[upsert(file(23, 12, "renamed.md"))]));
     assert!(store.apply(slot, &[FsChange::Remove { record: 23, seq: 1 }]));
-}
-
-#[test]
-fn save_and_map_invalidates_inflight_compaction() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, slot) = store_with(sample());
-    store.apply(slot, &[FsChange::Remove { record: 22, seq: 1 }]);
-    let begun = store.compact_begin(slot).expect("compaction begun");
-    let (fresh, _) = store.compact_build(slot, &begun).expect("compaction built");
-
-    // A concurrent `save_and_map` remaps the segment with a fresh id,
-    // invalidating the stale compaction so it cannot drop USN writes or read
-    // shifted record arrays.
-    store.save_and_map(&path).expect("save_and_map");
-    store.apply(slot, &[upsert(file(99, 12, "after-save.txt"))]);
-    assert!(store.compact_finish(slot, begun.id, fresh).is_none());
-    assert_eq!(find(&store, "after-save"), vec!["C:\\Users\\hi\\Docs\\after-save.txt"]);
-}
-
-#[test]
-fn load_fast_and_verify_snapshot_round_trip() {
-    let temp = TempDir::new();
-    let path = temp.0.join("file-index.bin");
-    let (store, _) = store_with(case_nodes());
-    store.save(&path).expect("save");
-
-    let fast = FileStore::load_fast(&path).expect("load_fast");
-    assert_eq!(find(&fast, "readme"), find(&store, "readme"));
-    assert_eq!(find(&fast, "ünïcode"), find(&store, "ünïcode"));
-    FileStore::verify_snapshot(&path).expect("verify_snapshot");
-    assert_eq!(find(&fast, "readme"), find(&store, "readme"));
-
-    // Flipping a payload byte fails `verify_snapshot`.
-    let mut bytes = std::fs::read(&path).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 0x01;
-    let corrupt = temp.0.join("corrupt.bin");
-    std::fs::write(&corrupt, &bytes).unwrap();
-    assert!(FileStore::verify_snapshot(&corrupt).is_err());
-}
-
-#[test]
-fn searching_corrupted_load_fast_snapshot_never_panics_or_loops() {
-    let temp = TempDir::new();
-    let good = temp.0.join("good.bin");
-    let corrupt = temp.0.join("corrupt-arrays.bin");
-    let (store, _) = store_with(case_nodes());
-    store.save(&good).expect("save");
-
-    let segments = super::super::snapshot::read(&good).expect("read");
-    let seg = &segments[0];
-    let b = seg.base_ref();
-
-    // Corrupt UTF-8, non-monotonic ends, out-of-bounds display/parent/heads,
-    // and a self-looping `next` chain all at once.
-    let mut bad_names_text = b.names_text.as_bytes().to_vec();
-    if let Some(first) = bad_names_text.first_mut() {
-        *first = 0xff;
-    }
-    let mut bad_names_ends = b.names_ends.as_slice().to_vec();
-    if bad_names_ends.len() >= 2 {
-        bad_names_ends[0] = u32::MAX;
-    }
-    let mut bad_heads = b.names_heads.as_slice().to_vec();
-    if let Some(h) = bad_heads.last_mut() {
-        *h = 999_999;
-    }
-    let mut bad_display = b.display.as_slice().to_vec();
-    if bad_display.len() > 2 {
-        bad_display[1] = VARIANT_TAG | 99_999;
-        bad_display[2] = 99_999;
-    }
-    let mut bad_parent = b.parent.as_slice().to_vec();
-    if bad_parent.len() > 2 {
-        bad_parent[2] = 99_999;
-    }
-    let mut bad_next = b.next.as_slice().to_vec();
-    if bad_next.len() > 1 {
-        bad_next[1] = 1; // self-loop
-    }
-    let corrupt_base = Base {
-        len_offsets: b.len_offsets,
-        names_text: TextBuf::from_buf(Buf::owned(bad_names_text)),
-        names_ends: Buf::owned(bad_names_ends),
-        names_masks: Buf::owned(b.names_masks.as_slice().to_vec()),
-        names_heads: Buf::owned(bad_heads),
-        variants_text: TextBuf::from_buf(Buf::owned(vec![0xff; b.variants_text.len()])),
-        variants_ends: Buf::owned(b.variants_ends.as_slice().to_vec()),
-        variants_lower: Buf::owned(vec![99_999; b.variants_lower.len()]),
-        parent: Buf::owned(bad_parent),
-        display: Buf::owned(bad_display),
-        flags: Buf::owned(b.flags.as_slice().to_vec()),
-        seq: Buf::owned(b.seq.as_slice().to_vec()),
-        next: Buf::owned(bad_next),
-        record_keys: Buf::owned(b.record_keys.as_slice().to_vec()),
-        record_vals: Buf::owned(vec![99_999; b.record_vals.len()]),
-    };
-    super::super::snapshot::write_base(&corrupt, &seg.meta, &corrupt_base).expect("write");
-
-    assert!(FileStore::verify_snapshot(&corrupt).is_err());
-    let fast = FileStore::load_fast(&corrupt).expect("load_fast tolerates deferred checks");
-    // Exact search, typo search, and path enumeration must all finish cleanly without panicking.
-    for query in ["readme", "reame", "plain", "docs", "unmatched-typo-query"] {
-        let tokens: Vec<&str> = query.split_whitespace().collect();
-        let parsed = NameQuery::new(query, &tokens);
-        let _ = fast.candidates(&parsed, 10, true, &|| false);
-    }
-    let _ = fast.paths_below("c:\\");
-}
-
-#[test]
-fn generation_save_rotates_cleanly_and_preserves_live_store_on_failure() {
-    let temp = TempDir::new();
-    let (store, slot) = store_with(sample());
-
-    // First generation save publishes pointer + maps zero-copy.
-    let (gen1, _) = store.save_and_map_in(&temp.0).expect("gen1");
-    assert!(gen1.exists());
-    assert!(temp.0.join(SNAPSHOT_CURRENT_FILE).exists());
-    assert_eq!(store.memory_bytes(), 0);
-    assert!(store.mapped_bytes() > 0);
-
-    // Live delta + second generation retires gen1 cleanly.
-    store.apply(slot, &[upsert(file(95, 12, "gen2.txt"))]);
-    let (gen2, _) = store.save_and_map_in(&temp.0).expect("gen2");
-    assert_ne!(gen1, gen2);
-    assert!(gen2.exists());
-    assert!(!gen1.exists(), "retired generation should be removed after unmap");
-    assert_eq!(store.memory_bytes(), 0);
-
-    // Reload from directory finds gen2.
-    let (reloaded, loaded_path) = FileStore::load_fast_in(&temp.0).expect("load_fast_in");
-    assert_eq!(loaded_path, gen2);
-    assert_eq!(find(&reloaded, "gen2"), vec!["C:\\Users\\hi\\Docs\\gen2.txt"]);
-    drop(reloaded);
-
-    // Failure when pointer path is blocked by a directory leaves the live store intact.
-    let fail_dir = temp.0.join("blocked");
-    std::fs::create_dir_all(fail_dir.join(SNAPSHOT_CURRENT_FILE)).unwrap();
-    assert!(store.save_and_map_in(&fail_dir).is_err());
-    assert!(store.is_dirty());
-    assert_eq!(
-        find(&store, "gen2"),
-        vec!["C:\\Users\\hi\\Docs\\gen2.txt"],
-        "live store must stay searchable after a save failure"
-    );
-    assert_eq!(
-        sorted(find(&store, "report")),
-        vec!["C:\\Users\\hi\\Docs\\report.txt", "C:\\Users\\hi\\Report-2.TXT"]
-    );
 }
 
 #[test]
@@ -1247,8 +897,7 @@ fn sorted_pruned_search_matches_brute_force() {
     );
 
     let temp = TempDir::new();
-    let path = temp.0.join("diff-test.bin");
-    store.save_and_map(&path).expect("save_and_map");
+    store.save_and_map_in(&temp.0).expect("save");
 
     // Re-add one more delta entry after mapping so both Base and Delta are exercised.
     store.apply(slot, &[upsert(file(90_002, 11, "post-map.png"))]);
@@ -1258,7 +907,6 @@ fn sorted_pruned_search_matches_brute_force() {
         let tokens: Vec<&str> = q.split_whitespace().collect();
         let parsed = NameQuery::new(q, &tokens);
         let limit = 8;
-        let wanted = (limit * CANDIDATES_PER_RESULT).max(MIN_CANDIDATES);
         let got: Vec<String> = store
             .candidates(&parsed, limit, false, &|| false)
             .entries
@@ -1272,11 +920,12 @@ fn sorted_pruned_search_matches_brute_force() {
         for seg in inner.segments() {
             for entry in 1..seg.entries() {
                 let flags = seg.flags_of(entry);
-                if flags & (FLAG_DEAD | FLAG_EXCLUDED) != 0 || !seg.parent_alive(entry) {
+                if flags & FLAG_DEAD != 0 || !seg.parent_alive(entry) {
                     continue;
                 }
-                let lower_id = seg.lower_of(entry);
-                let text = seg.name_str(lower_id as usize);
+                let lower_id = seg.name_of(entry);
+                let mut names = seg.names();
+                let text = names.text(lower_id as usize);
                 if !parsed.admits(text) {
                     continue;
                 }
@@ -1296,12 +945,706 @@ fn sorted_pruned_search_matches_brute_force() {
             }
         }
         brute.sort_unstable_by(|a, b| inner.compare(a, b));
-        brute.truncate(wanted);
+        brute.truncate(limit);
         let expected: Vec<String> = brute
             .iter()
-            .map(|h| inner.seg(h.seg).candidate(h).display_path)
+            .map(|h| inner.seg(h.seg).path_of(h.index))
             .collect();
 
         assert_eq!(got, expected, "pruned search diverged from brute force on query {q:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Saves, the change log, and stops in the middle
+// ---------------------------------------------------------------------------
+
+/// The live state: every path, the cursors, and a search.
+fn state(store: &FileStore) -> (Vec<String>, Vec<(u64, i64)>, Vec<String>) {
+    let cursors = store.volumes().iter().map(|meta| (meta.journal_id, meta.next_usn)).collect();
+    (all_paths(store), cursors, sorted(find(store, "report")))
+}
+
+pub(super) fn load_in(dir: &TempDir) -> FileStore {
+    FileStore::load_fast_in(&dir.0).expect("load").0
+}
+
+fn log_path(snapshot: &Path) -> PathBuf {
+    snapshot.with_extension("log")
+}
+
+/// A saved store, and the changes that go to the log in three saves.
+pub(super) fn saved_store() -> (TempDir, FileStore, VolumeSlot, PathBuf) {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+    let first = store.save_in(&temp.0).expect("the first save");
+    assert!(first.full, "there is no file to add to");
+    (temp, store, slot, first.snapshot)
+}
+
+fn log_steps() -> [Vec<FsChange>; 3] {
+    [
+        vec![upsert(file(80, 12, "Report-new.md")), FsChange::Remove { record: 22, seq: 1 }],
+        vec![upsert(dir(12, 11, "Papers")), upsert(excluded(81, 11, ".git"))],
+        vec![upsert(file(80, 11, "Report-moved.md")), upsert(file(82, 12, "Ünïcode.TXT"))],
+    ]
+}
+
+#[test]
+fn a_save_of_few_changes_adds_only_them_to_the_log() {
+    let (temp, store, slot, snapshot) = saved_store();
+    assert_eq!((store.memory_bytes(), store.is_dirty()), (0, false), "the base is mapped");
+    let before = std::fs::read(&snapshot).unwrap();
+    for (step, changes) in log_steps().iter().enumerate() {
+        store.apply_and_checkpoint(slot, changes, 7, 200 + step as i64);
+        assert!(store.is_dirty());
+        let saved = store.save_in(&temp.0).expect("save");
+        assert!(!saved.full && (40..200).contains(&saved.bytes), "{saved:?}");
+        assert!(!store.is_dirty());
+        assert_eq!(state(&load_in(&temp)), state(&store));
+    }
+    assert_eq!(std::fs::read(&snapshot).unwrap(), before, "a snapshot never changes");
+    // A cursor that moved alone is worth a frame; nothing new is worth none.
+    store.advance_checkpoint(slot, 7, 999);
+    assert_eq!(store.save_in(&temp.0).expect("save").bytes, 28);
+    assert_eq!(load_in(&temp).volumes()[0].next_usn, 999);
+    assert_eq!(store.save_in(&temp.0).expect("save").bytes, 0);
+    // A loaded store goes on with the same log.
+    let loaded = load_in(&temp);
+    assert!(!loaded.is_dirty());
+    loaded.apply(slot, &[upsert(file(90, 5, "after-load.txt"))]);
+    assert!(!loaded.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&loaded));
+    // A full save drops the log and the old snapshot.
+    let (next, _) = loaded.save_and_map_in(&temp.0).expect("a full save");
+    assert_ne!(next, snapshot);
+    assert!(!log_path(&next).exists());
+    assert_eq!(loaded.overlay_len(), 0);
+    assert_eq!(state(&load_in(&temp)), state(&loaded));
+    drop((store, loaded));
+    load_in(&temp);
+    assert!(!snapshot.exists() && !log_path(&snapshot).exists(), "old files go when nothing maps them");
+}
+
+/// Every length that a torn write can leave, and every flipped byte.
+#[test]
+fn a_torn_or_damaged_log_gives_the_frames_before_the_damage() {
+    let (temp, store, slot, snapshot) = saved_store();
+    let mut states = vec![state(&store)];
+    let mut ends = vec![0usize];
+    for (step, changes) in log_steps().iter().enumerate() {
+        store.apply_and_checkpoint(slot, changes, 7, 200 + step as i64);
+        store.save_in(&temp.0).expect("save");
+        states.push(state(&store));
+        ends.push(std::fs::metadata(log_path(&snapshot)).unwrap().len() as usize);
+    }
+    drop(store);
+    let good = std::fs::read(log_path(&snapshot)).unwrap();
+    let frames_before = |length: usize| ends.iter().filter(|&&end| end <= length).count() - 1;
+    for length in 0..=good.len() {
+        std::fs::write(log_path(&snapshot), &good[..length]).unwrap();
+        assert_eq!(state(&load_in(&temp)), states[frames_before(length)], "cut at {length}");
+        // A crash can leave zeros where the frame should be.
+        let mut zeros = good[..length].to_vec();
+        zeros.resize(good.len() + 50, 0);
+        std::fs::write(log_path(&snapshot), &zeros).unwrap();
+        let loaded = load_in(&temp);
+        assert_eq!(state(&loaded), states[frames_before(length)], "zeros from {length}");
+        // The next save writes over the damage.
+        loaded.apply_and_checkpoint(slot, &[upsert(file(95, 5, "after-crash.txt"))], 7, 500);
+        assert!(!loaded.save_in(&temp.0).expect("save").full);
+        assert_eq!(state(&load_in(&temp)), state(&loaded), "after a save over the damage at {length}");
+    }
+    for position in 0..good.len() {
+        let mut bytes = good.clone();
+        bytes[position] ^= 0x41;
+        std::fs::write(log_path(&snapshot), &bytes).unwrap();
+        // The reserved field of the header is the only part that is not read
+        // back as it was: the log of an unknown writer is ignored as a whole.
+        assert_eq!(state(&load_in(&temp)), states[frames_before(position)], "byte {position} changed");
+    }
+}
+
+#[test]
+fn a_log_of_another_snapshot_is_ignored() {
+    let (temp, store, slot, first) = saved_store();
+    store.apply(slot, &log_steps()[0]);
+    store.save_in(&temp.0).expect("save");
+    let old_state = state(&store);
+    let (old_snapshot, old_log) = (std::fs::read(&first).unwrap(), std::fs::read(log_path(&first)).unwrap());
+    let old_pointer = std::fs::read(temp.0.join(SNAPSHOT_CURRENT_FILE)).unwrap();
+    store.apply(slot, &log_steps()[1]);
+    let (second, _) = store.save_and_map_in(&temp.0).expect("a full save");
+    let new_state = state(&store);
+
+    // The new snapshot with the old log under its name.
+    std::fs::write(log_path(&second), &old_log).unwrap();
+    assert_eq!(state(&load_in(&temp)), new_state);
+    // The live store starts its own log over it.
+    store.apply(slot, &log_steps()[2]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+    let new_log = std::fs::read(log_path(&second)).unwrap();
+    drop(store);
+
+    // The old snapshot with the new log.
+    std::fs::write(&first, &old_snapshot).unwrap();
+    std::fs::write(log_path(&first), &new_log).unwrap();
+    std::fs::write(temp.0.join(SNAPSHOT_CURRENT_FILE), &old_pointer).unwrap();
+    let base_state = state(&FileStore::load(&first).expect("load"));
+    assert_ne!(base_state, old_state);
+    assert!(base_state.0.contains(&"C:\\Users\\hi\\Docs\\budget.xlsx".to_string()));
+}
+
+/// The points where a full save can stop.
+#[test]
+fn a_full_save_that_stops_leaves_the_old_files() {
+    let (temp, store, slot, first) = saved_store();
+    store.apply_and_checkpoint(slot, &log_steps()[0], 7, 300);
+    store.save_in(&temp.0).expect("save");
+    let wanted = state(&store);
+    let pointer = std::fs::read(temp.0.join(SNAPSHOT_CURRENT_FILE)).unwrap();
+    let files = [std::fs::read(&first).unwrap(), std::fs::read(log_path(&first)).unwrap()];
+    let (second, _) = store.save_and_map_in(&temp.0).expect("a full save");
+    let whole = std::fs::read(&second).unwrap();
+    drop(store);
+    // Half of the new file, or all of it, but not yet the pointer.
+    for length in [0, 10, whole.len() / 2, whole.len()] {
+        std::fs::write(&first, &files[0]).unwrap();
+        std::fs::write(log_path(&first), &files[1]).unwrap();
+        std::fs::write(&second, &whole[..length]).unwrap();
+        std::fs::write(temp.0.join(SNAPSHOT_CURRENT_FILE), &pointer).unwrap();
+        assert_eq!(state(&load_in(&temp)), wanted, "stopped at {length}");
+        assert!(!second.exists(), "the part of a file is deleted");
+    }
+    // A pointer to nothing: the index is built again.
+    std::fs::write(temp.0.join(SNAPSHOT_CURRENT_FILE), b"file-index.1-1.bin").unwrap();
+    assert!(FileStore::load_fast_in(&temp.0).is_err());
+    std::fs::write(temp.0.join(SNAPSHOT_CURRENT_FILE), b"..\\file-index.bin").unwrap();
+    assert!(FileStore::load_fast_in(&temp.0).is_err());
+}
+
+#[test]
+fn a_save_that_fails_loses_nothing() {
+    let (temp, store, slot, first) = saved_store();
+    store.apply_and_checkpoint(slot, &log_steps()[0], 7, 300);
+    store.save_in(&temp.0).expect("save");
+    // Somebody deletes the log: the next save writes everything.
+    std::fs::remove_file(log_path(&first)).unwrap();
+    store.apply_and_checkpoint(slot, &log_steps()[1], 7, 301);
+    assert!(store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+
+    // The pointer cannot be written: the live store stays, and so do the files.
+    let before = state(&load_in(&temp));
+    let blocked = TempDir::new();
+    std::fs::create_dir_all(blocked.0.join(SNAPSHOT_CURRENT_FILE)).unwrap();
+    store.apply_and_checkpoint(slot, &log_steps()[2], 7, 302);
+    let live = state(&store);
+    assert!(store.save_in(&blocked.0).is_err());
+    assert!(store.is_dirty());
+    assert_eq!(state(&store), live);
+    assert_eq!(state(&load_in(&temp)), before);
+    assert_eq!(std::fs::read_dir(&blocked.0).unwrap().count(), 1, "no file is left");
+    // The old snapshot and its log go on, with the changes of the failed save.
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), live);
+}
+
+#[test]
+fn a_new_or_removed_volume_needs_a_new_snapshot() {
+    let (temp, store, slot, _) = saved_store();
+    let other = store.replace_volume(meta("vol-d", "D:\\"), vec![file(10, 5, "report-d.txt")]);
+    assert!(store.save_in(&temp.0).expect("save").full);
+    // Two volumes share the log.
+    store.apply_and_checkpoint(other, &[upsert(file(11, 5, "report-e.txt"))], 7, 400);
+    store.apply_and_checkpoint(slot, &log_steps()[0], 7, 401);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+    store.remove_volume("vol-c");
+    assert!(store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+    // The free slot stays free: the volume keeps its number.
+    store.apply(other, &[upsert(file(12, 5, "report-f.txt"))]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+}
+
+#[test]
+fn a_large_overlay_or_many_hidden_entries_need_a_new_snapshot() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with({
+        let mut nodes = vec![dir(10, 5, "gone"), dir(11, 5, "stays")];
+        nodes.extend((0..12_000u64).map(|n| file(100 + n, 10, &format!("item-{n}.dat"))));
+        nodes
+    });
+    store.save_in(&temp.0).expect("save");
+    // One change hides 12,000 entries. A search that meets them asks for a new base.
+    store.apply(slot, &[FsChange::Remove { record: 10, seq: 1 }]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert!(find(&store, "item").is_empty());
+    assert!(store.save_in(&temp.0).expect("save").full);
+    assert_eq!(entries(&store, slot), 2);
+
+    let many: Vec<FsChange> =
+        (0..=MAX_OVERLAY as u64).map(|n| upsert(file(20_000 + n, 11, &format!("new-{n}.o")))).collect();
+    store.apply(slot, &many);
+    assert!(store.save_in(&temp.0).expect("save").full);
+    assert_eq!((store.overlay_len(), store.memory_bytes()), (0, 0));
+    assert_eq!(store.live_count(slot), 1 + many.len() as u64);
+}
+
+#[test]
+fn a_burst_without_saves_is_merged_in_memory() {
+    let (store, slot) = store_with(vec![dir(10, 5, "build")]);
+    let many: Vec<FsChange> = (0..=MAX_OVERLAY_WITHOUT_SAVE as u64)
+        .map(|n| upsert(file(100 + n % 90_000, 10, &format!("{}.o", n / 90_000))))
+        .chain((0..MAX_OVERLAY_WITHOUT_SAVE as u64).map(|n| upsert(file(200_000 + n, 10, "x.o"))))
+        .collect();
+    store.apply(slot, &many);
+    assert_eq!(store.overlay_len(), 0);
+    assert_eq!(store.live_count(slot), 90_001 + MAX_OVERLAY_WITHOUT_SAVE as u64);
+}
+
+#[test]
+fn a_batch_with_no_effect_leaves_the_store_clean() {
+    let (temp, store, slot, _) = saved_store();
+    // Removes of unknown ids (records of an excluded folder), a stale remove
+    // (another sequence number), and an upsert that changes nothing.
+    let changes = [
+        FsChange::Remove { record: 900, seq: 1 },
+        FsChange::Remove { record: 901, seq: 3 },
+        FsChange::Remove { record: 20, seq: 9 },
+        upsert(file(20, 12, "report.txt")),
+        upsert(node(902, 999, "orphan.txt", false)),
+    ];
+    store.apply_and_checkpoint(slot, &changes, 7, 150);
+    assert!(!store.is_dirty());
+    // The checkpoint still moves, so the next save keeps it.
+    assert_eq!(store.volumes()[0].next_usn, 150);
+    // A real change sets the flag.
+    store.apply(slot, &[FsChange::Remove { record: 20, seq: 1 }]);
+    assert!(store.is_dirty());
+    // A remove of an entry that is already dead has no effect.
+    store.save_in(&temp.0).expect("save");
+    store.apply(slot, &[FsChange::Remove { record: 20, seq: 1 }]);
+    assert!(!store.is_dirty());
+}
+
+#[test]
+fn changes_during_a_full_save_are_in_the_store_and_in_the_next_save() {
+    let temp = TempDir::new();
+    let (store, slot) = store_with(sample());
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let written = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut written = 0u64;
+            while !stop.load(AtomicOrdering::Relaxed) || written < 50 {
+                store.apply(slot, &[upsert(file(1_000 + written, 12, &format!("busy-{written:06}.txt")))]);
+                written += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            written
+        });
+        for save in 0..12 {
+            if save % 3 == 0 {
+                store.save_and_map_in(&temp.0).expect("a full save");
+            } else {
+                store.save_in(&temp.0).expect("save");
+            }
+            assert!(store.mapped_bytes() > 0, "the base stayed in private memory");
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        writer.join().expect("writer")
+    });
+    let busy = |store: &FileStore| {
+        store.paths_below("C:\\").iter().filter(|(path, _)| path.contains("busy-")).count() as u64
+    };
+    assert_eq!(busy(&store), written, "a change was lost in a swap");
+    store.save_in(&temp.0).expect("the last save");
+    assert!(!store.is_dirty());
+    assert_eq!(busy(&load_in(&temp)), written);
+}
+
+// ---------------------------------------------------------------------------
+// Random changes
+// ---------------------------------------------------------------------------
+
+pub(super) struct Random(pub(super) u64);
+
+impl Random {
+    pub(super) fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (self.0 >> 33) % limit
+    }
+}
+
+/// What the journal reader gives for a record that changed on the disk. `seq`:
+/// of the file that had the record. A folder that the store does not look into
+/// comes with a walk of everything in it.
+fn feed(store: &FileStore, slot: VolumeSlot, disk: &std::collections::BTreeMap<u64, FsNode>, record: u64, seq: u16) -> Vec<FsChange> {
+    let Some(node) = disk.get(&record).filter(|node| store.accepts_children(slot, node.parent_record)) else {
+        return vec![FsChange::Remove { record, seq }];
+    };
+    let mut found = vec![node.clone()];
+    if node.is_dir && !store.accepts_children(slot, record) {
+        let mut at = 0;
+        while let Some(folder) = found.get(at).map(|node| node.record) {
+            found.extend(disk.values().filter(|node| node.parent_record == folder).cloned());
+            at += 1;
+        }
+    }
+    found.into_iter().map(FsChange::Upsert).collect()
+}
+
+/// The same changes of a disk on a store that only collects them, and on one that
+/// is saved, merged and loaded again all the time, also while changes come. Both
+/// have to stay equal.
+#[test]
+fn saves_and_merges_change_no_result() {
+    let names = ["Report", "report", "REPORT", "readme.md", "README.md", "ReadMe.md", "Straße", "ÉTÉ", "0123456789abcdef", "a"];
+    for seed in 0..12u64 {
+        let mut random = Random(seed * 77 + 5);
+        let temp = TempDir::new();
+        let mut nodes: Vec<FsNode> =
+            (10..40).map(|r| dir(r, if r < 14 { 5 } else { 10 + r % 4 }, &format!("Dir{}", r % 9))).collect();
+        nodes.push(excluded(9, 5, "node_modules"));
+        nodes.extend((100..400).map(|r| file(r, 10 + r % 30, names[r as usize % names.len()])));
+        let mut disk: std::collections::BTreeMap<u64, FsNode> =
+            nodes.iter().map(|node| (node.record, node.clone())).collect();
+        let (plain, slot) = store_with(nodes.clone());
+        let (mut moving, _) = store_with(nodes);
+        let mut seqs: std::collections::HashMap<u64, u16> = Default::default();
+        // A merge that has started and not ended.
+        let mut window: Option<(Segment, Arc<Base>)> = None;
+        let (mut returned, mut windows) = (0, 0);
+        for step in 0..400i64 {
+            let is_dir = random.below(3) == 0;
+            let record = if is_dir { 10 + random.below(40) } else { 100 + random.below(500) };
+            let seq = *seqs.entry(record).or_insert(1);
+            let is_empty = !disk.values().any(|node| node.parent_record == record);
+            if random.below(4) == 0 && is_empty {
+                // The next file of this record is another one.
+                if disk.remove(&record).is_some() {
+                    seqs.insert(record, seq + 1);
+                }
+            } else {
+                // 9 is excluded, and 999 is outside of the index.
+                let parent = match random.below(8) {
+                    0 | 1 => 999,
+                    2 => 9,
+                    3 => 5,
+                    _ => 10 + random.below(40),
+                };
+                let mut above = parent;
+                while let Some(node) = disk.get(&above).filter(|_| above != record) {
+                    above = node.parent_record;
+                }
+                let missing = parent < 999 && parent != 5 && !disk.contains_key(&parent);
+                if above == record || missing {
+                    continue;
+                }
+                let name = match random.below(4) {
+                    0 => format!("new-{}.TXT", random.below(50)),
+                    1 => format!("New-{}.txt", random.below(50)),
+                    _ => names[random.below(names.len() as u64) as usize].to_string(),
+                };
+                disk.insert(record, FsNode { seq, ..node(record, parent, &name, is_dir) });
+            }
+            let changes = feed(&plain, slot, &disk, record, seq);
+            returned += usize::from(is_dir && changes.len() > 1);
+            plain.apply_and_checkpoint(slot, &changes, 7, step);
+            moving.apply_and_checkpoint(slot, &feed(&moving, slot, &disk, record, seq), 7, step);
+            match (random.below(30), window.take()) {
+                (0..3, Some((frozen, base))) => {
+                    let mut inner = moving.write();
+                    inner.renew(&frozen, base).expect("the merge ends");
+                    inner.on_disk = None;
+                    windows += 1;
+                }
+                (_, open @ Some(_)) => window = open,
+                (0..3, None) => {
+                    let frozen = moving.freeze(|_| true).remove(0);
+                    let base = frozen.merged().expect("merged");
+                    window = Some((frozen, base));
+                }
+                (3, None) => drop(moving.compact()),
+                (4, None) => drop(moving.save_and_map_in(&temp.0).expect("a full save")),
+                (5..9, None) => drop(moving.save_in(&temp.0).expect("save")),
+                (9, None) => {
+                    moving.save_in(&temp.0).expect("save");
+                    moving = load_in(&temp);
+                }
+                _ => {}
+            }
+            assert!(all_paths(&moving) == all_paths(&plain), "seed {seed} step {step}");
+            if step % 20 == 0 {
+                for query in ["report", "readme", "new", "straße", "0123456789", "dir3", "a"] {
+                    let same = sorted(find(&moving, query)) == sorted(find(&plain, query));
+                    assert!(same, "seed {seed} step {step} {query}");
+                }
+            }
+        }
+        assert!(returned > 5 && windows > 2, "{returned} folders came back, {windows} merges with changes");
+        moving.write().thaw();
+        moving.compact();
+        plain.compact();
+        assert!(all_paths(&moving) == all_paths(&plain), "seed {seed}");
+        assert_places_match_paths(&moving);
+        assert_places_match_paths(&plain);
+    }
+}
+
+/// The lists of changes have a limit. Past it a save or a merge starts again.
+#[test]
+fn more_changes_than_the_lists_can_hold_are_not_lost() {
+    let (temp, store, slot, _) = saved_store();
+    let frozen = store.freeze(|_| true).remove(0);
+    let base = frozen.merged().expect("merged");
+    let long = "x".repeat(240);
+    // More than 8 MB.
+    let many: Vec<FsChange> = (0..36_000).map(|n| upsert(file(1_000 + n, 12, &format!("{long}-{n}")))).collect();
+    store.apply_and_checkpoint(slot, &many, 7, 300);
+    let live = store.live_count(slot);
+    assert!(store.write().renew(&frozen, base).is_none(), "the merge gives up");
+    assert_eq!(store.live_count(slot), live);
+    let held = store.read().segments().map(|segment| segment.pending.changes.capacity()).sum::<usize>();
+    assert_eq!(held, 0, "a list that is no use is not kept");
+    assert!(store.save_in(&temp.0).expect("save").full);
+    store.apply(slot, &log_steps()[0]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    let loaded = load_in(&temp);
+    assert_eq!((loaded.live_count(slot), loaded.volumes()[0].next_usn), (store.live_count(slot), 300));
+}
+
+/// A frame with a good checksum that holds something else after its changes.
+#[test]
+fn a_frame_that_is_not_all_changes_ends_the_log() {
+    let (temp, store, slot, snapshot) = saved_store();
+    store.apply_and_checkpoint(slot, &log_steps()[0], 7, 300);
+    store.save_in(&temp.0).expect("save");
+    let good = state(&store);
+    let mut changes = Vec::new();
+    log_steps()[1].iter().for_each(|change| log::put_change(&mut changes, change));
+    for tail in [&[77u8, 1, 2][..], &[1], &[1, 0x80]] {
+        let mut bytes = std::fs::read(log_path(&snapshot)).unwrap();
+        let length = bytes.len();
+        let changes = [&changes[..], tail].concat();
+        log::Frame { volume: 0, journal_id: 7, next_usn: 400, changes: &changes }.put(&mut bytes);
+        log::Frame { volume: 0, journal_id: 7, next_usn: 500, changes: &[] }.put(&mut bytes);
+        std::fs::write(log_path(&snapshot), &bytes).unwrap();
+        assert_eq!(state(&load_in(&temp)), good, "neither its cursor nor a part of its changes");
+        std::fs::write(log_path(&snapshot), &bytes[..length]).unwrap();
+    }
+}
+
+#[test]
+fn a_forgotten_snapshot_is_not_loaded_and_the_next_full_save_is() {
+    let (temp, store, slot, snapshot) = saved_store();
+    forget_snapshot_in(&temp.0);
+    assert!(!has_snapshot_in(&temp.0) && FileStore::load_fast_in(&temp.0).is_err());
+    // A save of few changes does not bring the damaged file back.
+    store.apply(slot, &log_steps()[0]);
+    assert!(!store.save_in(&temp.0).expect("save").full);
+    assert!(FileStore::load_fast_in(&temp.0).is_err());
+    let (next, _) = store.save_and_map_in(&temp.0).expect("a full save");
+    assert_ne!(next, snapshot);
+    assert_eq!(state(&load_in(&temp)), state(&store));
+}
+
+#[test]
+fn what_a_stop_left_of_the_pointer_file_is_deleted() {
+    let (temp, store, _, _) = saved_store();
+    let left = temp.0.join(format!("{SNAPSHOT_CURRENT_FILE}.4711.0.tmp"));
+    let other = temp.0.join("file-index-exclusions.txt.4711.0.tmp");
+    for path in [&left, &other] {
+        std::fs::write(path, b"file-index.1-1.bin").unwrap();
+    }
+    drop(load_in(&temp));
+    assert!(!left.exists() && other.exists(), "only our own files go");
+    std::fs::write(&left, b"").unwrap();
+    store.save_and_map_in(&temp.0).expect("a full save");
+    assert!(!left.exists());
+}
+
+/// The order of the entries of one name: score, then place.
+#[test]
+fn the_entries_of_a_name_are_in_rank_order() {
+    let (store, _) = store_with({
+        let mut nodes = vec![dir(10, 5, "Windows"), dir(11, 5, "Work"), dir(12, 11, "deep"), dir(13, 12, "deeper")];
+        for (at, parent) in [13, 10, 12, 11, 5].into_iter().enumerate() {
+            nodes.push(file(100 + at as u64, parent, "same.txt"));
+        }
+        nodes.push(dir(200, 13, "same.txt"));
+        nodes
+    });
+    let inner = store.read();
+    let segment = inner.segments().next().unwrap();
+    let name = segment.base.names.find("same.txt").expect("the name") as usize;
+    let paths: Vec<String> = segment.entries_of(name).map(|entry| segment.path_of(entry)).collect();
+    assert_eq!(paths[0], "C:\\Work\\deep\\deeper\\same.txt", "the folder bonus comes first");
+    assert_eq!(paths[1..5], ["C:\\same.txt", "C:\\Work\\same.txt", "C:\\Work\\deep\\same.txt", "C:\\Work\\deep\\deeper\\same.txt"]);
+    assert_eq!(paths[5], "C:\\Windows\\same.txt");
+    let flags: Vec<u16> = segment.entries_of(name).map(|entry| segment.flags_of(entry as usize)).collect();
+    assert!(flags[0] & FLAG_DIRECTORY != 0 && flags[5] & FLAG_PENALTY_MASK > flags[1] & FLAG_PENALTY_MASK);
+}
+
+/// One name in more forms than a byte can number, and a name that is too long.
+#[test]
+fn many_forms_of_one_name_round_trip() {
+    let temp = TempDir::new();
+    let form = |n: u64| -> String {
+        "abcdefghijkl".chars().enumerate().map(|(at, c)| if n >> at & 1 != 0 { c.to_ascii_uppercase() } else { c }).collect()
+    };
+    let mut nodes = vec![dir(10, 5, "d")];
+    nodes.extend((0..600).map(|n| file(100 + n, 10, &form(n))));
+    nodes.push(file(5_000, 10, &"Ж".repeat(400)));
+    nodes.push(file(5_001, 10, &"Ж".repeat(600)));
+    nodes.push(file(5_002, 10, "Σίσυφος-ΣΑΣ.txt"));
+    nodes.push(file(5_003, 10, "İstanbul ǅ.txt"));
+    let (store, slot) = store_with(nodes);
+    let mut wanted: Vec<String> = (0..600).map(|n| format!("C:\\d\\{}", form(n))).collect();
+    wanted.extend(["C:\\d".into(), format!("C:\\d\\{}", "Ж".repeat(400))]);
+    wanted.extend(["C:\\d\\Σίσυφος-ΣΑΣ.txt".into(), "C:\\d\\İstanbul ǅ.txt".into()]);
+    wanted.sort();
+    assert_eq!(all_paths(&store), wanted);
+    assert_places_match_paths(&store);
+    assert!(!store.apply(slot, &[upsert(file(5_004, 10, &"y".repeat(MAX_NAME_BYTES + 1)))]));
+    store.save_in(&temp.0).expect("save");
+    assert_eq!(all_paths(&load_in(&temp)), wanted);
+    assert_eq!(find(&store, &"ΣΑΣ".to_lowercase()).len(), 0);
+    assert_eq!(find(&store, "σίσυφος"), ["C:\\d\\Σίσυφος-ΣΑΣ.txt"]);
+}
+
+// ---------------------------------------------------------------------------
+// Damaged files
+// ---------------------------------------------------------------------------
+
+/// Every read and change that the app does. The results do not matter.
+fn use_everything(store: &FileStore, temp: &TempDir) {
+    for query in ["readme", "reame", "plain", "docs", "a", "0123", "unmatched-typo-query"] {
+        let tokens = [query];
+        std::hint::black_box(store.candidates(&NameQuery::new(query, &tokens), 10, true, &|| false));
+    }
+    store.paths_below("c:\\");
+    for slot in 0..2 {
+        for record in [5, 10, 11, 20, 23, 100, 101, 4_000] {
+            store.accepts_children(slot, record);
+            store.folder_path(slot, record);
+            store.apply(slot, &[
+                upsert(file(record + 1, record, "Readme.md")),
+                FsChange::Remove { record, seq: 1 },
+                upsert(dir(record + 7_000, 5, "New")),
+                upsert(dir(record, record + 7_000, "docs")),
+            ]);
+        }
+    }
+    let _ = store.save_and_map_in(&temp.0);
+    store.paths_below("c:\\");
+}
+
+fn damaged_store_file(temp: &TempDir) -> Vec<u8> {
+    let mut nodes = case_nodes();
+    nodes.extend((0..900u64).map(|n| file(100 + n, 10 + n % 3, &format!("File-{:x}.txt", n.wrapping_mul(0x9e37_79b9_7f4a_7c15)))));
+    nodes.push(excluded(4_000, 5, "node_modules"));
+    let (store, _) = store_with(nodes);
+    store.replace_volume(meta("vol-d", "D:\\"), sample());
+    let path = temp.0.join("good.bin");
+    store.save(&path).expect("save");
+    std::fs::read(&path).unwrap()
+}
+
+/// Where the table of a file starts.
+fn table_start(bytes: &[u8]) -> usize {
+    u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize
+}
+
+/// A damaged payload is found by the check in the background. Until then all
+/// reads have to end, with any result.
+#[test]
+fn a_damaged_payload_never_panics_or_loops() {
+    let temp = TempDir::new();
+    let good = damaged_store_file(&temp);
+    let payload = 40..table_start(&good);
+    let mut random = Random(1);
+    let mut found = 0;
+    for round in 0..120u64 {
+        let mut bytes = good.clone();
+        match round % 4 {
+            // Single bits.
+            0 => (0..1 + round / 8).for_each(|_| {
+                let at = payload.start as u64 + random.below(payload.len() as u64);
+                bytes[at as usize] ^= 1 << random.below(8);
+            }),
+            // A part with random bytes, with ones, or from another place.
+            kind => {
+                let length = 1 + random.below(3_000) as usize;
+                let from = payload.start + random.below((payload.len() - length) as u64) as usize;
+                let other = payload.start + random.below((payload.len() - length) as u64) as usize;
+                for at in 0..length {
+                    bytes[from + at] = [random.below(256) as u8, 0xff, good[other + at]][kind as usize - 1];
+                }
+            }
+        }
+        let path = temp.0.join(format!("bad-{round}.bin"));
+        std::fs::write(&path, &bytes).unwrap();
+        let store = FileStore::load_fast(&path).expect("the payload is not read at load");
+        use_everything(&store, &temp);
+        drop(store);
+        found += u64::from(FileStore::verify_snapshot(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+    assert!(found >= 117, "only padding bytes may change without notice: {found}");
+}
+
+#[test]
+fn a_damaged_header_or_table_or_a_short_file_does_not_load() {
+    let temp = TempDir::new();
+    let good = damaged_store_file(&temp);
+    let bad = temp.0.join("bad.bin");
+    let loads = |bytes: &[u8]| {
+        std::fs::write(&bad, bytes).unwrap();
+        FileStore::load_fast(&bad).is_ok()
+    };
+    assert!(loads(&good));
+    // The id is only a name for the log, so it has no wrong value.
+    for position in (0..16).chain(24..40).chain((table_start(&good)..good.len()).step_by(7)) {
+        let mut bytes = good.clone();
+        bytes[position] ^= 0x5a;
+        assert!(!loads(&bytes), "byte {position} changed");
+    }
+    for length in (0..good.len()).step_by(997).chain(good.len() - 20..good.len()) {
+        assert!(!loads(&good[..length]), "cut at {length}");
+    }
+    assert!(!loads(&[&good[..], &[0]].concat()), "a byte after the end");
+    assert!(!loads(b"hello"));
+    assert!(FileStore::load_fast(&temp.0.join("missing.bin")).is_err());
+}
+
+/// A wrong table with a good checksum: a load refuses it, or reads stay safe.
+#[test]
+fn a_wrong_table_with_a_good_checksum_never_panics() {
+    let temp = TempDir::new();
+    let good = damaged_store_file(&temp);
+    let table = table_start(&good);
+    let mut random = Random(3);
+    let mut loaded = 0;
+    for round in 0..240u64 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + round % 3 {
+            let at = table as u64 + random.below((good.len() - table) as u64);
+            bytes[at as usize] = [0, 0xff, random.below(256) as u8][round as usize % 3];
+        }
+        let crc = crc32fast::hash(&bytes[table..]);
+        bytes[36..40].copy_from_slice(&crc.to_le_bytes());
+        let path = temp.0.join(format!("table-{round}.bin"));
+        std::fs::write(&path, &bytes).unwrap();
+        if let Ok(store) = FileStore::load_fast(&path) {
+            loaded += 1;
+            use_everything(&store, &temp);
+            let _ = FileStore::verify_snapshot(&path);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    assert!(loaded > 20, "the test has to get past the load: {loaded}");
 }

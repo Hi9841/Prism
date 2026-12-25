@@ -1,5 +1,6 @@
 //! The change-journal source of catalog v2: reads the NTFS USN journal
-//! without administrator rights and turns its records into `FsChange` values.
+//! without administrator rights. `feed.rs` turns its records into `FsChange`
+//! values.
 //!
 //! What was measured (spike 2026-11-16, see `oploop/catalog-v2/SPEC.md`):
 //! - A handle to the volume ROOT FOLDER (`X:\`, access `FILE_READ_ATTRIBUTES`,
@@ -8,24 +9,25 @@
 //! - The unprivileged read works only when `StartUsn` is a record boundary:
 //!   0, `FirstUsn`, `NextUsn`, or the `next_usn` of an earlier read. Any other
 //!   value gives `ERROR_INVALID_PARAMETER` (87).
-//! - The records have no file name. `resolve` opens the file by its id and
-//!   asks for its name.
+//! - The records have no file name. `locate` opens the file by its id and
+//!   asks for its path.
 //!
 //! The handle is a synchronous handle: Windows runs one call at a time on
-//! it. Use one thread per volume for `read` and `resolve`. Reads never wait
-//! for new records (see `read_into`): the caller polls.
+//! it. Use one thread per volume for `read` and `locate`. Reads never wait
+//! for new records (see `read_with`): `volume::NameWatch` says when to read.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
     ERROR_JOURNAL_NOT_ACTIVE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, FileIdType, FileNameInfo, GetFileInformationByHandleEx,
+    CreateFileW, FileAttributeTagInfo, FileIdType, FileNameInfo, FindClose, FindFirstFileNameW, FindNextFileNameW,
+    GetFileInformationByHandleEx,
     OpenFileById, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -37,12 +39,12 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
+use super::feed::Located;
 use super::types::{JournalCheckpoint, JournalMetadata};
-use super::store::{make_frn, split_frn, FsChange, FsNode};
-use super::walk::{is_link_folder, Exclusions};
+use super::walk::is_link_folder;
 
-/// Bytes of the output buffer of one read.
-const READ_BUFFER_BYTES: usize = 1024 * 1024;
+/// Bytes of the output buffer of one read: about 4,000 records.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Smallest size of a V2 record (fixed part, no name) and of a V3 record.
 const USN_V2_HEADER: usize = 60;
@@ -156,6 +158,8 @@ pub struct JournalBatch {
     /// Where the next read starts. Always a record boundary.
     pub next_usn: i64,
     pub records: Vec<UsnRecord>,
+    /// The records filled the buffer, so there can be more of them now.
+    pub more: bool,
 }
 
 fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -223,94 +227,60 @@ pub fn parse_records(bytes: &[u8]) -> Result<Vec<UsnRecord>, String> {
 /// The final action for one file id in a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Folded {
-    Remove { record: u64, seq: u16 },
+    Remove { frn: u64 },
     /// Look the file up now: its name and place are the current ones.
-    /// `from_path`: a hard link changed. The record's parent can be the folder
-    /// of a link that is gone, so the parent is read from the current path.
-    Resolve { record: u64, seq: u16, parent_record: u64, is_dir: bool, from_path: bool },
+    /// `created`: the file is new, and nothing gave it another name since.
+    /// `linked`: a hard link changed. The parent can then be the folder of a
+    /// link that is gone.
+    Resolve { frn: u64, parent_frn: u64, is_dir: bool, created: bool, linked: bool },
 }
 
 /// One final action per file id, in the order the ids first appear in the
 /// batch (a folder is created before its children, so a parent comes first).
 ///
 /// Rules, per file id (the id includes the sequence number):
-/// - a record with `FILE_DELETE` ends it with a remove;
+/// - a record with `FILE_DELETE` ends it with a remove, also when the batch has
+///   its create: the journal can hold the create bit in two records of one open
+///   handle, and those can fall into two reads;
 /// - `FILE_CREATE`, `RENAME_NEW_NAME` or `HARD_LINK_CHANGE` ends it with a
-///   resolve (the last such record gives the parent);
-/// - `RENAME_OLD_NAME` and any other reason change nothing;
-/// - a file created and deleted in the same batch gives nothing at all.
-pub fn fold(records: &[UsnRecord]) -> Vec<Folded> {
-    fold_with(records, false)
-}
-
-/// `fold`. With `remove_created_and_deleted` a file created and deleted in
-/// the same batch gives a remove instead of nothing. The journal can hold the
-/// same create bit in two records of one open handle (the second one with
-/// `CLOSE`), and those can fall into two reads: the create may then have been
-/// resolved by the earlier read, so the delete must still remove it. A remove
-/// of an unknown id does nothing in the store.
-fn fold_with(records: &[UsnRecord], remove_created_and_deleted: bool) -> Vec<Folded> {
-    #[derive(Clone, Copy)]
-    enum Action {
-        None,
-        Remove,
-        Resolve { parent_frn: u64, is_dir: bool },
-    }
-    struct Slot {
-        frn: u64,
-        created: bool,
-        link_change: bool,
-        action: Action,
-    }
-
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut index: HashMap<u64, usize> = HashMap::new();
-    for record in records {
-        let reason = record.reason;
-        if reason & REASON_MASK == 0 {
-            continue;
-        }
-        let at = *index.entry(record.frn).or_insert_with(|| {
-            slots.push(Slot { frn: record.frn, created: false, link_change: false, action: Action::None });
-            slots.len() - 1
-        });
-        let slot = &mut slots[at];
-        if reason & USN_REASON_FILE_CREATE != 0 {
-            slot.created = true;
-        }
-        if reason & USN_REASON_HARD_LINK_CHANGE != 0 {
-            slot.link_change = true;
-        }
-        if reason & USN_REASON_FILE_DELETE != 0 {
-            slot.action = if slot.created && !remove_created_and_deleted {
-                Action::None
-            } else {
-                Action::Remove
-            };
-        } else if matches!(slot.action, Action::Remove) {
-            // Nothing follows a delete of the same id.
+///   resolve. The last such record gives the parent. When links changed, a
+///   parent that `is_open` accepts wins over one that it does not;
+/// - `RENAME_OLD_NAME` and any other reason change nothing.
+pub fn fold(records: &[UsnRecord], is_open: &dyn Fn(u64) -> bool) -> Vec<Folded> {
+    let mut actions: Vec<Folded> = Vec::new();
+    let mut index: HashMap<u64, usize> = HashMap::with_capacity(records.len());
+    for record in records.iter().filter(|record| record.reason & REASON_MASK != 0) {
+        let (frn, reason) = (record.frn, record.reason);
+        let now = if reason & USN_REASON_FILE_DELETE != 0 {
+            Folded::Remove { frn }
         } else {
-            slot.action = Action::Resolve { parent_frn: record.parent_frn, is_dir: record.is_dir() };
-        }
-    }
-
-    slots
-        .into_iter()
-        .filter_map(|slot| {
-            let (record, seq) = split_frn(slot.frn);
-            match slot.action {
-                Action::None => None,
-                Action::Remove => Some(Folded::Remove { record, seq }),
-                Action::Resolve { parent_frn, is_dir } => Some(Folded::Resolve {
-                    record,
-                    seq,
-                    parent_record: split_frn(parent_frn).0,
-                    is_dir,
-                    from_path: slot.link_change,
-                }),
+            Folded::Resolve {
+                frn,
+                parent_frn: record.parent_frn,
+                is_dir: record.is_dir(),
+                created: reason & (USN_REASON_RENAME_NEW_NAME | USN_REASON_HARD_LINK_CHANGE) == 0,
+                linked: reason & USN_REASON_HARD_LINK_CHANGE != 0,
             }
-        })
-        .collect()
+        };
+        let at = *index.entry(frn).or_insert_with(|| {
+            actions.push(now);
+            actions.len() - 1
+        });
+        actions[at] = match (actions[at], now) {
+            // Nothing follows a delete of the same id.
+            (Folded::Remove { .. }, _) => actions[at],
+            (
+                Folded::Resolve { parent_frn: before, created: was_created, linked: was_linked, .. },
+                Folded::Resolve { parent_frn, is_dir, created, linked, .. },
+            ) => {
+                let (created, linked) = (created && was_created, linked || was_linked);
+                let parent_frn = if linked && is_open(before) && !is_open(parent_frn) { before } else { parent_frn };
+                Folded::Resolve { frn, parent_frn, is_dir, created, linked }
+            }
+            (_, now) => now,
+        };
+    }
+    actions
 }
 
 // ---------------------------------------------------------------------------
@@ -320,9 +290,8 @@ fn fold_with(records: &[UsnRecord], remove_created_and_deleted: bool) -> Vec<Fol
 /// An open volume root with its journal.
 pub struct JournalVolume {
     handle: HANDLE,
-    /// Lowercase path of the volume root with no trailing separator (`c:`).
-    /// `resolve` puts it before the path below the root.
-    prefix: String,
+    /// Path of the volume root with no trailing separator (`C:`).
+    root: String,
 }
 
 // SAFETY: a kernel handle can be used from any thread. The calls on it are
@@ -350,8 +319,7 @@ impl JournalVolume {
             )
         }
         .map_err(|error| format!("open volume root {}: {error}", root.display()))?;
-        let prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_lowercase();
-        Ok(Self { handle, prefix })
+        Ok(Self { handle, root: trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string() })
     }
 
     /// The journal id and its USN range.
@@ -362,23 +330,9 @@ impl JournalVolume {
     }
 
     /// Reads the records after `start_usn`, without waiting. An empty batch
-    /// means the end of the journal; its `next_usn` is where to read next.
-    pub fn read(&self, start_usn: i64, journal_id: u64) -> Result<JournalBatch, JournalError> {
-        self.read_into(&mut Vec::new(), start_usn, journal_id)
-    }
-
-    /// `read` with a buffer that the caller keeps: a reader that loops does
-    /// not allocate one buffer for each read.
+    /// means the end of the journal; its `next_usn` is where to read next. The
+    /// caller keeps the buffer.
     pub fn read_with(
-        &self,
-        buffer: &mut Vec<u8>,
-        start_usn: i64,
-        journal_id: u64,
-    ) -> Result<JournalBatch, JournalError> {
-        self.read_into(buffer, start_usn, journal_id)
-    }
-
-    fn read_into(
         &self,
         output: &mut Vec<u8>,
         start_usn: i64,
@@ -387,7 +341,7 @@ impl JournalVolume {
         // No wait: measured on a real C: (2026-11-16), a read with
         // `BytesToWaitFor` = 1 ignored its 1 s `Timeout` and blocked 13 s until
         // a record that the mask keeps came. A blocked read cannot see a stop
-        // request. The reader polls instead.
+        // request.
         let input = READ_USN_JOURNAL_DATA_V1 {
             StartUsn: start_usn,
             ReasonMask: REASON_MASK,
@@ -409,25 +363,14 @@ impl JournalVolume {
             JournalError::Failed("journal response did not contain a cursor".to_string())
         })?;
         let records = parse_records(&output[8..returned]).map_err(JournalError::Failed)?;
-        Ok(JournalBatch { next_usn, records })
+        Ok(JournalBatch { next_usn, records, more: returned > READ_BUFFER_BYTES / 2 })
     }
 
-    /// The current name and place of a file: opens it by id and reads its
-    /// path below the volume root. `frn` includes the sequence number, so the
-    /// open fails when the record was reused. `None` when the open fails (the
-    /// file is gone, or no access): a later delete record removes it.
-    /// `excluded` is set by the exclusion list for a folder. `link` is set for
-    /// a junction, a symlink or a mount point (read from the opened file).
-    /// With `parent_from_path` the parent is the folder of the current path,
-    /// not `parent_record`.
-    pub fn resolve(
-        &self,
-        frn: u64,
-        parent_record: u64,
-        is_dir: bool,
-        parent_from_path: bool,
-        exclusions: &Exclusions,
-    ) -> Option<FsNode> {
+    /// Where a file is now: opens it by its id and reads its path below the
+    /// volume root. The id includes the sequence number, so the open fails when
+    /// the record was used again. `None` when the open fails (the file is gone,
+    /// or no access): a later delete record removes it.
+    pub fn locate(&self, frn: u64, is_dir: bool) -> Option<Located> {
         let descriptor = FILE_ID_DESCRIPTOR {
             dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -451,69 +394,35 @@ impl JournalVolume {
         let link = is_dir && is_link_handle(file);
         // SAFETY: `file` was opened above and is closed once.
         let _ = unsafe { CloseHandle(file) };
-        let path = path?;
-
-        let name = path.rsplit('\\').next().filter(|name| !name.is_empty())?.to_string();
-        let parent_record = if parent_from_path {
-            let folder = path.rsplit_once('\\').map_or("", |(folder, _)| folder);
-            let folder = format!("{}{folder}", self.prefix);
-            super::walk::root_record(Path::new(&folder)).ok()?
-        } else {
-            parent_record
-        };
-        let excluded = is_dir && {
-            let lower_name = name.to_lowercase();
-            let lower_path = format!("{}{}", self.prefix, path.to_lowercase());
-            exclusions.is_excluded(&lower_path, &lower_name)
-        };
-        let (record, seq) = split_frn(frn);
-        Some(FsNode { record, seq, parent_record, name, is_dir, excluded, link })
+        let path = path.filter(|path| path.len() > 1)?;
+        Some(Located { path: format!("{}{path}", self.root), link })
     }
 
-    /// Turns one read into store changes. `accepts_children(record)` says
-    /// whether the store holds the folder `record` as a live, not excluded
-    /// folder. A new or renamed entry whose parent is not accepted is not
-    /// opened: it gives a `Remove` instead (the entry may be a known one that
-    /// moved out of the index, to the recycle bin or an excluded folder; a
-    /// remove of an unknown id does nothing). A folder that this same batch
-    /// creates counts as accepted for the entries after it.
-    pub fn changes(
-        &self,
-        batch: &JournalBatch,
-        accepts_children: &dyn Fn(u64) -> bool,
-        exclusions: &Exclusions,
-    ) -> Vec<FsChange> {
-        let mut changes = Vec::new();
-        let mut new_folders = std::collections::HashSet::new();
-        for action in fold_with(&batch.records, true) {
-            match action {
-                Folded::Remove { record, seq } => changes.push(FsChange::Remove { record, seq }),
-                Folded::Resolve { record, seq, parent_record, is_dir, from_path } => {
-                    // With `from_path` the parent is not known yet: the store
-                    // drops an entry whose parent is not accepted.
-                    if !from_path
-                        && !new_folders.contains(&parent_record)
-                        && !accepts_children(parent_record)
-                    {
-                        changes.push(FsChange::Remove { record, seq });
-                        continue;
-                    }
-                    if let Some(node) = self.resolve(
-                        make_frn(record, seq),
-                        parent_record,
-                        is_dir,
-                        from_path,
-                        exclusions,
-                    ) {
-                        if node.is_dir && !node.excluded {
-                            new_folders.insert(record);
-                        }
-                        changes.push(FsChange::Upsert(node));
-                    }
-                }
+    /// The paths of all hard links of a file, `limit` of them at most.
+    pub fn links(&self, path: &str, limit: usize) -> Vec<String> {
+        let wide: Vec<u16> = format!(r"\\?\{path}").encode_utf16().chain(Some(0)).collect();
+        // The longest path that NTFS has.
+        let mut name = vec![0u16; 32 * 1024];
+        let mut length = name.len() as u32;
+        // SAFETY: `wide` is NUL-terminated. `name` is writable for `length` units.
+        let found =
+            unsafe { FindFirstFileNameW(PCWSTR(wide.as_ptr()), 0, &mut length, PWSTR(name.as_mut_ptr())) };
+        let Ok(search) = found else { return Vec::new() };
+        let mut links = Vec::new();
+        loop {
+            // The path below the volume root, with a NUL that `length` counts.
+            let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+            links.push(format!("{}{}", self.root, String::from_utf16_lossy(&name[..end])));
+            length = name.len() as u32;
+            // SAFETY: as above. `search` is open until the loop ends.
+            let next = unsafe { FindNextFileNameW(search, &mut length, PWSTR(name.as_mut_ptr())) };
+            if links.len() >= limit || next.is_err() {
+                break;
             }
         }
-        changes
+        // SAFETY: `search` was opened above and is closed once.
+        let _ = unsafe { FindClose(search) };
+        links
     }
 
     fn ioctl<I: Sized>(
@@ -783,61 +692,72 @@ mod tests {
         assert_eq!(parse_file_name_info(&raw[..10]), None);
     }
 
+    // --- the volume ---
+
+    #[test]
+    fn a_file_is_located_by_its_id_and_tells_its_links() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/prism-links-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("deps")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let dir = Path::new(dir.to_str().unwrap().trim_start_matches(r"\\?\")).to_path_buf();
+        std::fs::write(dir.join(r"deps\app-1a2b.exe"), "").unwrap();
+        std::fs::hard_link(dir.join(r"deps\app-1a2b.exe"), dir.join("app.exe")).unwrap();
+        // This opens the root folder of the volume. It reads no journal.
+        let volume = JournalVolume::open(dir.ancestors().last().unwrap()).unwrap();
+        let folder = super::super::walk::folder_id(&dir).unwrap();
+        assert_eq!(volume.locate(folder, true).unwrap().path, dir.to_str().unwrap());
+
+        let mut expected = [r"deps\app-1a2b.exe", "app.exe"].map(|name| dir.join(name).to_str().unwrap().to_string());
+        expected.sort();
+        for path in &expected {
+            let mut links = volume.links(path, 10);
+            links.sort();
+            assert_eq!(links, expected);
+        }
+        assert_eq!(volume.links(&expected[0], 1).len(), 1);
+        assert!(volume.links(dir.join("missing").to_str().unwrap(), 10).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     // --- fold ---
 
-    fn resolve(frn: u64, parent: u64, is_dir: bool) -> Folded {
-        let (record, seq) = split_frn(frn);
-        Folded::Resolve { record, seq, parent_record: split_frn(parent).0, is_dir, from_path: false }
+    fn folded(records: &[UsnRecord]) -> Vec<Folded> {
+        fold(records, &|_| true)
+    }
+
+    fn created(frn: u64, parent_frn: u64, is_dir: bool) -> Folded {
+        Folded::Resolve { frn, parent_frn, is_dir, created: true, linked: false }
+    }
+
+    fn renamed(frn: u64, parent_frn: u64, is_dir: bool) -> Folded {
+        Folded::Resolve { frn, parent_frn, is_dir, created: false, linked: false }
     }
 
     fn remove(frn: u64) -> Folded {
-        let (record, seq) = split_frn(frn);
-        Folded::Remove { record, seq }
+        Folded::Remove { frn }
     }
 
     #[test]
     fn a_create_resolves_with_its_parent() {
         let records = [rec(FILE_ID_A, PARENT, CREATE, FILE), rec(FILE_ID_A, PARENT, CREATE | DATA | CLOSE, FILE)];
-        assert_eq!(fold(&records), vec![resolve(FILE_ID_A, PARENT, false)]);
+        assert_eq!(folded(&records), vec![created(FILE_ID_A, PARENT, false)]);
     }
 
     #[test]
-    fn a_create_and_a_delete_in_one_batch_give_nothing() {
-        let records = [rec(FILE_ID_A, PARENT, CREATE, FILE), rec(FILE_ID_A, PARENT, DELETE | CLOSE, FILE)];
-        assert_eq!(fold(&records), vec![]);
-        // Create and delete in one record (a short-lived temp file).
-        let one = [rec(FILE_ID_A, PARENT, CREATE | DELETE | CLOSE, FILE)];
-        assert_eq!(fold(&one), vec![]);
-        // Create, rename, delete: still nothing.
-        let renamed = [
-            rec(FILE_ID_A, PARENT, CREATE, FILE),
-            rec(FILE_ID_A, PARENT, OLD_NAME, FILE),
-            rec(FILE_ID_A, FILE_ID_B, NEW_NAME, FILE),
-            rec(FILE_ID_A, FILE_ID_B, DELETE, FILE),
-        ];
-        assert_eq!(fold(&renamed), vec![]);
-    }
-
-    #[test]
-    fn the_changes_variant_still_removes_a_created_and_deleted_file() {
-        let records = [rec(FILE_ID_A, PARENT, CREATE, FILE), rec(FILE_ID_A, PARENT, DELETE | CLOSE, FILE)];
-        assert_eq!(fold_with(&records, true), vec![remove(FILE_ID_A)]);
-    }
-
-    #[test]
-    fn a_delete_of_a_known_file_removes_it() {
-        let records = [rec(FILE_ID_A, PARENT, DELETE | CLOSE, FILE)];
-        assert_eq!(fold(&records), vec![remove(FILE_ID_A)]);
-    }
-
-    #[test]
-    fn a_delete_wins_over_an_earlier_rename() {
-        let records = [
-            rec(FILE_ID_A, PARENT, OLD_NAME, FILE),
-            rec(FILE_ID_A, FILE_ID_B, NEW_NAME, FILE),
-            rec(FILE_ID_A, FILE_ID_B, DELETE | CLOSE, FILE),
-        ];
-        assert_eq!(fold(&records), vec![remove(FILE_ID_A)]);
+    fn a_delete_wins_over_all_that_came_before() {
+        // Also with the create in the same batch: an earlier read can have
+        // brought the file into the index.
+        for before in [CREATE, OLD_NAME, NEW_NAME, LINK] {
+            let records = [
+                rec(FILE_ID_A, PARENT, before, FILE),
+                rec(FILE_ID_A, FILE_ID_B, NEW_NAME, FILE),
+                rec(FILE_ID_A, FILE_ID_B, DELETE | CLOSE, FILE),
+            ];
+            assert_eq!(folded(&records), vec![remove(FILE_ID_A)]);
+        }
+        assert_eq!(folded(&[rec(FILE_ID_A, PARENT, CREATE | DELETE | CLOSE, FILE)]), vec![remove(FILE_ID_A)]);
+        assert_eq!(folded(&[rec(FILE_ID_A, PARENT, DELETE | CLOSE, FILE)]), vec![remove(FILE_ID_A)]);
     }
 
     #[test]
@@ -847,37 +767,32 @@ mod tests {
             rec(FILE_ID_A, FILE_ID_B, NEW_NAME, DIR),
             rec(FILE_ID_A, FILE_ID_B, NEW_NAME | CLOSE, DIR),
         ];
-        assert_eq!(fold(&records), vec![resolve(FILE_ID_A, FILE_ID_B, true)]);
+        assert_eq!(folded(&records), vec![renamed(FILE_ID_A, FILE_ID_B, true)]);
     }
 
     const LINK: u32 = USN_REASON_HARD_LINK_CHANGE;
 
     #[test]
-    fn a_hard_link_change_resolves_with_the_parent_from_the_path() {
-        let folded = fold(&[rec(FILE_ID_A, PARENT, LINK | CLOSE, FILE)]);
-        let (record, seq) = split_frn(FILE_ID_A);
-        assert_eq!(
-            folded,
-            vec![Folded::Resolve {
-                record,
-                seq,
-                parent_record: split_frn(PARENT).0,
-                is_dir: false,
-                from_path: true
-            }]
-        );
-        // A delete after the link change still removes the file.
-        let deleted = [rec(FILE_ID_A, PARENT, LINK, FILE), rec(FILE_ID_A, PARENT, DELETE | CLOSE, FILE)];
-        assert_eq!(fold_with(&deleted, true), vec![remove(FILE_ID_A)]);
+    fn a_link_in_an_open_folder_wins_over_the_others_of_the_batch() {
+        let records = [rec(FILE_ID_A, PARENT, LINK, FILE), rec(FILE_ID_A, FILE_ID_B, LINK | CLOSE, FILE)];
+        let expected = |parent_frn| {
+            vec![Folded::Resolve { frn: FILE_ID_A, parent_frn, is_dir: false, created: false, linked: true }]
+        };
+        assert_eq!(fold(&records, &|parent| parent == PARENT), expected(PARENT));
+        assert_eq!(fold(&records, &|parent| parent == FILE_ID_B), expected(FILE_ID_B));
+        assert_eq!(fold(&records, &|_| false), expected(FILE_ID_B));
+        // A move is no link change: only its last place counts.
+        let moved = [rec(FILE_ID_A, PARENT, CREATE, FILE), rec(FILE_ID_A, FILE_ID_B, NEW_NAME, FILE)];
+        assert_eq!(fold(&moved, &|parent| parent == PARENT), vec![renamed(FILE_ID_A, FILE_ID_B, false)]);
         // The read asks the kernel for this reason.
         assert_ne!(REASON_MASK & USN_REASON_HARD_LINK_CHANGE, 0);
     }
 
     #[test]
     fn an_old_name_alone_gives_nothing() {
-        assert_eq!(fold(&[rec(FILE_ID_A, PARENT, OLD_NAME, FILE)]), vec![]);
+        assert_eq!(folded(&[rec(FILE_ID_A, PARENT, OLD_NAME, FILE)]), vec![]);
         // Data writes and close records give nothing either.
-        assert_eq!(fold(&[rec(FILE_ID_A, PARENT, DATA | CLOSE, FILE), rec(FILE_ID_B, PARENT, CLOSE, FILE)]), vec![]);
+        assert_eq!(folded(&[rec(FILE_ID_A, PARENT, DATA | CLOSE, FILE), rec(FILE_ID_B, PARENT, CLOSE, FILE)]), vec![]);
     }
 
     #[test]
@@ -890,8 +805,8 @@ mod tests {
             rec(FILE_ID_A, PARENT, NEW_NAME, DIR),
         ];
         assert_eq!(
-            fold(&records),
-            vec![resolve(FILE_ID_A, PARENT, true), resolve(FILE_ID_B, FILE_ID_A, false)]
+            folded(&records),
+            vec![renamed(FILE_ID_A, PARENT, true), created(FILE_ID_B, FILE_ID_A, false)]
         );
     }
 
@@ -900,8 +815,7 @@ mod tests {
         let old = 0x0001_0000_0000_0064u64;
         let new = 0x0002_0000_0000_0064u64;
         let records = [rec(old, PARENT, DELETE, FILE), rec(new, PARENT, CREATE, FILE)];
-        assert_eq!(fold(&records), vec![remove(old), resolve(new, PARENT, false)]);
-        assert_eq!(split_frn(old).0, split_frn(new).0);
+        assert_eq!(folded(&records), vec![remove(old), created(new, PARENT, false)]);
     }
 
     // --- continuity ---

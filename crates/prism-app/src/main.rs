@@ -31,7 +31,18 @@ use windows::core::w;
 use crate::host::{GpuiHost, HostMessage};
 use crate::shell::{GpuiShell, LOGICAL_WIDTH};
 
-const PALETTE_STARTUP_DELAY: Duration = Duration::from_millis(100);
+/// Waits until the settings are loaded and applied: the first open needs the width and the theme.
+/// It takes a few milliseconds; after a second the palette opens without them.
+async fn settings_loaded(cx: &mut gpui::AsyncApp) {
+    for _ in 0..500 {
+        let loaded = cx.update(|cx| prism_ui::state::app::app_state(cx).read(cx).ready).unwrap_or(true);
+        // What the settings change runs in tasks after the load.
+        Timer::after(Duration::from_millis(2)).await;
+        if loaded {
+            return;
+        }
+    }
+}
 
 /// Single instance: a second launch signals the first one to open the palette.
 /// An autostart launch does not (`open_running` false): the sign-in task and
@@ -76,9 +87,10 @@ fn main() {
         parity::run(&args[2..]);
         return;
     }
-    if prism_core::backend::run_start_restore_watchdog_if_requested() {
+    if prism_core::backend::run_start_restore_watchdog_if_requested() || prism_core::reader::run_if_requested() {
         return;
     }
+    prism_core::reader::use_child_process();
     let autostart = launched_for_autostart();
     // The sign-in task starts Prism even when Task Manager's switch is off.
     if autostart && autostart_disabled_by_user() {
@@ -187,7 +199,7 @@ fn main() {
         if show_on_start {
             let initial_shell = shell.clone();
             cx.spawn(async move |cx| {
-                Timer::after(PALETTE_STARTUP_DELAY).await;
+                settings_loaded(cx).await;
                 let _ = cx.update(|cx| initial_shell.activate_palette(cx));
             })
             .detach();
@@ -195,3 +207,46 @@ fn main() {
         prism_core::perf::finish(startup_timer, "startup_setup", String::new);
     });
 }
+
+/// The heap of the process. An allocation that fails ends the process here, as it does in the standard library, so
+/// the compiler knows that no allocation returns null.
+struct Heap;
+
+/// Says why, as the standard library does: an abort without a word looks like a corrupted stack (0xC0000409).
+#[cold]
+#[inline(never)]
+fn out_of_memory(size: usize) -> ! {
+    use std::io::Write;
+    // Neither the format nor the standard error stream allocates.
+    let _ = writeln!(std::io::stderr(), "memory allocation of {size} bytes failed");
+    std::process::abort()
+}
+
+// Out of line: the app has thousands of places that allocate, and a call is next to nothing beside `HeapAlloc`.
+unsafe impl std::alloc::GlobalAlloc for Heap {
+    #[inline(never)]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.alloc(layout) };
+        if memory.is_null() { out_of_memory(layout.size()) } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if memory.is_null() { out_of_memory(layout.size()) } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn realloc(&self, memory: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let memory = unsafe { std::alloc::System.realloc(memory, layout, new_size) };
+        if memory.is_null() { out_of_memory(new_size) } else { memory }
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc(&self, memory: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(memory, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Heap = Heap;

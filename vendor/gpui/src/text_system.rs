@@ -337,7 +337,8 @@ pub struct WindowTextSystem {
 }
 
 impl WindowTextSystem {
-    pub(crate) fn new(text_system: Arc<TextSystem>) -> Self {
+    /// PRISM PATCH 48: public, so that a test can lay out text without a window.
+    pub fn new(text_system: Arc<TextSystem>) -> Self {
         Self {
             line_layout_cache: LineLayoutCache::new(text_system.platform_text_system.clone()),
             text_system,
@@ -414,6 +415,12 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        let text = match wrap_width {
+            Some(width) if may_be_right_to_left(&text) => {
+                self.break_bidi_lines(text, font_size, runs, width)
+            }
+            _ => text,
+        };
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
 
@@ -522,6 +529,79 @@ impl WindowTextSystem {
         self.font_runs_pool.lock().push(font_runs);
 
         Ok(lines)
+    }
+
+    /// PRISM PATCH 48: puts a line break in place of the last space before a line with
+    /// right-to-left text is full. Each line then gets its own order, as in a browser: the
+    /// first words stay in the first line. A word that is wider than the line stays whole.
+    fn break_bidi_lines(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Pixels,
+    ) -> SharedString {
+        let mut broken = text.to_string();
+        let mut line_start = 0;
+        for line in text.split('\n') {
+            let mut width = px(0.);
+            // The last space, and the width of the line up to its end.
+            let mut space = None;
+            let layout = self.layout_plain(line, font_size, runs);
+            for (range, cluster_width) in layout.clusters_in_text_order() {
+                width += cluster_width;
+                if &line[range.clone()] == " " {
+                    space = Some((line_start + range.start, width));
+                } else if width > wrap_width
+                    && let Some((index, width_before)) = space.take()
+                {
+                    broken.replace_range(index..index + 1, "\n");
+                    width -= width_before;
+                }
+            }
+            line_start += line.len() + 1;
+        }
+        broken.into()
+    }
+
+    /// PRISM PATCH 48: `LineWrapper::truncate_line` for a line with right-to-left text. That
+    /// function adds up the widths of single characters, but Arabic letters change their
+    /// width when they join, and marks take none; this one measures the line. `None` when
+    /// the line has no right-to-left text after all.
+    pub(crate) fn truncate_bidi_line(
+        &self,
+        text: &SharedString,
+        font_size: Pixels,
+        truncate_width: Pixels,
+        suffix: &str,
+        runs: &mut Vec<TextRun>,
+    ) -> Option<SharedString> {
+        let layout = self.layout_plain(text, font_size, runs);
+        if layout.bidi_clusters.is_empty() {
+            return None;
+        }
+        if layout.width.floor() <= truncate_width {
+            return Some(text.clone());
+        }
+        let room = truncate_width - self.layout_plain(suffix, font_size, runs).width;
+        let mut width = px(0.);
+        let mut end = 0;
+        for (range, cluster_width) in layout.clusters_in_text_order() {
+            width += cluster_width;
+            if width > room {
+                break;
+            }
+            end = range.end;
+        }
+        let result = SharedString::from(format!("{}{suffix}", &text[..end]));
+        update_runs_after_truncation(&result, suffix, runs);
+        Some(result)
+    }
+
+    /// The line in the style of the first run.
+    fn layout_plain(&self, line: &str, font_size: Pixels, runs: &[TextRun]) -> Arc<LineLayout> {
+        let run = runs.first().map(|run| TextRun { len: line.len(), ..run.clone() });
+        self.layout_line(line, font_size, run.as_slice(), None)
     }
 
     pub(crate) fn finish_frame(&self) {

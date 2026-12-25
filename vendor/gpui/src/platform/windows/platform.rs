@@ -1,10 +1,10 @@
 use std::{
     cell::RefCell,
     ffi::OsStr,
-    mem::ManuallyDrop,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::util::{ResultExt, paths::SanitizedPath};
@@ -18,7 +18,6 @@ use windows::{
     UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
-        Graphics::{Direct3D11::ID3D11Device, Gdi::*},
         Security::Credentials::*,
         System::{Com::*, LibraryLoader::*, Ole::*, SystemInformation::*},
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -27,6 +26,10 @@ use windows::{
 };
 
 use crate::*;
+
+/// The messages that wait for a frame to end get this much time before the next one, or as
+/// much as the last frame took: slow frames and slow input share the time.
+const MESSAGES_BEFORE_FRAME: Duration = Duration::from_millis(8);
 
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -37,9 +40,7 @@ pub(crate) struct WindowsPlatform {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<DirectWriteTextSystem>,
     windows_version: WindowsVersion,
-    drop_target_helper: IDropTargetHelper,
     handle: HWND,
-    disable_direct_composition: bool,
 }
 
 struct WindowsPlatformInner {
@@ -56,7 +57,6 @@ pub(crate) struct WindowsPlatformState {
     jump_list: JumpList,
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Option<HCURSOR>,
-    directx_devices: ManuallyDrop<DirectXDevices>,
 }
 
 #[derive(Default)]
@@ -71,17 +71,15 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new(directx_devices: DirectXDevices) -> Self {
+    fn new() -> Self {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
         let current_cursor = load_cursor(CursorStyle::Arrow);
-        let directx_devices = ManuallyDrop::new(directx_devices);
 
         Self {
             callbacks,
             jump_list,
             current_cursor,
-            directx_devices,
             menus: Vec::new(),
         }
     }
@@ -92,7 +90,6 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
-        let directx_devices = DirectXDevices::new().context("Creating DirectX devices")?;
         let (main_sender, main_receiver) = flume::unbounded::<Runnable>();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -101,8 +98,7 @@ impl WindowsPlatform {
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
         let text_system = Arc::new(
-            DirectWriteTextSystem::new(&directx_devices)
-                .context("Error creating DirectWriteTextSystem")?,
+            DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?,
         );
         register_platform_window_class();
         let mut context = PlatformWindowCreateContext {
@@ -110,7 +106,6 @@ impl WindowsPlatform {
             raw_window_handles: Arc::downgrade(&raw_window_handles),
             validation_number,
             main_receiver: Some(main_receiver),
-            directx_devices: Some(directx_devices),
         };
         let result = unsafe {
             CreateWindowExW(
@@ -135,15 +130,9 @@ impl WindowsPlatform {
             handle,
             validation_number,
         ));
-        let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
-            .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
-        let drop_target_helper: IDropTargetHelper = unsafe {
-            CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
-                .context("Error creating drop target helper.")?
-        };
         let icon = load_icon().unwrap_or_default();
         let windows_version = WindowsVersion::new().context("Error retrieve windows version")?;
 
@@ -155,9 +144,7 @@ impl WindowsPlatform {
             background_executor,
             foreground_executor,
             text_system,
-            disable_direct_composition,
             windows_version,
-            drop_target_helper,
         })
     }
 
@@ -185,12 +172,9 @@ impl WindowsPlatform {
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.borrow().current_cursor,
             windows_version: self.windows_version,
-            drop_target_helper: self.drop_target_helper.clone(),
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
-            disable_direct_composition: self.disable_direct_composition,
-            directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
         }
     }
 
@@ -237,40 +221,39 @@ impl WindowsPlatform {
             .map(|hwnd| hwnd.as_raw())
     }
 
-    fn begin_vsync_thread(&self) {
-        let mut directx_device = (*self.inner.state.borrow().directx_devices).clone();
-        let platform_window: SafeHwnd = self.handle.into();
-        let validation_number = self.inner.validation_number;
-        let all_windows = Arc::downgrade(&self.raw_window_handles);
-        let text_system = Arc::downgrade(&self.text_system);
-        std::thread::Builder::new()
-            .name("VSyncProvider".to_owned())
-            .spawn(move || {
-                let vsync_provider = VSyncProvider::new();
-                // Prism patch 34: a device-lost recovery that has not finished.
-                let mut recovery_pending = false;
-                loop {
-                    vsync_provider.wait_for_vsync();
-                    if recovery_pending || check_device_lost(&directx_device.device) {
-                        recovery_pending = !handle_gpu_device_lost(
-                            &mut directx_device,
-                            platform_window.as_raw(),
-                            validation_number,
-                            &all_windows,
-                            &text_system,
-                        );
-                    }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    for hwnd in all_windows.read().iter() {
-                        unsafe {
-                            let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
-                        }
-                    }
-                }
-            })
-            .unwrap();
+    fn is_frame(&self, msg: &MSG) -> bool {
+        msg.message == WM_GPUI_FRAME
+            && msg.hwnd == self.handle
+            && msg.wParam.0 == self.inner.validation_number
+    }
+
+    /// PRISM PATCH 47: runs the messages that wait, in the order and in the way of the
+    /// message loop, until none is left or the time is up. False when the app ends.
+    ///
+    /// `GetMessageW` returns the keyboard, the mouse, timers and `WM_QUIT` only when no
+    /// posted message is left. While frames took longer than a refresh, the next
+    /// `WM_GPUI_FRAME` was there before the last one ended, and an animation kept every key
+    /// and click waiting until it stopped. `WM_PAINT`, which a layered window does not get,
+    /// came after all of them.
+    fn dispatch_waiting(&self, time: Duration) -> bool {
+        frame_goes_last();
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            if self.is_frame(&msg) {
+                // The frame after these messages covers it.
+                frame_goes_last();
+                continue;
+            }
+            unsafe { DispatchMessageW(&msg) };
+            if start.elapsed() >= time {
+                break;
+            }
+        }
+        true
     }
 }
 
@@ -309,13 +292,22 @@ impl Platform for WindowsPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
-        self.begin_vsync_thread();
+        begin_vsync_thread(self.handle.into(), self.inner.validation_number);
 
         let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                DispatchMessageW(&msg);
+        let mut last_frame = Duration::ZERO;
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            if !self.is_frame(&msg) {
+                unsafe { DispatchMessageW(&msg) };
+                continue;
             }
+            // PRISM PATCH 47: what the user did goes before the frame, and into it.
+            if !self.dispatch_waiting(last_frame.max(MESSAGES_BEFORE_FRAME)) {
+                break;
+            }
+            let start = Instant::now();
+            self.inner.draw_visible_windows();
+            last_frame = start.elapsed();
         }
 
         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
@@ -678,9 +670,7 @@ impl Platform for WindowsPlatform {
 
 impl WindowsPlatformInner {
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
-        let state = RefCell::new(WindowsPlatformState::new(
-            context.directx_devices.take().unwrap(),
-        ));
+        let state = RefCell::new(WindowsPlatformState::new());
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
@@ -701,7 +691,7 @@ impl WindowsPlatformInner {
             | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_FRAME => self.handle_gpui_events(msg, wparam, lparam),
             _ => None,
         };
         if let Some(result) = handled {
@@ -726,7 +716,7 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_FRAME => self.frame_of_another_loop(),
             _ => unreachable!(),
         }
     }
@@ -785,15 +775,33 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let mut lock = self.state.borrow_mut();
-        let directx_devices = lparam.0 as *const DirectXDevices;
-        let directx_devices = unsafe { &*directx_devices };
-        unsafe {
-            ManuallyDrop::drop(&mut lock.directx_devices);
+    /// PRISM PATCH 47: `Platform::run` draws its frames itself. This one came to the message
+    /// loop of a dialog or of a drag. Only that loop may take the messages that wait, so the
+    /// frame makes room for them until the next vertical blank.
+    fn frame_of_another_loop(&self) -> Option<isize> {
+        let mut msg = MSG::default();
+        let others_wait = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) }.as_bool();
+        if others_wait && put_frame_off() {
+            return Some(0);
         }
-        lock.directx_devices = ManuallyDrop::new(directx_devices.clone());
+        self.draw_visible_windows()
+    }
 
+    /// PRISM PATCH 46: one frame for each visible window that has something to draw.
+    fn draw_visible_windows(&self) -> Option<isize> {
+        // Copy the handles: a frame can add or remove a window.
+        let windows: SmallVec<[HWND; 4]> = self
+            .raw_window_handles
+            .upgrade()?
+            .read()
+            .iter()
+            .map(|window| window.as_raw())
+            .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+            .collect();
+        frame_taken(!windows.is_empty());
+        for window in windows.into_iter().filter_map(window_from_hwnd) {
+            window.draw_window();
+        }
         Some(0)
     }
 }
@@ -809,25 +817,14 @@ impl Drop for WindowsPlatform {
     }
 }
 
-impl Drop for WindowsPlatformState {
-    fn drop(&mut self) {
-        unsafe {
-            ManuallyDrop::drop(&mut self.directx_devices);
-        }
-    }
-}
-
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) windows_version: WindowsVersion,
-    pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: flume::Receiver<Runnable>,
     pub(crate) platform_window_handle: HWND,
-    pub(crate) disable_direct_composition: bool,
-    pub(crate) directx_devices: DirectXDevices,
 }
 
 struct PlatformWindowCreateContext {
@@ -835,7 +832,6 @@ struct PlatformWindowCreateContext {
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     validation_number: usize,
     main_receiver: Option<flume::Receiver<Runnable>>,
-    directx_devices: Option<DirectXDevices>,
 }
 
 fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
@@ -1019,99 +1015,6 @@ fn load_icon() -> Result<HICON> {
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
     Ok(ui_settings.AutoHideScrollBars()?)
-}
-
-fn check_device_lost(device: &ID3D11Device) -> bool {
-    #[cfg(debug_assertions)]
-    if test_gpu_loss::device_lost() {
-        return true;
-    }
-    let device_state = unsafe { device.GetDeviceRemovedReason() };
-    match device_state {
-        Ok(_) => false,
-        Err(err) => {
-            log::error!("DirectX device lost detected: {:?}", err);
-            true
-        }
-    }
-}
-
-/// PRISM PATCH 34: true when the devices, the text system and every window
-/// recovered. Until then the vsync thread calls it again at each wakeup. Before,
-/// a failed step only logged: the windows got the lost devices, or a renderer
-/// stayed on them, and no window drew again until a restart.
-fn handle_gpu_device_lost(
-    directx_devices: &mut DirectXDevices,
-    platform_window: HWND,
-    validation_number: usize,
-    all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
-    text_system: &std::sync::Weak<DirectWriteTextSystem>,
-) -> bool {
-    if check_device_lost(&directx_devices.device) {
-        // Here we wait a bit to ensure the system has time to recover from the device lost state.
-        // If we don't wait, the final drawing result will be blank.
-        std::thread::sleep(std::time::Duration::from_millis(350));
-
-        let mut recreated = None;
-        try_to_recover_from_device_lost(
-            || {
-                DirectXDevices::new()
-                    .context("Failed to recreate new DirectX devices after device lost")
-            },
-            |new_devices| recreated = Some(new_devices),
-            || log::error!("Failed to recover DirectX devices; trying again later."),
-        );
-        let Some(new_devices) = recreated else {
-            return false;
-        };
-        *directx_devices = new_devices;
-        log::info!("DirectX devices successfully recreated.");
-        #[cfg(debug_assertions)]
-        test_gpu_loss::devices_recreated();
-
-        unsafe {
-            SendMessageW(
-                platform_window,
-                WM_GPUI_GPU_DEVICE_LOST,
-                Some(WPARAM(validation_number)),
-                Some(LPARAM(directx_devices as *const _ as _)),
-            );
-        }
-    }
-
-    let mut recovered = true;
-    if let Some(text_system) = text_system.upgrade() {
-        recovered &= text_system.handle_gpu_lost(&directx_devices);
-    }
-    // Copy the handles: the window procedure runs on the main thread, which
-    // takes this lock to add or remove a window.
-    let windows: Vec<HWND> = match all_windows.upgrade() {
-        Some(all_windows) => all_windows.read().iter().map(|window| window.as_raw()).collect(),
-        None => Vec::new(),
-    };
-    for &window in &windows {
-        let result = unsafe {
-            SendMessageW(
-                window,
-                WM_GPUI_GPU_DEVICE_LOST,
-                Some(WPARAM(validation_number)),
-                Some(LPARAM(directx_devices as *const _ as _)),
-            )
-        };
-        recovered &= result.0 == 0;
-    }
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    for &window in &windows {
-        unsafe {
-            SendMessageW(
-                window,
-                WM_GPUI_FORCE_UPDATE_WINDOW,
-                Some(WPARAM(validation_number)),
-                None,
-            );
-        }
-    }
-    recovered
 }
 
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
